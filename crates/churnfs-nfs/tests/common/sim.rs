@@ -1,0 +1,1798 @@
+//! A whole server, its store, its disk and its clock in one process, and one
+//! client that makes one change after the other. What goes wrong, and when, comes
+//! from a seed or from the test: [`Sim::act`] does one step, [`Sim::run`] random
+//! ones, and both judge what is there afterwards. Three things are checked:
+//!
+//! - [`History`]: whoever opens the volume has one of the states that there were,
+//!   and not an older one than the level of durability allows;
+//! - [`Once`]: no number that a client may have seen stands for something else
+//!   later, and no object of the store is made twice with different content;
+//! - a process that is not the owner of the volume confirms nothing.
+//!
+//! [`crate::nodes::Ledger`] is for many clients at once in real time. Here there is
+//! one request at a time, and time stands still but for [`Act::Pass`].
+//!
+//! # What a seed repeats
+//!
+//! Without a log of a node the same seed gives the same trace. With one the acts
+//! are the same, but the log writes in a thread of its own: which of its calls is
+//! the last one before a crash ([`At::Disk`]) is almost always the same.
+//!
+//! # What is not in here
+//!
+//! The cluster controller, grace periods, the real waiting for a silent owner,
+//! housekeeping, more than one volume, and the times of files, which are real.
+#![allow(dead_code)]
+
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use churnfs_core::engine::{Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_nfs::cluster::placeholder_fs;
+use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, FILE_SYNC4, NFS4_OK, UNSTABLE4};
+use churnfs_nfs::server::{serve_concurrent_until, Shared};
+use churnfs_nfs::slot::VolumeSlot;
+use churnfs_object::keys::test_id;
+use churnfs_object::lab::Lab;
+use churnfs_object::liveness::{break_session, read_session, Free, SessionObject};
+use churnfs_object::local_log::sim::{Copy, Rng, SimDisk, Trouble};
+use churnfs_object::{
+    acquire_volume, create_volume, open_volume_read_only, Bucket, GcPolicy, LivenessPolicy, Loss,
+    Manifest, ManifestLog, MemObjectStore, NodeLease, ObjectVolume, VolumeKeys,
+};
+
+use crate::common::{av_u32, av_u64, bind_free, establish_client_verifier, NfsClient, Ops, Reply};
+use crate::nodes::{hash, Creates, Fate, Level, Line, Spoiled, ROOT, UNSAVED};
+
+/// Nothing takes this long unless it hangs.
+const LIMIT: Duration = Duration::from_secs(60);
+const SECOND: Duration = Duration::from_secs(1);
+const HOUR: Duration = Duration::from_secs(3600);
+/// Commits run if a client asks for one, and never by the clock.
+const ON_DEMAND: u64 = 3_600_000;
+const VOLUME: &str = "v";
+const NAMES: u64 = 8;
+const DIRS: u64 = 3;
+const BLOCK: u64 = 4096;
+const BLOCKS: u64 = 12;
+
+// -- what there is to do -----------------------------------------------------
+
+pub struct Options {
+    pub seed: u64,
+    pub nodes: usize,
+    pub level: Level,
+    /// Of [`Sim::run`].
+    pub steps: usize,
+}
+
+impl Options {
+    pub fn new(seed: u64) -> Options {
+        Options {
+            seed,
+            nodes: 2,
+            level: Level::S3,
+            steps: 60,
+        }
+    }
+}
+
+/// One step. It takes place at the node that has the volume, and what it is done to
+/// comes from the seed: something that exists, if there is anything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    // One request of the client each.
+    Create,
+    Mkdir,
+    Symlink,
+    Link,
+    Write {
+        stable: u32,
+    },
+    CommitFile,
+    Truncate,
+    Chmod,
+    Rename,
+    Unlink,
+    Rmdir,
+    // Beside the server, in its `Fs`. No log can take these.
+    Snapshot,
+    DropSnapshot,
+    /// Everything that there is.
+    Commit,
+    /// Time passes, and every node that reaches the store beats.
+    Pass(Duration),
+    /// The process dies, and with `power` the machine too. If `at` is not now, it
+    /// happens in the next request or opening, or after it if that does less.
+    Crash {
+        power: bool,
+        at: At,
+    },
+    /// The node does not reach the store any more.
+    Cut,
+    /// All nodes reach it again.
+    Heal,
+    /// The dead process starts again on its disk. `proof`: nobody waits for its old
+    /// session, because the disk proves that the process is dead.
+    Start {
+        proof: bool,
+    },
+    /// Another node takes the volume over, after the time that it has to wait.
+    TakeOver,
+    /// A planned move to another node.
+    Move,
+    /// A clean stop.
+    Stop,
+    /// Keep a copy of the disk.
+    Copy,
+    /// The disk is the copy again. Like the next two only of a dead process.
+    PutBack,
+    /// One bit of a file is another one, where something was written.
+    Flip,
+    /// The machine was started again.
+    OtherBoot,
+    /// The next manifest is under way until [`Act::LetGo`], also if its process
+    /// dies. Only one of a request: steps that commit by themselves take this back.
+    /// If nobody has the volume, it is the first one of the next owner.
+    Hold,
+    LetGo(Fate),
+    /// A synced write to a process that had the volume before the one that has it
+    /// now. It must not be confirmed.
+    AskFormer,
+}
+
+/// When a crash happens. Both numbers are counted from the begin of the next
+/// request, or of the next opening of the volume if that comes first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum At {
+    Now,
+    /// At this call of the disk that changes something.
+    Disk(u64),
+    /// At this request to the store, which still has this fate.
+    Store(u64, Fate),
+}
+
+/// How a process gets its session, and its log if it has one.
+pub trait Start {
+    fn lease(
+        &self,
+        line: Arc<dyn Bucket>,
+        node: &str,
+        disk: &SimDisk,
+        boot: &str,
+        policy: LivenessPolicy,
+    ) -> io::Result<Started>;
+
+    /// Before the volume gets its slot.
+    fn prepare(&self, _: &mut Shared, _: &Started) {}
+
+    /// Can a process that starts on the same disk go on without waiting for the
+    /// session of the one before?
+    fn proves(&self) -> bool {
+        false
+    }
+
+    /// The end of the session of a process that has committed everything.
+    fn stop(&self, started: &Started) {
+        let _ = started.lease.stop();
+    }
+}
+
+pub struct Started {
+    pub lease: Arc<NodeLease>,
+    /// Returns once the log has nothing to do.
+    pub quiet: Box<dyn Fn() + Send>,
+    /// Does nothing of the process use the disk any more? Asked after everything
+    /// else of it was dropped, so it must not keep anything alive.
+    pub gone: Box<dyn Fn() -> bool + Send>,
+    /// What has to live as long as the process.
+    pub more: Box<dyn Any + Send>,
+}
+
+/// A node without a log.
+pub struct Plain;
+
+impl Start for Plain {
+    fn lease(
+        &self,
+        line: Arc<dyn Bucket>,
+        node: &str,
+        _: &SimDisk,
+        _: &str,
+        policy: LivenessPolicy,
+    ) -> io::Result<Started> {
+        Ok(Started {
+            lease: NodeLease::start(line, ROOT, node, policy)?,
+            quiet: Box::new(|| {}),
+            gone: Box::new(|| true),
+            more: Box::new(()),
+        })
+    }
+}
+
+// -- what there is to see ----------------------------------------------------
+
+/// Everything that a client can see of a volume at one moment, but for access
+/// times.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub all: u64,
+    /// By inode: the change attribute, and a hash of attributes and content.
+    pub files: BTreeMap<u64, (u64, u64)>,
+    /// A hash of each snapshot.
+    pub snaps: BTreeMap<u64, u64>,
+    pub names: Vec<Name>,
+}
+
+/// Names are for the client, which needs something to do its changes to.
+impl PartialEq for Look {
+    fn eq(&self, other: &Look) -> bool {
+        (self.all, &self.files, &self.snaps) == (other.all, &other.files, &other.snaps)
+    }
+}
+
+#[derive(Clone, Debug, Hash)]
+pub struct Name {
+    dir: u64,
+    name: Vec<u8>,
+    ino: u64,
+    kind: u8,
+}
+
+type Entries = Vec<(Vec<u8>, u64, u8)>;
+
+/// The same for a live volume and for a snapshot of it.
+fn walk(
+    list: impl Fn(u64) -> Result<Entries, FsError>,
+    attrs: impl Fn(u64) -> Result<Inode, FsError>,
+    data: impl Fn(u64, &Inode) -> Result<Vec<u8>, FsError>,
+) -> Result<Look, FsError> {
+    let mut look = Look::default();
+    let mut dirs = vec![ROOT_INO];
+    let see = |look: &mut Look, ino: u64, content: u64| -> Result<(), FsError> {
+        let i = attrs(ino)?;
+        let attrs = (i.mode, i.uid, i.gid, i.nlink, i.size, i.mtime, i.ctime);
+        let all = hash((attrs, i.gen, i.ftype, i.parent, i.change, i.flags, content));
+        look.files.insert(ino, (i.change, all));
+        Ok(())
+    };
+    while let Some(dir) = dirs.pop() {
+        let entries = list(dir)?;
+        see(&mut look, dir, hash(&entries))?;
+        for (name, ino, kind) in entries {
+            if kind == FTYPE_DIR {
+                dirs.push(ino);
+            } else {
+                let content = data(ino, &attrs(ino)?)?;
+                see(&mut look, ino, hash(&content))?;
+            }
+            look.names.push(Name {
+                dir,
+                name,
+                ino,
+                kind,
+            });
+        }
+    }
+    look.all = hash((&look.names, &look.files));
+    Ok(look)
+}
+
+impl Look {
+    pub fn at(fs: &Fs) -> Result<Look, FsError> {
+        let data = |ino, i: &Inode| match i.ftype {
+            FTYPE_SYMLINK => fs.readlink(ino),
+            // Without reading ahead, which the next reads would depend on.
+            _ => fs.read_ahead(ino, 0, i.size as usize, 0),
+        };
+        let mut look = walk(|d| fs.readdir(d), |i| fs.getattr(i), data)?;
+        for (id, name) in fs.snapshot_list()? {
+            let data = |ino, i: &Inode| match i.ftype {
+                FTYPE_FILE => fs.snapshot_read(id, ino, 0, i.size as usize),
+                _ => Ok(Vec::new()),
+            };
+            let (list, attrs) = (
+                |d| fs.snapshot_readdir(id, d),
+                |i| fs.snapshot_getattr(id, i),
+            );
+            let all = walk(list, attrs, data)?.all;
+            look.snaps.insert(id, hash((name, all)));
+        }
+        Ok(look)
+    }
+
+    fn of(&self, kind: u8) -> Vec<&Name> {
+        self.names.iter().filter(|n| n.kind == kind).collect()
+    }
+}
+
+// -- what may be there afterwards --------------------------------------------
+
+pub struct State {
+    pub look: Look,
+    /// The step that made it.
+    pub by: u64,
+    /// When the client was told that it will stay: by [`Lab::now`], and in seconds by
+    /// the real clock, which the time in a manifest is from.
+    pub confirmed: Option<(Duration, u64)>,
+    pub node: String,
+}
+
+/// What the one who opened the volume had of the process before.
+#[derive(Clone, Debug, PartialEq)]
+pub enum From {
+    /// All that was confirmed.
+    Kept,
+    /// Only the store, or a damaged log. `loss`: what the volume says about that.
+    /// What was confirmed at `beat` or later, by [`Lab::now`], may be missing
+    /// without a word: the log is damaged, and no beat of the owner has named it.
+    Lost {
+        loss: Option<Loss>,
+        beat: Option<Duration>,
+    },
+}
+
+/// All states that the volume was in, in order.
+#[derive(Default)]
+pub struct History {
+    pub states: Vec<State>,
+    /// Those that a crash took back. They must not come back.
+    pub gone: Vec<State>,
+    /// The place in `states` that each commit has.
+    pub stored: BTreeMap<u64, usize>,
+}
+
+impl History {
+    /// The volume looks so after step `by`. Returns the place of the state.
+    pub fn push(&mut self, look: Look, by: u64, node: &str) -> usize {
+        if self.states.last().is_none_or(|s| s.look != look) {
+            self.states.push(State {
+                look,
+                by,
+                confirmed: None,
+                node: node.to_string(),
+            });
+        }
+        self.states.len() - 1
+    }
+
+    /// The client was told that the newest state is durable. `serving`: by the
+    /// owner of the volume. `now` is as in [`State::confirmed`].
+    pub fn confirm(&mut self, now: (Duration, u64), serving: bool) -> Result<(), String> {
+        if !serving {
+            return Err("confirmed by a process that is not the owner".into());
+        }
+        self.states.last_mut().expect("a state").confirmed = Some(now);
+        Ok(())
+    }
+
+    fn last_confirmed(&self) -> Option<usize> {
+        self.states.iter().rposition(|s| s.confirmed.is_some())
+    }
+
+    /// The newest of the states that look so. None of them: an error.
+    fn find(&self, look: &Look, generation: u64) -> Result<usize, String> {
+        if let Some(i) = self.states.iter().rposition(|s| s.look == *look) {
+            return Ok(i);
+        }
+        Err(match self.gone.iter().rfind(|s| s.look == *look) {
+            Some(s) => format!(
+                "generation {generation} is a state of step {} again, which was lost",
+                s.by
+            ),
+            None => {
+                let last = self.states.last().map(|s| &s.look);
+                format!("generation {generation} is no state that there was; {look:?}, the last one is {last:?}")
+            }
+        })
+    }
+
+    /// A commit has this.
+    pub fn stored(&mut self, generation: u64, look: &Look) -> Result<usize, String> {
+        let i = self.find(look, generation)?;
+        if let Some(before) = self.stored.values().last().filter(|b| **b > i) {
+            return Err(format!(
+                "generation {generation} has state {i}, and the one before has {before}"
+            ));
+        }
+        self.stored.insert(generation, i);
+        Ok(i)
+    }
+
+    /// Somebody opened the volume, and it looks so. Later states are gone.
+    pub fn opened(&mut self, look: &Look, generation: u64, from: &From) -> Result<usize, String> {
+        let i = self.find(look, generation)?;
+        let stored = self.stored.values().last().copied().unwrap_or(0);
+        if i < stored {
+            return Err(format!(
+                "state {i} was opened, and state {stored} is in the store"
+            ));
+        }
+        let last = self.last_confirmed();
+        match (from, last) {
+            (From::Kept, Some(last)) if i < last => {
+                return Err(format!(
+                    "state {i} was opened, and state {last} was confirmed"
+                ));
+            }
+            (From::Lost { loss, beat }, Some(last)) => {
+                let (end, _) = self.states[last].confirmed.expect("the last confirmed one");
+                let after = self.states.iter().enumerate().skip(i + 1);
+                for (n, (at, secs)) in after.filter_map(|(n, s)| Some((n, s.confirmed?))) {
+                    let Some(loss) = loss else {
+                        if beat.is_some_and(|beat| at >= beat) {
+                            continue;
+                        }
+                        return Err(format!(
+                            "state {n} was confirmed, and is lost without a word"
+                        ));
+                    };
+                    if secs < loss.kept {
+                        return Err(format!(
+                            "state {n} was confirmed before {loss:?}, and is lost"
+                        ));
+                    }
+                    if at + UNSAVED < end {
+                        let ago = end - at;
+                        return Err(format!(
+                            "state {n} is lost, confirmed {ago:?} before the last one"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.gone.extend(self.states.drain(i + 1..));
+        Ok(i)
+    }
+}
+
+/// What a client may take for the name of something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// An inode number, which is in file handles. Stands for the step that made it.
+    File(u64),
+    /// Inode and change attribute. Stands for attributes and content.
+    Content(u64, u64),
+    /// The number of a snapshot. Stands for its content.
+    Snapshot(u64),
+}
+
+#[derive(Default)]
+pub struct Once(BTreeMap<Kind, u64>);
+
+impl Once {
+    pub fn saw(&mut self, kind: Kind, value: u64) -> Result<(), String> {
+        match *self.0.entry(kind).or_insert(value) {
+            before if before == value => Ok(()),
+            _ => Err(format!("{kind:?} was seen before and was something else")),
+        }
+    }
+
+    /// `new`: the inodes that step `by` made.
+    fn look(&mut self, look: &Look, new: &[u64], by: u64) -> Result<(), String> {
+        for ino in new {
+            self.saw(Kind::File(*ino), by)?;
+        }
+        for (ino, (change, all)) in &look.files {
+            self.saw(Kind::Content(*ino, *change), *all)?;
+        }
+        for (id, all) in &look.snaps {
+            self.saw(Kind::Snapshot(*id), *all)?;
+        }
+        Ok(())
+    }
+}
+
+// -- machines and processes --------------------------------------------------
+
+struct Machine {
+    name: String,
+    disk: SimDisk,
+    boots: u64,
+    /// It was started again since its last process.
+    rebooted: bool,
+    /// Of its last process.
+    session: u64,
+    /// When that has surely beaten last, by [`Lab::now`].
+    beat: Duration,
+    copy: Option<Copy>,
+    /// The disk is not as the process left it.
+    damaged: bool,
+    proc: Option<Proc>,
+}
+
+impl Machine {
+    fn has_failed(&self) -> bool {
+        self.disk.stopped() || self.proc.as_ref().is_some_and(Proc::is_cut)
+    }
+
+    /// Without the store the process would try again until that is back. If the
+    /// machine dies meanwhile, it gives up.
+    fn open(&self, bucket: &Arc<dyn Bucket>) -> Result<(Fs, Arc<ObjectVolume>, Free), FsError> {
+        let p = self.proc.as_ref().expect("it runs");
+        let lease = &p.started.lease;
+        std::thread::scope(|s| {
+            let opens =
+                s.spawn(move || acquire_volume(bucket, ROOT, test_id(VOLUME), lease, |_| {}));
+            until("end of the opening", || {
+                if self.has_failed() && !lease.is_stopped() {
+                    p.line.cut();
+                    let _ = lease.stop();
+                }
+                opens.is_finished()
+            });
+            opens.join().expect("the opening")
+        })
+    }
+}
+
+/// A process of the server.
+struct Proc {
+    line: Arc<Line>,
+    started: Started,
+    serving: Option<Serving>,
+}
+
+struct Serving {
+    shared: Shared,
+    slot: Arc<VolumeSlot>,
+    volume: Arc<ObjectVolume>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    addr: SocketAddr,
+    client: Option<NfsClient>,
+    client_id: u64,
+    /// A request without a reply so far.
+    asked: Option<Asked>,
+}
+
+type Answer = (NfsClient, Option<(u32, Vec<Reply>)>);
+
+struct Asked {
+    answer: mpsc::Receiver<Answer>,
+    /// The reply promises that the newest state stays.
+    confirms: bool,
+}
+
+/// What a dead process still has under way.
+struct Held {
+    line: Arc<Line>,
+    volume: Option<Weak<ObjectVolume>>,
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !done() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn policy() -> LivenessPolicy {
+    LivenessPolicy {
+        interval: Duration::from_millis(50),
+        stale_after: 10 * SECOND,
+        margin: 5 * SECOND,
+    }
+}
+
+impl Proc {
+    fn is_cut(&self) -> bool {
+        self.line.is_cut()
+    }
+
+    fn serving(&self) -> &Serving {
+        self.serving.as_ref().expect("it has the volume")
+    }
+
+    /// Ends the process as a crash does, and waits until nothing of it is left but a
+    /// request that is held. `clean`: it stops, and ends its session with that.
+    fn die(self, clean: Option<&dyn Start>) -> Option<Held> {
+        if clean.is_none() {
+            self.line.cut();
+        }
+        let Proc {
+            line,
+            started,
+            serving,
+        } = self;
+        let volume = serving.map(|s| {
+            drop(s.client);
+            s.stop.store(true, SeqCst);
+            s.thread.join().expect("the server");
+            s.shared.slots.remove(&s.slot.uuid());
+            Arc::downgrade(&s.volume)
+        });
+        if let Some(start) = clean {
+            start.stop(&started);
+            line.cut();
+        }
+        let Started {
+            lease,
+            quiet,
+            gone,
+            more,
+        } = started;
+        drop((quiet, more));
+        let lease = {
+            let weak = Arc::downgrade(&lease);
+            drop(lease);
+            weak
+        };
+        until("end of the beats", || lease.strong_count() == 0);
+        let held = line.is_held();
+        until("end of the volume", || {
+            held || volume.as_ref().is_none_or(|v| v.strong_count() == 0)
+        });
+        until("end of the log", || held || gone());
+        held.then_some(Held { line, volume })
+    }
+}
+
+/// See the top of this file.
+pub struct Sim {
+    lab: Lab,
+    rng: Rng,
+    options: Options,
+    start: Box<dyn Start>,
+    store: Arc<MemObjectStore>,
+    creates: Arc<Mutex<Creates>>,
+    /// Manifests of `creates` that were judged.
+    seen: usize,
+    uuid: [u8; 16],
+    machines: Vec<Machine>,
+    /// The machine that has the volume, or had it last.
+    owner: usize,
+    /// It stopped cleanly.
+    clean: bool,
+    pub history: History,
+    pub once: Once,
+    armed: Option<(bool, At)>,
+    /// Hold the first manifest after the next opening.
+    hold_next: bool,
+    /// The last crash happened in the operation, and not after it.
+    fired: bool,
+    held: Option<Held>,
+    step: u64,
+    /// In [`Self::run`].
+    runs: bool,
+    trace: Vec<String>,
+}
+
+type Done = Result<(), String>;
+
+impl Sim {
+    pub fn new(options: Options, start: impl Start + 'static) -> Sim {
+        let lab = Lab::enter();
+        let store = Arc::new(MemObjectStore::new());
+        let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
+        let id = test_id(VOLUME);
+        let (fs, _) = create_volume(bucket, ROOT, id, "mkfs", 1 << 16).expect("a volume");
+        let (look, uuid) = (Look::at(&fs).expect("a look"), fs.uuid());
+        drop(fs);
+        let machine = |i: usize| Machine {
+            name: format!("n{}", i + 1),
+            disk: SimDisk::new(options.seed ^ (i as u64) << 32),
+            boots: 0,
+            rebooted: false,
+            session: 0,
+            beat: Duration::ZERO,
+            copy: None,
+            damaged: false,
+            proc: None,
+        };
+        let mut sim = Sim {
+            rng: Rng::new(options.seed),
+            start: Box::new(start),
+            store,
+            creates: Arc::default(),
+            seen: 0,
+            uuid,
+            machines: (0..options.nodes).map(machine).collect(),
+            owner: 0,
+            clean: true,
+            history: History::default(),
+            once: Once::default(),
+            armed: None,
+            hold_next: false,
+            fired: false,
+            held: None,
+            step: 0,
+            runs: false,
+            trace: Vec::new(),
+            options,
+            lab,
+        };
+        sim.history.push(look, 0, "mkfs");
+        for i in 0..sim.machines.len() {
+            sim.launch(i).expect("a process");
+        }
+        sim.take(0, &From::Kept).expect("the first owner");
+        sim
+    }
+
+    pub fn lab(&self) -> &Lab {
+        &self.lab
+    }
+
+    /// The disk of the node that has the volume.
+    pub fn disk(&self) -> &SimDisk {
+        &self.machines[self.owner].disk
+    }
+
+    /// Did the last [`Act::Crash`] with a place happen there?
+    pub fn fired(&self) -> bool {
+        self.fired
+    }
+
+    fn proc(&self) -> &Proc {
+        self.machines[self.owner].proc.as_ref().expect("it runs")
+    }
+
+    fn proc_mut(&mut self) -> &mut Proc {
+        self.machines[self.owner].proc.as_mut().expect("it runs")
+    }
+
+    fn is_dead(&self) -> bool {
+        self.machines[self.owner].proc.is_none()
+    }
+
+    fn look(&self) -> &Look {
+        &self.history.states.last().expect("a state").look
+    }
+
+    fn manifest(&self) -> Manifest {
+        let keys = VolumeKeys::new(ROOT, test_id(VOLUME)).unwrap();
+        let log = ManifestLog::in_bucket(Arc::clone(&self.store) as _, &keys);
+        log.head(0).unwrap().expect("a manifest")
+    }
+
+    // -- steps --
+
+    /// Do one step, and judge what there is then.
+    pub fn act(&mut self, act: Act) -> Result<(), String> {
+        self.step += 1;
+        let detail = self.trace.len();
+        self.trace.push(format!("{} {act:?}", self.step));
+        let done = self.do_it(act).and_then(|()| self.judge_store());
+        if let Err(e) = done {
+            self.trace[detail].push_str(" FAILED");
+            let (seed, step) = (self.options.seed, self.step);
+            let from = self.trace.len().saturating_sub(30);
+            let last = self.trace[from..].join("\n  ");
+            return Err(format!("seed {seed}, step {step}: {e}\n  {last}"));
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, what: &str) {
+        let line = self.trace.last_mut().expect("a step");
+        line.push(' ');
+        line.push_str(what);
+    }
+
+    fn do_it(&mut self, act: Act) -> Done {
+        match act {
+            Act::Snapshot | Act::DropSnapshot | Act::Commit => self.beside(act),
+            Act::Pass(d) => {
+                self.pass(d);
+                Ok(())
+            }
+            Act::Crash { power, at: At::Now } => self.crash(power),
+            Act::Crash { power, at } => {
+                self.armed = Some((power, at));
+                Ok(())
+            }
+            Act::Cut => {
+                self.proc().line.cut();
+                Ok(())
+            }
+            Act::Heal => self.heal(),
+            Act::Start { proof } => {
+                assert!(self.is_dead(), "it runs");
+                assert!(!proof || self.can_prove(), "nothing proves that");
+                if !proof {
+                    self.break_owner(None);
+                    self.break_last(self.owner);
+                }
+                let from = self.left_by_owner(false);
+                self.launch(self.owner)?;
+                self.take(self.owner, &from)
+            }
+            Act::TakeOver => {
+                let other = self.other();
+                let owner = &self.machines[self.owner];
+                assert!(
+                    owner.proc.as_ref().is_none_or(|p| p.is_cut()),
+                    "it is alive"
+                );
+                self.ready(other)?;
+                self.break_owner(Some(other));
+                let from = self.left_by_owner(true);
+                self.take(other, &from)
+            }
+            Act::Move => self.hand_over(),
+            Act::Stop => {
+                self.commit_all()?;
+                self.held = self.machines[self.owner]
+                    .proc
+                    .take()
+                    .expect("it runs")
+                    .die(Some(&*self.start));
+                self.clean = true;
+                Ok(())
+            }
+            Act::Copy => {
+                let m = &mut self.machines[self.owner];
+                m.copy = Some(m.disk.copy());
+                Ok(())
+            }
+            Act::PutBack => {
+                assert!(self.is_dead(), "it runs");
+                let m = &mut self.machines[self.owner];
+                if let Some(copy) = &m.copy {
+                    m.disk.put_back(copy);
+                    m.damaged = true;
+                }
+                Ok(())
+            }
+            Act::Flip => {
+                assert!(self.is_dead(), "it runs");
+                let m = &mut self.machines[self.owner];
+                let files = m.disk.names();
+                let written = |f: &String| {
+                    let content = m.disk.content(f).unwrap_or_default();
+                    let used = content.iter().enumerate().filter(|(_, b)| **b != 0);
+                    used.map(|(i, _)| i).collect::<Vec<_>>()
+                };
+                let mut files: Vec<_> = files.iter().map(|f| (f, written(f))).collect();
+                files.retain(|(_, used)| !used.is_empty());
+                if !files.is_empty() {
+                    let (file, used) = &files[self.rng.below(files.len() as u64) as usize];
+                    let at = used[self.rng.below(used.len() as u64) as usize];
+                    m.disk.flip(file, at, 1 << self.rng.below(8));
+                    m.damaged = true;
+                }
+                Ok(())
+            }
+            Act::OtherBoot => {
+                assert!(self.is_dead(), "it runs");
+                let m = &mut self.machines[self.owner];
+                (m.boots, m.rebooted) = (m.boots + 1, true);
+                Ok(())
+            }
+            Act::Hold if self.is_dead() => {
+                self.hold_next = true;
+                Ok(())
+            }
+            Act::Hold => {
+                self.hold(self.owner);
+                Ok(())
+            }
+            Act::LetGo(fate) => self.let_go(fate),
+            Act::AskFormer => self.ask_former(),
+            op => self.operation(op),
+        }
+    }
+
+    /// The next manifest of the process on machine `i` waits.
+    fn hold(&self, i: usize) {
+        let keys = VolumeKeys::new(ROOT, test_id(VOLUME)).unwrap();
+        let p = self.machines[i].proc.as_ref().expect("it runs");
+        p.line.hold(&keys.manifest_dir());
+    }
+
+    /// Can a process that starts where the last one died prove that it is dead?
+    fn can_prove(&self) -> bool {
+        self.start.proves() && !self.machines[self.owner].rebooted
+    }
+
+    /// Another machine than that of the owner.
+    fn other(&mut self) -> usize {
+        let n = self.machines.len() as u64;
+        (self.owner + 1 + self.rng.below(n - 1) as usize) % n as usize
+    }
+
+    /// What is left of what the owner had confirmed. `without_disk`: who opens the
+    /// volume next does not have its log.
+    fn left_by_owner(&self, without_disk: bool) -> From {
+        let m = &self.machines[self.owner];
+        let lacks = without_disk || m.damaged;
+        match self.options.level {
+            Level::Local { .. } if lacks && !self.clean => From::Lost {
+                loss: None,
+                beat: (!without_disk).then_some(m.beat),
+            },
+            _ => From::Kept,
+        }
+    }
+
+    /// Start a process on machine `i`.
+    fn launch(&mut self, i: usize) -> Done {
+        let (store, creates) = (Arc::clone(&self.store), Arc::clone(&self.creates));
+        let m = &mut self.machines[i];
+        assert!(m.proc.is_none(), "{} runs", m.name);
+        let line = Arc::new(Line::new(
+            &m.name,
+            store,
+            Arc::<Spoiled>::default(),
+            creates,
+        ));
+        let (bucket, boot) = (Arc::clone(&line) as _, format!("boot{}", m.boots));
+        let started = (self.start).lease(bucket, &m.name, &m.disk, &boot, policy());
+        (m.damaged, m.rebooted) = (false, false);
+        let started = started.map_err(|e| format!("{} does not start: {e}", m.name))?;
+        m.session = started.lease.session();
+        m.proc = Some(Proc {
+            line,
+            started,
+            serving: None,
+        });
+        Ok(())
+    }
+
+    /// Machine `i` has a process that can take the volume.
+    fn ready(&mut self, i: usize) -> Done {
+        let m = &mut self.machines[i];
+        // One that had the volume before is of no use: its session may be over.
+        if m.proc
+            .as_ref()
+            .is_some_and(|p| p.is_cut() || p.serving.is_some())
+        {
+            let p = m.proc.take().expect("just seen");
+            if p.line.is_held() {
+                // Somebody else has the volume, so this may not change anything.
+                p.line.let_go(Fate::Stored);
+            }
+            p.die(None);
+            m.disk.process_dies();
+        }
+        if m.proc.is_some() {
+            return Ok(());
+        }
+        self.break_last(i);
+        self.launch(i)
+    }
+
+    fn pass(&mut self, d: Duration) {
+        for _ in 0..d.as_secs() {
+            self.lab.pass(SECOND);
+            for m in &mut self.machines {
+                m.disk.pass(SECOND);
+                if let Some(p) = m.proc.as_ref().filter(|p| !p.is_cut()) {
+                    p.started.lease.round();
+                    m.beat = self.lab.now();
+                }
+            }
+        }
+    }
+
+    /// For whoever wants the volume.
+    fn break_owner(&mut self, taker: Option<usize>) {
+        let last = self.manifest();
+        self.wait_and_break(&last.owner, last.session, taker);
+    }
+
+    /// For a new process of machine `i`: the last one may have died before it had the
+    /// volume.
+    fn break_last(&mut self, i: usize) {
+        let m = &self.machines[i];
+        self.wait_and_break(&m.name.clone(), m.session, None);
+    }
+
+    /// Wait until the session of a process that is gone has been silent for long
+    /// enough, and break it.
+    fn wait_and_break(&mut self, node: &str, session: u64, taker: Option<usize>) {
+        let bucket = &*self.store;
+        let found = || read_session(bucket, ROOT, node, session).expect("the store in memory");
+        let is_over = |o: &Option<(Option<_>, _)>| match o {
+            None => true,
+            Some((o, _)) => o
+                .as_ref()
+                .is_some_and(|o: &SessionObject| o.state.is_final()),
+        };
+        if session == 0 || is_over(&found()) {
+            return;
+        }
+        self.pass(policy().takeover_wait());
+        let taker = taker.and_then(|i| self.machines[i].proc.as_ref());
+        let by = taker.map_or(("tool", 1), |p| {
+            (p.started.lease.node(), p.started.lease.session())
+        });
+        let bucket = &*self.store;
+        let (object, version) = read_session(bucket, ROOT, node, session)
+            .expect("the store in memory")
+            .expect("just seen");
+        let watched = (object.as_ref(), &version);
+        break_session(bucket, ROOT, node, session, watched, by).expect("a broken session");
+    }
+
+    /// The process of machine `i` opens the volume and serves it.
+    fn take(&mut self, i: usize, from: &From) -> Done {
+        let p = self.machines[i].proc.as_ref().expect("it runs");
+        let bucket = Arc::clone(&p.line) as Arc<dyn Bucket>;
+        self.arm(i);
+        let opened = self.machines[i].open(&bucket);
+        drop(bucket);
+        let (fs, volume, _) = match (opened, self.armed) {
+            (Ok(opened), _) => opened,
+            (Err(_), Some((power, _))) if self.machines[i].has_failed() => {
+                return self.dies_while_it_opens(i, power, from);
+            }
+            (Err(e), _) => return Err(format!("the volume cannot be opened: {e}")),
+        };
+        volume.set_gc_policy(GcPolicy {
+            min_delay: HOUR,
+            settle_delay: HOUR,
+            orphan_scan_interval: HOUR,
+            idle_commit_interval: HOUR,
+            compact_live_percent: 0,
+            merge_objects: u64::MAX,
+            merge_after: HOUR,
+            ..GcPolicy::default()
+        });
+        let look = p.line.aside(|| Look::at(&fs));
+        let look = look.map_err(|e| format!("it cannot be read: {e}"))?;
+        let from = match from {
+            From::Lost { beat, .. } => From::Lost {
+                loss: volume.loss(),
+                beat: *beat,
+            },
+            From::Kept => From::Kept,
+        };
+        let m = volume.last_manifest();
+        let found = self.history.opened(&look, m.generation, &from)?;
+        self.once.look(&look, &[], self.step)?;
+        let name = self.machines[i].name.clone();
+        if !self.trace.is_empty() {
+            self.note(&format!("-> {name} has state {found}"));
+        }
+        (self.owner, self.clean) = (i, false);
+
+        let mut shared = Shared::new(placeholder_fs());
+        shared.slots.remove(&shared.slot().uuid());
+        shared.set_txg_interval_ms(ON_DEMAND);
+        // A crash does not wait for anything, and a clean stop commits before.
+        shared.drain_limit = Duration::from_millis(100);
+        shared.last_commit_limit = Duration::ZERO;
+        if std::mem::take(&mut self.hold_next) {
+            self.hold(i);
+        }
+        let p = self.machines[i].proc.as_mut().expect("it runs");
+        self.start.prepare(&mut shared, &p.started);
+        let slot = shared.make_slot(fs, Some(Arc::clone(&volume)));
+        assert!(shared.slots.insert(Arc::clone(&slot)).is_ok());
+        shared.exit_grace_period();
+        let listener = bind_free();
+        let addr = listener.local_addr().expect("its address");
+        let (stop, served) = (Arc::new(AtomicBool::new(false)), shared.clone());
+        let stops = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            // It says that nothing was committed in the end.
+            let _ = serve_concurrent_until(listener, served, stops);
+        });
+        let (mut client, mut client_id) = (None, 0);
+        if self.armed.is_none() {
+            let c = client.insert(NfsClient::connect(&addr));
+            c.set_reply_timeout(2 * LIMIT);
+            client_id = establish_client_verifier(c, &self.step.to_be_bytes(), b"sim");
+        }
+        p.serving = Some(Serving {
+            shared,
+            slot,
+            volume,
+            stop,
+            thread,
+            addr,
+            client,
+            client_id,
+            asked: None,
+        });
+        match self.armed {
+            Some((power, _)) => self.ends(power),
+            None => Ok(()),
+        }
+    }
+
+    /// The crash that waits for a place begins to count.
+    fn arm(&self, i: usize) {
+        let m = &self.machines[i];
+        match self.armed {
+            None => {}
+            Some((_, At::Now)) => unreachable!("done at once"),
+            Some((_, At::Disk(n))) => m.disk.trouble(n, Trouble::Stops),
+            Some((_, At::Store(n, fate))) => {
+                m.proc.as_ref().expect("it runs").line.cut_after(n, fate);
+            }
+        }
+    }
+
+    /// The crash that has waited for a place, if it did not come before.
+    fn ends(&mut self, power: bool) -> Done {
+        self.fired = self.machines[self.owner].has_failed();
+        if self.fired {
+            self.note("(here)");
+        }
+        self.crash(power)
+    }
+
+    /// Nobody has seen the volume, but it may have a new owner.
+    fn dies_while_it_opens(&mut self, i: usize, power: bool, from: &From) -> Done {
+        (self.armed, self.fired, self.hold_next) = (None, true, false);
+        self.note("(here)");
+        self.kill(i, power);
+        if self.manifest().owner == self.machines[i].name {
+            self.owner = i;
+            // What it lacked is still missing.
+            self.machines[i].damaged = matches!(from, From::Lost { .. });
+        }
+        Ok(())
+    }
+
+    /// The process of the owner dies. What it had in memory is pushed first: some of
+    /// it may be stored.
+    fn crash(&mut self, power: bool) -> Done {
+        self.armed = None;
+        self.proc().line.cut();
+        self.see()?;
+        self.held = self.kill(self.owner, power);
+        Ok(())
+    }
+
+    fn kill(&mut self, i: usize, power: bool) -> Option<Held> {
+        let m = &mut self.machines[i];
+        if !m.disk.stopped() {
+            m.disk.trouble(0, Trouble::Stops);
+        }
+        let held = m.proc.take().expect("it runs").die(None);
+        match power {
+            true => {
+                m.disk.power_cut();
+                (m.boots, m.rebooted) = (m.boots + 1, true);
+            }
+            false => m.disk.process_dies(),
+        }
+        held
+    }
+
+    fn heal(&mut self) -> Done {
+        for i in 0..self.machines.len() {
+            let Some(p) = &self.machines[i].proc else {
+                continue;
+            };
+            if p.is_cut() {
+                p.line.heal();
+                p.started.lease.round();
+                self.late_reply(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn let_go(&mut self, fate: Fate) -> Done {
+        if let Some(Held { line, volume }) = self.held.take() {
+            line.let_go(fate);
+            until("end of the held request", || {
+                volume.as_ref().is_none_or(|v| v.strong_count() == 0)
+            });
+            return Ok(());
+        }
+        let line = &self.proc().line;
+        if !line.is_held() {
+            line.hold_none();
+            return Ok(());
+        }
+        line.let_go(fate);
+        match line.is_cut() {
+            true => Ok(()),
+            false => self.late_reply(self.owner),
+        }
+    }
+
+    /// The reply that the client of machine `i` still waits for, or the end of its
+    /// connection. It goes on waiting if the next manifest is held.
+    fn late_reply(&mut self, i: usize) -> Done {
+        let p = self.machines[i].proc.as_mut().expect("it runs");
+        let Some(s) = p.serving.as_mut().filter(|s| s.asked.is_some()) else {
+            return Ok(());
+        };
+        let asked = s.asked.as_ref().expect("just seen");
+        let end = Instant::now() + LIMIT;
+        let (client, reply) = loop {
+            match asked.answer.recv_timeout(Duration::from_millis(1)) {
+                Ok(answer) => break answer,
+                Err(_) if p.line.is_held() => return Ok(()),
+                Err(_) if Instant::now() > end => return Err("no reply after the trouble".into()),
+                Err(_) => {}
+            }
+        };
+        let confirms = s.asked.take().is_some_and(|a| a.confirms);
+        if i == self.owner {
+            // It may have waited for the store before it did anything.
+            self.see()?;
+        }
+        self.reply(i, client, reply, confirms)
+    }
+
+    /// The client got `reply` from machine `i`.
+    fn reply(
+        &mut self,
+        i: usize,
+        client: NfsClient,
+        reply: Option<(u32, Vec<Reply>)>,
+        confirms: bool,
+    ) -> Done {
+        let serving = self.machines[i]
+            .proc
+            .as_mut()
+            .and_then(|p| p.serving.as_mut());
+        serving.expect("it was asked").client = reply.is_some().then_some(client);
+        let status = reply.map(|(status, _)| status);
+        self.note(&match status {
+            Some(NFS4_OK) => "-> ok".to_string(),
+            Some(status) => format!("-> {status}"),
+            None => "-> closed".to_string(),
+        });
+        match status == Some(NFS4_OK) && confirms {
+            true => self.confirm(i),
+            false => Ok(()),
+        }
+    }
+
+    fn confirm(&mut self, i: usize) -> Done {
+        let m = &self.machines[i];
+        let session = m.proc.as_ref().expect("it runs").started.lease.session();
+        let last = self.manifest();
+        let serving = (&last.owner, last.session) == (&m.name, session) && last.successor.is_none();
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = (self.lab.now(), secs.as_secs());
+        self.history.confirm(now, serving)?;
+        let place = self.history.states.len() - 1;
+        self.note(&format!("confirmed {place}"));
+        Ok(())
+    }
+
+    /// Push what the owner has in memory now.
+    fn see(&mut self) -> Done {
+        let fs = self.proc().serving().slot.fs.read();
+        let fs = fs.map_err(|_| "a request crashed in a change")?;
+        let look = self.proc().line.aside(|| Look::at(&fs));
+        let look = look.map_err(|e| format!("it cannot be read: {e}"))?;
+        drop(fs);
+        let old: BTreeSet<u64> = self.look().files.keys().copied().collect();
+        let new: Vec<u64> = (look.files.keys().copied())
+            .filter(|ino| !old.contains(ino))
+            .collect();
+        self.once.look(&look, &new, self.step)?;
+        let name = self.machines[self.owner].name.clone();
+        self.history.push(look, self.step, &name);
+        Ok(())
+    }
+
+    /// Every manifest that was stored since the last time has a state that there
+    /// was, and no object was made twice.
+    fn judge_store(&mut self) -> Done {
+        let (new, remade) = {
+            let creates = self.creates.lock().unwrap();
+            (creates.stored[self.seen..].to_vec(), creates.remade.clone())
+        };
+        self.seen += new.len();
+        if !remade.is_empty() {
+            return Err(format!("made twice with different content: {remade:?}"));
+        }
+        for m in new {
+            let store = Arc::clone(&self.store) as Arc<dyn Bucket>;
+            let fs = open_volume_read_only(store, ROOT, m.vol, Some(m.generation));
+            let look = fs.and_then(|(fs, _)| Look::at(&fs));
+            let look = look.map_err(|e| format!("generation {}: {e}", m.generation))?;
+            let place = self.history.stored(m.generation, &look)?;
+            self.note(&format!("[{}: {place}]", m.generation));
+        }
+        Ok(())
+    }
+
+    // -- changes --
+
+    /// One request of the client.
+    fn operation(&mut self, act: Act) -> Done {
+        let (ops, confirms) = self.request(act);
+        self.arm(self.owner);
+        let answer = self.ask(self.owner, ops)?;
+        // Also without a reply: it may be done.
+        self.see()?;
+        match answer {
+            Ok((client, reply)) => self.reply(self.owner, client, reply, confirms)?,
+            Err(answer) => {
+                self.note("-> no reply");
+                let asked = Some(Asked { answer, confirms });
+                self.proc_mut().serving.as_mut().unwrap().asked = asked;
+            }
+        }
+        let Some((power, _)) = self.armed else {
+            if !self.proc().line.is_held() {
+                self.proc().serving().volume.wait_gc();
+            }
+            return Ok(());
+        };
+        self.ends(power)
+    }
+
+    /// Send a request to the process of machine `i`. The answer, or if none can come
+    /// for now, where it would.
+    #[allow(clippy::type_complexity)]
+    fn ask(
+        &mut self,
+        i: usize,
+        ops: Ops,
+    ) -> Result<Result<Answer, mpsc::Receiver<Answer>>, String> {
+        let m = &mut self.machines[i];
+        let p = m.proc.as_mut().expect("it runs");
+        (p.started.quiet)();
+        let s = p.serving.as_mut().expect("it was the owner");
+        assert!(s.asked.is_none(), "one request at a time");
+        let mut client = match s.client.take() {
+            Some(c) => c,
+            None => NfsClient::try_connect(&s.addr).map_err(|e| format!("no connection: {e}"))?,
+        };
+        client.set_reply_timeout(2 * LIMIT);
+        let (tx, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reply = client.try_call(b"sim", ops);
+            let _ = tx.send((client, reply));
+        });
+        let end = Instant::now() + LIMIT;
+        let mut patience = None;
+        loop {
+            match answer.recv_timeout(Duration::from_millis(1)) {
+                Ok(a) => return Ok(Ok(a)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the client has crashed".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            // A machine that stops sends nothing.
+            if m.disk.stopped() && !p.line.is_cut() {
+                p.line.cut();
+            }
+            let waits = p.line.is_held() || p.line.is_cut() && s.shared.state.health().waits() > 0;
+            if waits {
+                if self.options.level == Level::S3 {
+                    return Ok(Err(answer));
+                }
+                // The log may still answer.
+                let patience = patience.get_or_insert_with(|| {
+                    (p.started.quiet)();
+                    Instant::now() + Duration::from_millis(100)
+                });
+                if Instant::now() > *patience {
+                    return Ok(Err(answer));
+                }
+            }
+            if Instant::now() > end {
+                return Err("no reply, and nothing is wrong".into());
+            }
+        }
+    }
+
+    /// A GETATTR of the root to the process of the owner, or to the one before.
+    /// Returns its status.
+    pub fn reads(&mut self, former: bool) -> Result<Option<u32>, String> {
+        let i = if former { self.former() } else { self.owner };
+        let mut ops = Ops::new();
+        ops.putfh(&self.uuid, ROOT_INO);
+        ops.getattr(&[FATTR4_SIZE]);
+        let Ok((client, reply)) = self.ask(i, ops)? else {
+            return Err("a read waits for the store".into());
+        };
+        let p = self.machines[i].proc.as_mut().expect("it runs");
+        p.serving.as_mut().expect("asked").client = reply.is_some().then_some(client);
+        Ok(reply.map(|(status, _)| status))
+    }
+
+    fn former(&self) -> usize {
+        let had = |m: &Machine| m.proc.as_ref().is_some_and(|p| p.serving.is_some());
+        let mut all =
+            (0..self.machines.len()).filter(|i| *i != self.owner && had(&self.machines[*i]));
+        all.next().expect("a former owner that is alive")
+    }
+
+    fn ask_former(&mut self) -> Done {
+        let i = self.former();
+        let p = self.machines[i].proc.as_ref().expect("it runs");
+        if p.serving().asked.is_some() {
+            return Ok(());
+        }
+        let mut ops = Ops::new();
+        ops.putfh(&self.uuid, ROOT_INO);
+        ops.setattr(&[(FATTR4_MODE, av_u32(0o700))]);
+        match self.ask(i, ops)? {
+            Ok((client, reply)) => self.reply(i, client, reply, true),
+            Err(answer) => {
+                self.note("-> no reply");
+                let p = self.machines[i].proc.as_mut().expect("it runs");
+                let asked = Asked {
+                    answer,
+                    confirms: true,
+                };
+                p.serving.as_mut().expect("asked").asked = Some(asked);
+                Ok(())
+            }
+        }
+    }
+
+    /// An entry of this kind that there is. In [`Self::run`] one time in 20 something
+    /// that there is not.
+    fn pick(&mut self, kind: u8) -> Option<Name> {
+        let there: Vec<Name> = self.look().of(kind).into_iter().cloned().collect();
+        let miss = self.rng.one_in(20) && self.runs;
+        let n = self.rng.below(there.len() as u64) as usize;
+        there.get(n).filter(|_| !miss).cloned()
+    }
+
+    fn dir(&mut self) -> u64 {
+        match self.rng.one_in(2) {
+            true => self.pick(FTYPE_DIR).map_or(ROOT_INO, |d| d.ino),
+            false => ROOT_INO,
+        }
+    }
+
+    fn name(&mut self) -> Vec<u8> {
+        format!("f{}", self.rng.below(NAMES)).into_bytes()
+    }
+
+    /// The request for `act`. Does its reply promise that the change stays?
+    fn request(&mut self, act: Act) -> (Ops, bool) {
+        let mut ops = Ops::new();
+        let uuid = self.uuid;
+        // No file has this number.
+        let file = self.pick(FTYPE_FILE);
+        let ino = file.as_ref().map_or(1 << 40, |f| f.ino);
+        let (dir, old) = match file {
+            Some(f) => (f.dir, f.name),
+            None => (ROOT_INO, b"none".to_vec()),
+        };
+        let to = (self.dir(), self.name());
+        match act {
+            Act::Create => {
+                let id = self.proc().serving().client_id;
+                let owner = format!("open{}", self.step);
+                ops.putfh(&uuid, to.0);
+                ops.open_create(id, owner.as_bytes(), 3, &to.1, 0o644);
+            }
+            Act::Mkdir => {
+                ops.putfh(&uuid, ROOT_INO);
+                ops.create_dir(format!("d{}", self.rng.below(DIRS)).as_bytes(), 0o755);
+            }
+            Act::Symlink => {
+                ops.putfh(&uuid, to.0);
+                ops.create_symlink(&to.1, format!("to{}", self.step).as_bytes());
+            }
+            Act::Link => {
+                ops.putfh(&uuid, ino);
+                ops.savefh();
+                ops.putfh(&uuid, to.0);
+                ops.link(&to.1);
+            }
+            Act::Write { stable } => {
+                // Mostly whole blocks, sometimes a part that begins in the middle.
+                let at = self.rng.below(BLOCKS) * BLOCK + self.rng.below(2) * 100;
+                let most = BLOCKS * BLOCK - at;
+                let len = [BLOCK, 2 * BLOCK, 700][self.rng.below(3) as usize].min(most);
+                let data: Vec<u8> = (0..len.div_ceil(8))
+                    .flat_map(|i| hash((self.step, i)).to_be_bytes())
+                    .collect();
+                ops.putfh(&uuid, ino);
+                ops.write(at, stable, &data[..len as usize]);
+            }
+            Act::CommitFile => {
+                ops.putfh(&uuid, ino);
+                ops.commit();
+            }
+            Act::Truncate => {
+                let size = self.rng.below(BLOCKS * BLOCK);
+                ops.putfh(&uuid, ino);
+                ops.setattr(&[(FATTR4_SIZE, av_u64(size))]);
+            }
+            Act::Chmod => {
+                let mode = 0o600 + self.rng.below(8) as u32;
+                ops.putfh(&uuid, ino);
+                ops.setattr(&[(FATTR4_MODE, av_u32(mode))]);
+            }
+            Act::Rename => {
+                ops.putfh(&uuid, dir);
+                ops.savefh();
+                ops.putfh(&uuid, to.0);
+                ops.rename(&old, &to.1);
+            }
+            Act::Unlink => {
+                ops.putfh(&uuid, dir);
+                ops.remove(&old);
+            }
+            Act::Rmdir => {
+                let name = self.pick(FTYPE_DIR).map_or(b"none".to_vec(), |d| d.name);
+                ops.putfh(&uuid, ROOT_INO);
+                ops.remove(&name);
+            }
+            act => unreachable!("{act:?} is no request"),
+        }
+        (ops, act != Act::Write { stable: UNSTABLE4 })
+    }
+
+    /// What an operator does, and a commit of everything.
+    fn beside(&mut self, act: Act) -> Done {
+        let p = self.proc();
+        assert!(
+            p.serving().asked.is_none() && !p.line.is_held(),
+            "a commit runs"
+        );
+        if act != Act::Snapshot {
+            p.line.hold_none();
+        }
+        if act == Act::Commit {
+            let done = self.commit();
+            self.note(if done { "-> ok" } else { "-> failed" });
+            return match done {
+                true => self.confirm(self.owner),
+                false => Ok(()),
+            };
+        }
+        let snaps: Vec<u64> = self.look().snaps.keys().copied().collect();
+        let (name, n) = (
+            format!("s{}", self.step),
+            self.rng.below(snaps.len() as u64),
+        );
+        let slot = Arc::clone(&self.proc().serving().slot);
+        let mut fs = slot
+            .fs
+            .write()
+            .map_err(|_| "a request crashed in a change")?;
+        let done = match (act, snaps.get(n as usize)) {
+            (Act::Snapshot, _) => fs.snapshot_create(name.as_bytes()).map(drop),
+            (_, Some(id)) => fs.snapshot_delete(*id),
+            (_, None) => Ok(()),
+        };
+        drop(fs);
+        self.note(if done.is_ok() { "-> ok" } else { "-> failed" });
+        self.see()?;
+        // The thread of the server would go on with it by the real clock.
+        while act == Act::DropSnapshot && slot.fs.read().unwrap().has_snapshot_work() {
+            if !self.commit() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&self) -> bool {
+        let s = self.proc().serving();
+        let done = s.slot.fs.write().unwrap().commit();
+        s.volume.wait_gc();
+        done.is_ok()
+    }
+
+    /// For a clean end.
+    fn commit_all(&mut self) -> Done {
+        self.proc().line.hold_none();
+        self.late_reply(self.owner)?;
+        match self.commit() {
+            true => Ok(()),
+            false => Err("the last commit failed".into()),
+        }
+    }
+
+    /// As the agent of a cluster does a planned move.
+    fn hand_over(&mut self) -> Done {
+        let other = self.other();
+        self.ready(other)?;
+        self.commit_all()?;
+        let to = self.machines[other].name.clone();
+        let p = self.proc_mut();
+        let s = p.serving.take().expect("it has the volume");
+        s.slot.close_gate();
+        {
+            let mut fs = s.slot.fs.write().unwrap();
+            s.volume.begin_handoff(&to).map_err(|e| e.to_string())?;
+            fs.commit().map_err(|e| e.to_string())?;
+        }
+        assert!(s.volume.handed_off());
+        s.stop.store(true, SeqCst);
+        drop(s.client);
+        s.thread.join().expect("the server");
+        s.shared.slots.remove(&s.slot.uuid());
+        self.take(other, &From::Kept)
+    }
+
+    // -- random steps --
+
+    /// Random steps, as many as [`Options::steps`] says.
+    pub fn run(&mut self) -> Result<(), String> {
+        self.runs = true;
+        for _ in 0..self.options.steps {
+            let act = self.choose();
+            self.act(act)?;
+        }
+        self.runs = false;
+        Ok(())
+    }
+
+    /// What has happened so far, one line for each step.
+    pub fn trace(&self) -> &[String] {
+        &self.trace
+    }
+
+    fn choose(&mut self) -> Act {
+        let fates = [Fate::Lost, Fate::Stored];
+        let fate = fates[self.rng.below(2) as usize];
+        let proves = self.start.proves();
+        if self.is_dead() {
+            return match self.rng.below(20) {
+                _ if self.held.is_some() && self.rng.one_in(2) => Act::LetGo(fate),
+                // While the volume is opened, or right after.
+                _ if self.armed.is_none() && self.rng.one_in(4) => self.choose_crash(fate),
+                0..=8 => Act::TakeOver,
+                9 if proves => Act::Flip,
+                10 if proves => Act::PutBack,
+                11 if proves => Act::OtherBoot,
+                _ => Act::Start {
+                    proof: self.can_prove() && self.rng.one_in(2),
+                },
+            };
+        }
+        let p = self.proc();
+        if p.serving().asked.is_some() || p.line.is_held() {
+            return match self.rng.below(4) {
+                0 => Act::Crash {
+                    power: self.rng.one_in(2),
+                    at: At::Now,
+                },
+                1 if self.proc().is_cut() => Act::TakeOver,
+                _ if self.proc().line.is_held() => Act::LetGo(fate),
+                _ => Act::Heal,
+            };
+        }
+        let cut = p.is_cut();
+        let former = (self.machines.iter().enumerate())
+            .any(|(i, m)| i != self.owner && m.proc.as_ref().is_some_and(|p| p.serving.is_some()));
+        let pass = |rng: &mut Rng, most| Act::Pass(SECOND * (1 + rng.below(most) as u32));
+        if self.armed.is_some() {
+            return self.choose_request();
+        }
+        match self.rng.below(100) {
+            0..=3 if former => Act::AskFormer,
+            4..=9 if former => Act::Heal,
+            0..=5 => pass(&mut self.rng, 9),
+            6 => pass(&mut self.rng, 20),
+            n if cut => match n {
+                7..=30 => Act::Heal,
+                31..=40 => Act::TakeOver,
+                _ => self.choose_request(),
+            },
+            7..=14 => self.choose_crash(fate),
+            15..=17 => Act::Cut,
+            18..=20 => Act::Hold,
+            21..=22 => Act::Move,
+            23 => Act::Stop,
+            24..=28 => Act::Commit,
+            29..=31 => Act::Snapshot,
+            32..=33 => Act::DropSnapshot,
+            34..=35 if proves => Act::Copy,
+            _ => self.choose_request(),
+        }
+    }
+
+    /// At once only if something runs.
+    fn choose_crash(&mut self, fate: Fate) -> Act {
+        let at = match self.rng.below(4) {
+            0 if !self.is_dead() => At::Now,
+            1 if self.start.proves() => At::Disk(self.rng.below(6)),
+            _ => At::Store(self.rng.below(6), fate),
+        };
+        Act::Crash {
+            power: self.rng.one_in(2),
+            at,
+        }
+    }
+
+    fn choose_request(&mut self) -> Act {
+        let n = self.rng.below(20);
+        let (files, dirs) = (self.look().of(FTYPE_FILE), self.look().of(FTYPE_DIR));
+        match n {
+            _ if files.is_empty() => Act::Create,
+            18 if dirs.is_empty() => Act::Mkdir,
+            0..=3 => Act::Create,
+            4 => Act::Mkdir,
+            5 => Act::Symlink,
+            6 => Act::Link,
+            7..=9 => Act::Write { stable: FILE_SYNC4 },
+            10..=12 => Act::Write { stable: UNSTABLE4 },
+            13..=14 => Act::CommitFile,
+            15 => Act::Truncate,
+            16 => Act::Chmod,
+            17 => Act::Rename,
+            18 => Act::Rmdir,
+            _ => Act::Unlink,
+        }
+    }
+
+    // -- the end --
+
+    /// Everybody dies, and the volume in the store is judged. Returns what happened,
+    /// one line for each step.
+    pub fn end(mut self) -> Result<Vec<String>, String> {
+        if !self.is_dead() {
+            let power = false;
+            self.act(Act::Crash { power, at: At::Now })?;
+        }
+        if self.held.is_some() {
+            self.act(Act::LetGo(Fate::Lost))?;
+        }
+        self.trace.push("end".into());
+        let store = Arc::clone(&self.store) as Arc<dyn Bucket>;
+        let opened = open_volume_read_only(store, ROOT, test_id(VOLUME), None);
+        let (fs, m) = opened.map_err(|e| format!("the volume cannot be opened: {e}"))?;
+        fs.check()
+            .map_err(|e| format!("the volume is damaged: {e}"))?;
+        let look = Look::at(&fs).map_err(|e| e.to_string())?;
+        let found = match self.options.level {
+            Level::S3 => self.history.opened(&look, m.generation, &From::Kept)?,
+            // What is missing is in the log of the owner.
+            Level::Local { .. } => self.history.find(&look, m.generation)?,
+        };
+        self.note(&format!("with state {found}"));
+        Ok(std::mem::take(&mut self.trace))
+    }
+}
+
+impl Drop for Sim {
+    /// Also after an error: nothing goes on in the background.
+    fn drop(&mut self) {
+        if let Some(h) = self.held.take() {
+            h.line.let_go(Fate::Lost);
+        }
+        for p in self.machines.iter_mut().filter_map(|m| m.proc.take()) {
+            p.line.cut();
+            if p.line.is_held() {
+                p.line.let_go(Fate::Lost);
+            }
+            if std::thread::panicking() {
+                // What hangs must not hang here too.
+                if let Some(s) = &p.serving {
+                    s.stop.store(true, SeqCst);
+                }
+                continue;
+            }
+            p.die(None);
+        }
+    }
+}
+
+/// Run seeds from 1 on, `short` of them. A failure names its seed.
+/// `CHURNFS_SIM_RUNS`: so many instead. `CHURNFS_SIM_SEED`: begin there, with one
+/// unless the other says more.
+pub fn seeds(short: u64, run: impl Fn(u64) -> Result<(), String>) {
+    let number = |name| {
+        let text = std::env::var(name).ok()?;
+        Some(
+            text.parse::<u64>()
+                .unwrap_or_else(|_| panic!("{name} is no number: {text}")),
+        )
+    };
+    let first = number("CHURNFS_SIM_SEED");
+    let runs = number("CHURNFS_SIM_RUNS").unwrap_or(if first.is_some() { 1 } else { short });
+    let first = first.unwrap_or(1);
+    for seed in first..first + runs {
+        match catch_unwind(AssertUnwindSafe(|| run(seed))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("CHURNFS_SIM_SEED={seed}: {e}"),
+            Err(_) => panic!("CHURNFS_SIM_SEED={seed}: a panic, see above"),
+        }
+    }
+}
