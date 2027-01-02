@@ -414,8 +414,8 @@ curl http://127.0.0.1:3049/healthz
 
 # Exit status 4: a storage error in the middle of a change. Nothing of that
 # change was committed; restart the server to reopen the last committed state.
-# If the error names a corrupt block, or status 4 repeats, restarting does not
-# help: clients resend the change and the server exits again. Keep the
+# If the error names a corrupt block or a missing object, or status 4 repeats,
+# restarting does not help: clients resend the change and the server exits again. Keep the
 # supervisor from restarting it, run churnfs-fsck and restore from a backup;
 # until then, serve with --read-only
 

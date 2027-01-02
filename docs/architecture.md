@@ -315,14 +315,28 @@ is safe because the content behind a number a root reaches does not change any m
 - Block numbers of a volume are never used again. A block that was freed
   meanwhile is not reached any more, and a changed file has another number.
 - Compaction moves a block but keeps its number and content. A fetch that finds the
-  old object gone looks at the newer segment table. If nothing refers to the block
-  any more and its segment is deleted, the fetch returns zeros, but no run asks for
-  that number again. Checksums are verified as for every read.
+  old object gone looks at the newer segment table. Checksums are verified as for
+  every read.
 - If a snapshot is deleted meanwhile, the next run does not find it.
 - A replica that changes to a newer generation has another device. What was fetched
   from the old one is then dropped.
 - If another node takes the volume over, the check before the reply decides, as for
   every read (below, *Ownership*).
+
+**When an object is not there.** That a fetch does not find an object says nothing
+yet: the block may have been freed meanwhile, and its object deleted. So the request
+runs again. If it does not ask for the block any more, it goes on. If it does, the
+object is lost, and the request gets [an error](#when-an-object-is-missing):
+
+- A number is never used twice, so a block that the last run reaches was in use
+  during the whole fetch.
+- The compaction deletes the old object of such a block only after the commit that
+  names the new one, and the device knows the new table before that. A fetch that
+  misses the old object therefore finds a newer table, and looks again.
+- So the newest table names an object that the store does not have.
+
+A hole is something else: a segment without an entry in the table was never written,
+and reads as zeros.
 
 **Why it ends.** What was fetched belongs to the request, and no cache limit evicts
 it, so each run gets at least one block further. Usually that takes one
@@ -470,8 +484,8 @@ An outage of the bucket is a delay for clients, not an error, and costs nobody a
 lock. An outage is every failed request that says nothing about the data: no
 connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
 400, also 401 and 403) and a missing bucket.
-Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
-image file. While the store fails, a line about it is logged once a minute.
+Damaged data and [a missing object](#when-an-object-is-missing) are no outage: they
+give `NFS4ERR_IO` at once, as does any error of an image file. While the store fails, a line about it is logged once a minute.
 One exception: on a full disk a change can still get `NFS4ERR_NOSPC`, because
 deleted blocks come back only with the commits after the outage.
 
@@ -520,6 +534,26 @@ not part of a commit.
 `NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
 that was made too late to be handed over is not confirmed: the connection is
 closed.
+
+#### When an object is missing
+
+The store answers, but an object that the volume needs is not there. That is loss of
+data, and waiting does not help. Whatever does not need that object goes on working.
+
+| Who needs it | What happens |
+|---|---|
+| A request | `NFS4ERR_IO`, never zeros and never "no such file". A change fails before its first step, so nothing is half done (the exception: [item 5.11](plan-items.md#511-large-deletes-in-batches-m)), and the connection stays |
+| READDIR, for the attributes of one entry | The name is listed, with `NFS4ERR_IO` in its attribute `rdattr_error`. If the client did not ask for that attribute, the READDIR fails. The same for a damaged inode |
+| A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again |
+| The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
+| The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
+| The next owner | It opens the volume, unless that needs the object: for the segment table, or to find the newest snapshot and unfinished deletions |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each object |
+
+The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
+object once a minute and at most 20 of them, and [counts](metrics.md#server) these
+reads. Nothing is repaired. If the object is put back, for example from a bucket that
+keeps old versions, reads work again without a restart.
 
 ### Stopping a server
 

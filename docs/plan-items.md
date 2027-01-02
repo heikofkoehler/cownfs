@@ -911,6 +911,8 @@ From 3.18: a commit frees at least as many pieces as the one before queued, so a
 
 From 3.22: with batches of limited size a delete never needs more blocks than one request may fetch. Then `MAX_BLOCKS` in wanted.rs, `Wanted::is_full` and the lock for large changes in slot.rs (`large_change`) go away.
 
+From V4.2: a change that finds out only after its first step that a tree node is missing still ends the process with exit status 4, as it does for a damaged one. That can happen to a delete with more blocks than one request may fetch, after 128 rounds, and for a block that was not foreseen. With batches the first case goes away.
+
 *Local log*: the record is the unlink. The batches are internal work without a record and run again after a replay from the orphan list.
 
 ### 5.12 Streaming check (M)
@@ -1053,6 +1055,8 @@ Tests: a kernel client makes, reads and removes one; `mkdir -p`; a name that was
 
 ### V4.2 A missing segment is an error that names the object (S)
 
+*Merged.* What happens then: [architecture.md](architecture.md#when-an-object-is-missing).
+
 The segment device returns zeros for a missing object today. The checksum then fails and hides the cause. Branches make this case possible in normal operation.
 
 object/segment.rs. A hole still reads as zeros.
@@ -1074,6 +1078,15 @@ object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited se
 Since 5.5: `TableRoot::locate` on that table gives the object, the offset and the length of a segment (`Location`), also after several moves. No other index is needed, since segment numbers never change. The parent compacts by its own table, so its live map must count what its branches use (V4.3). A branch must not compact inherited segments: its searches start at its first own number.
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
+
+From V4.2, for V4.3 to V4.6:
+
+- There is one error for a missing object and one test for it, `missing_object` in core/health.rs. It names the volume that reads (here the fork), the object with its full key, which shows the parent, and the block.
+- `SegmentDevice::with_view` is the only place where "not found" leads to a second look. This item extends it: after a miss of an object of the parent, read the parent's newest manifest, look again if it is newer, and only then return the error.
+- [Why a second miss means loss](architecture.md#reads-and-the-lock) holds for a fork only with that step, because the parent's compaction does not give the fork a new table. So V4.3 must not serve forks without this item, or must keep the parent's objects until it is there.
+- Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`).
+- A hole still reads as zeros. In a fork, a segment without an entry in its own table must mean "ask the table of the parent". Only without an entry in any table is it a hole.
+- V4.8 can print `SegmentAudit::missing_objects`.
 
 ### V4.5 Branches: fork entry and first use **F** (L)
 
