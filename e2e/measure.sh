@@ -242,7 +242,7 @@ loads() {  # of the host and of the kernel that runs the containers
 unpack() {  # unpack <unpackers> <files> <delay>
   local u=$1 n=$2 ms=$3 each=$(($2 / $1)) load0 load1 peak secs note="" id code range
   local opens writes commits puts put_s put_n put_ms sent requests kinds others memory
-  BAD=0
+  BAD=0; rm -f "$TMP/anon"
   CHURNFS_RUN=$(date +%s)
   bg "${DC[@]}" up -d --wait --quiet-pull server \
     && bg "${DC[@]}" up -d --no-deps --wait client \
