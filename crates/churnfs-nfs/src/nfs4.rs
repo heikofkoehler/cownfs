@@ -1315,6 +1315,10 @@ pub struct FileAttrs {
     pub ftype: u32,
     pub size: u64,
     pub fileid: u64,
+    /// The fileid of the directory entry that this object is mounted on, for the root
+    /// of a filesystem. Every node must give the same number: Linux takes another one
+    /// for another directory, and detaches the mount there. Otherwise `fileid`.
+    pub mounted_on: u64,
     pub mode: u32,
     pub nlink: u32,
     pub fsid_major: u64,
@@ -1624,7 +1628,7 @@ impl AttrValues {
         }
         // 55 — MOUNTED_ON_FILEID
         if requested.wants(FATTR4_MOUNTED_ON_FILEID) {
-            set(FATTR4_MOUNTED_ON_FILEID, &mut |w| w.u64(a.fileid));
+            set(FATTR4_MOUNTED_ON_FILEID, &mut |w| w.u64(a.mounted_on));
         }
         AttrValues {
             mask: out_mask,
@@ -1802,6 +1806,7 @@ mod tests {
             ftype: NF4DIR,
             size: 1234,
             fileid: 7,
+            mounted_on: 7,
             mode: 0o755,
             nlink: 3,
             fsid_major: 0x1111_2222_3333_4444,

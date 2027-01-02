@@ -24,7 +24,7 @@ use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
 };
-use common::{establish_client, NfsClient, Ops, Reply};
+use common::{attr_raw, attr_u64, establish_client, NfsClient, Ops, Reply};
 use nodes::{locations, rounds, Node, ROOT};
 
 /// A bucket with one volume, `va` at the junction `a`, and its uuid.
@@ -199,6 +199,51 @@ fn a_lookup_in_a_volume_that_moved_is_no_referral() {
     rounds(&[&n2], "va taken", || owns(&n2));
     assert_eq!(lookup(&mut c), NFS4ERR_NOENT);
     drop(c);
+    n1.stop();
+    n2.stop();
+}
+
+/// The root of a volume has the same numbers at each node, served there or not.
+/// Otherwise Linux takes it for another directory after a move, and detaches the
+/// mount.
+#[test]
+fn a_volume_is_the_same_directory_at_each_node() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    let directory = |n: &Node| {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.lookup(b"a");
+        ops.getattr(&[
+            nfs4::FATTR4_FSID,
+            nfs4::FATTR4_MOUNTED_ON_FILEID,
+            nfs4::FATTR4_FS_LOCATIONS,
+        ]);
+        let (status, res) = NfsClient::connect(&n.addr).call(b"directory", ops);
+        assert_eq!(status, NFS4_OK);
+        let Reply::Attrs(a) = &res[2] else {
+            panic!("{res:?}")
+        };
+        (
+            attr_raw(a, nfs4::FATTR4_FSID).to_vec(),
+            attr_u64(a, nfs4::FATTR4_MOUNTED_ON_FILEID),
+        )
+    };
+    let served = directory(&n1);
+    assert_ne!(served.1, ROOT_INO);
+    assert_eq!(directory(&n2), served);
+    n1.agent.request_move("a", "n2").unwrap();
+    rounds(&[&n1, &n2], "va moved", || owns(&n2));
+    assert_eq!(directory(&n2), served);
+    // Its own number stays that of a root.
+    let mut ops = Ops::new();
+    ops.putfh(&va, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_FILEID]);
+    let (_, res) = NfsClient::connect(&n2.addr).call(b"own", ops);
+    let Reply::Attrs(a) = &res[1] else {
+        panic!("{res:?}")
+    };
+    assert_eq!(attr_u64(a, nfs4::FATTR4_FILEID), ROOT_INO);
     n1.stop();
     n2.stop();
 }
