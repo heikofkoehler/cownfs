@@ -15,7 +15,8 @@ use churnfs_core::wanted::Wanted;
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_NOENT};
 use churnfs_nfs::slot::VolumeSlot;
 use churnfs_nfs::snapshot_sched::{SchedEvent, SnapshotPolicy};
-use churnfs_object::{BucketOp, Fault};
+use churnfs_object::segment::{decode_segment, encode_segment};
+use churnfs_object::{Bucket, BucketOp, Fault};
 use cold::{Rig, TIMEOUT};
 
 const BLOCK: usize = 4096;
@@ -129,6 +130,53 @@ fn a_broken_deletion_stops_nobody() {
     // Nothing of it was done by half.
     r.net.heal();
     slot.fs.read().unwrap().check().unwrap();
+}
+
+/// The store lost the lists, or they are damaged in a way that only shows when
+/// a node is used. The deletion stops as above, and the commits go on.
+#[test]
+fn a_deletion_without_its_lists_stops_nobody() {
+    for lost in [true, false] {
+        let r = Rig::with(scattered);
+        let slot = r.srv.shared.slot();
+        let id = id_of(&slot.fs.read().unwrap(), b"big").unwrap();
+        let mut before = Vec::new();
+        delete(&slot, id, || {
+            for key in r.net.list_after("r/vol/v", None).unwrap() {
+                let segno = key.split("/seg/00000001/").nth(1);
+                let segno = segno.and_then(|s| u64::from_str_radix(s, 16).ok());
+                if segno.is_none() && !(lost && key.contains("/pack/")) {
+                    continue;
+                }
+                let raw = r.net.get(&key).unwrap().unwrap();
+                r.net.delete(&key).unwrap();
+                if let (false, Some(segno)) = (lost, segno) {
+                    // A right segment with wrong blocks.
+                    let mut blocks = decode_segment(&raw, segno, Some(1)).unwrap();
+                    blocks
+                        .iter_mut()
+                        .skip(2000)
+                        .step_by(BLOCK)
+                        .for_each(|b| *b ^= 1);
+                    let bad = encode_segment(segno, 1, &blocks);
+                    r.net.put_create(&key, bad).unwrap();
+                }
+                before.push((key, raw));
+            }
+        });
+        assert!(!before.is_empty());
+        let mut c = r.client();
+        for i in 0..3 {
+            let mut ops = r.at(r.warm);
+            ops.write(0, FILE_SYNC4, &[i; BLOCK]);
+            c.check_ok(b"write", ops);
+        }
+        assert!(!slot.fs.read().unwrap().has_snapshot_work(), "lost: {lost}");
+        for (key, raw) in before {
+            r.net.put(&key, raw).unwrap();
+        }
+        slot.fs.read().unwrap().check().unwrap();
+    }
 }
 
 /// The scheduler waits for the commit with the change, not for the end of the

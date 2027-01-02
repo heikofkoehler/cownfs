@@ -59,7 +59,9 @@ pub trait BlockDevice: Send + Sync {
     /// Like [`BlockDevice::read_blocks`], but never ask a store. The blocks
     /// that only the store has are added to `missing`, and their part of `buf`
     /// means nothing. Only blocks that cannot change any more may be named
-    /// there. The default is for devices that have no store behind them.
+    /// there. The blocks of one range are in one object of the store, so if
+    /// that is missing, it says nothing about the other ranges. The default is
+    /// for devices that have no store behind them.
     fn read_cached(
         &self,
         start: u64,

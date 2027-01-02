@@ -343,6 +343,8 @@ fn check_generation(
             }
             if !a.missing.is_empty() {
                 out.push(format!("MISSING SEGMENTS: {:?}", a.missing));
+                let named = a.missing_objects.iter();
+                out.extend(named.map(|object| format!("missing: {object}")));
                 healthy = false;
             }
             for wrong in &a.wrong_packs {

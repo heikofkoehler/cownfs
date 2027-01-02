@@ -9,9 +9,11 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::health::missing_object;
 use churnfs_core::volume::CHANGE_STEP;
 use churnfs_object::manifest::ManifestLog;
 use churnfs_object::{
@@ -638,4 +640,64 @@ fn write_after_empty_stage_is_committed_once() {
 
     let (ro, _) = open_volume_read_only(store, "r", "v", None).unwrap();
     assert_eq!(ro.read(a, 0, 9).unwrap(), b"committed");
+}
+
+/// What the next owner finds if an object is gone: without the data of a file
+/// it opens the volume, and only that file cannot be read. Without the
+/// snapshots it does not, and says each time the same, so that the log of a
+/// server that tries again stays short.
+#[test]
+fn a_new_owner_and_a_missing_object() {
+    let store = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let data = pattern(100 * 4096, 1);
+    let mut inos = Vec::new();
+    // Too long for a pack, so each has an object of its own.
+    for name in [b"a", b"b"] {
+        let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &data).unwrap();
+        fs.debug_close_segment();
+        inos.push(ino);
+    }
+    fs.commit().unwrap();
+    // This writes all nodes again, in another object.
+    let c = fs.create(ROOT_INO, b"c", 0o644, 0, 0).unwrap();
+    fs.write(c, 0, b"c").unwrap();
+    fs.snapshot_create(b"s").unwrap();
+    fs.commit().unwrap();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let object = |n: u64| keys.segment(1, n / 512);
+    let of_a = object(fs.debug_extent_blocks(inos[0]).unwrap()[0]);
+    let of_b = object(fs.debug_extent_blocks(inos[1]).unwrap()[0]);
+    drop(fs);
+    let take = |key: &str| {
+        let raw = store.get(key).unwrap().unwrap();
+        store.delete(key).unwrap();
+        raw
+    };
+
+    let raw = take(&of_a);
+    let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let e = io::Error::other(fs.read(inos[0], 0, 10).unwrap_err());
+    assert_eq!(*missing_object(&e).unwrap().object, *of_a);
+    assert!(fs.read(inos[1], 0, data.len()).unwrap() == data);
+    drop(fs);
+    store.put_create(&of_a, raw).unwrap();
+
+    let nodes: Vec<String> = (store.object_keys().into_iter())
+        .filter(|k| (k.contains("/seg/") || k.contains("/pack/")) && *k != of_a && *k != of_b)
+        .collect();
+    let raw: Vec<_> = nodes.iter().map(|k| (k, take(k))).collect();
+    let open = || match open_volume(store.clone(), "r", "v", "n3") {
+        Ok(_) => panic!("opened without its snapshots"),
+        Err(e) => e.to_string(),
+    };
+    let first = open();
+    assert!(first.contains("volume v: r/vol/v/") && first.contains(" is missing, block "));
+    assert_eq!(open(), first);
+    for (key, raw) in raw {
+        store.put_create(key, raw).unwrap();
+    }
+    let (fs, _) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+    fs.check().unwrap();
 }

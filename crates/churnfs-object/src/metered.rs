@@ -334,6 +334,10 @@ fn length(data: &Option<Vec<u8>>) -> usize {
 /// that is left out would take the default of the trait, for `delete_many` a
 /// request per key.
 impl Bucket for MeteredBucket {
+    fn name(&self) -> Option<&str> {
+        self.inner.name()
+    }
+
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         let up = data.len();
         self.count(

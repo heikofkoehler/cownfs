@@ -197,7 +197,7 @@ impl Metrics {
     }
 }
 
-/// The waits for the object store.
+/// The waits for the object store, and what it turned out not to have.
 pub fn render_waits(health: &StoreHealth, out: &mut String) {
     let name = "churnfs_store_waiting";
     head(
@@ -207,6 +207,10 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
         "Commits and requests that wait because the store does not answer",
     );
     out.push_str(&format!("{name} {}\n", health.waits()));
+    let name = "churnfs_missing_object_reads_total";
+    let help = "Reads and commits that failed because an object of a volume is not in the store";
+    head(out, name, "counter", help);
+    out.push_str(&format!("{name} {}\n", health.missing_reads()));
 }
 
 /// The compaction of all volumes, which share a few threads.

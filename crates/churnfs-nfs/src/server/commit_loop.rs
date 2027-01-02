@@ -10,7 +10,9 @@ use churnfs_core::wanted::Wanted;
 
 use super::waiting::{Fate, Ticket};
 use super::{fs_to_nfs, Session, CHANGES};
-use crate::nfs4::{AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, OPEN4_CREATE, OP_COMMIT};
+use crate::nfs4::{
+    AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
+};
 use crate::slot::VolumeSlot;
 use crate::throttle::Limit;
 use crate::xdr::Writer;
@@ -144,6 +146,7 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
         let outage = matches!(&result, Err(e) if e.is_outage());
         slot.commit_ended(outage);
         let Err(e) = result else {
+            slot.set_failing(false);
             return true;
         };
         if matches!(e, FsError::Fenced) || (outage && slot.gone()) {
@@ -176,6 +179,13 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
             std::thread::sleep(Duration::from_millis(100));
         }
         if injected || tries == 3 {
+            // A page of the segment table. What the commit needs of a block
+            // was reported by the read of it.
+            let lost = e.missing_object().filter(|m| m.block.is_none());
+            if let Some(m) = lost.filter(|_| !slot.gone()) {
+                health.lost(m);
+            }
+            slot.set_failing(true);
             if let Ok(f) = slot.fs.read() {
                 f.txg().set_error(format!("{e:?}"));
             }
@@ -188,7 +198,8 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
 /// What belongs to the next commit and may need the store, without the lock
 /// on the `Fs` while it waits for that: where the blocks go that only
 /// snapshots have, and one batch of the deletion of a snapshot. Writers wait
-/// for one batch at most. If what the batch needs cannot be read, the commit
+/// for one batch at most. If what the batch needs cannot be read, the deletion
+/// stops ([`churnfs_core::engine::Fs::stop_snapshot_work`]), and the commit
 /// goes on without it.
 fn before_stage(slot: &VolumeSlot) -> Result<(), FsError> {
     let poisoned = || FsError::Invalid("lock poisoned".to_string());
@@ -208,10 +219,10 @@ fn before_stage(slot: &VolumeSlot) -> Result<(), FsError> {
     let mut wanted = Wanted::default();
     for _ in 0..CHANGES {
         let mut fs = slot.fs.write().map_err(|_| poisoned())?;
-        let done = fs.try_change(&mut wanted, |fs| fs.snapshot_work());
-        drop(fs);
-        if let Some(done) = done {
-            return done.map(drop);
+        match fs.try_change(&mut wanted, |fs| fs.snapshot_work()) {
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(e)) => return fs.stop_snapshot_work(e),
+            None => drop(fs),
         }
         if let Err(e) = wanted.fetch() {
             let mut fs = slot.fs.write().map_err(|_| poisoned())?;
@@ -266,36 +277,67 @@ pub(super) fn changes_names(op: &Op) -> bool {
     }
 }
 
+/// The error for a change if `slot` has more uncommitted changes in memory
+/// than it may. NFS4ERR_DELAY while the commits are slow or the store does not
+/// answer. NFS4ERR_IO if they fail: the client would try again for ever.
+pub(super) fn over_limit(slot: &VolumeSlot) -> Option<u32> {
+    let full = {
+        let fs = slot.fs.read().unwrap();
+        fs.dirty_bytes() > fs.dirty_backpressure_threshold()
+    };
+    // Of a volume that may be another node's by now, nothing is known.
+    let fails = || slot.commits_fail() && slot.serving();
+    full.then(|| if fails() { NFS4ERR_IO } else { NFS4ERR_DELAY })
+}
+
 impl Session {
-    /// NFS4ERR_DELAY for a compound with metadata changes, while its volume
-    /// has more uncommitted changes in memory than it may: the store is slow
-    /// or does not answer, and nothing else would stop the clients. Asked
-    /// before the first operation, because an OPEN that is refused later
-    /// still counts for its owner's sequence number. (A WRITE asks for
-    /// itself.)
+    /// The error for a compound with metadata changes, while its volume has
+    /// more uncommitted changes in memory than it may ([`over_limit`]): nothing
+    /// else would stop the clients. Asked before the first operation, because
+    /// an OPEN that is refused later still counts for its owner's sequence
+    /// number. (A WRITE asks for itself.)
     pub(super) fn hold_back(&mut self, compound: &Compound) -> Option<OpResult> {
-        let first = compound.ops.first()?.number();
         let changes = |op: &Op| changes_names(op) || matches!(op, Op::LayoutCommit { .. });
         if !compound.ops.iter().any(changes) {
             return None;
         }
-        let full = |slot: &Arc<VolumeSlot>| {
-            let fs = slot.fs.read().unwrap();
-            fs.dirty_bytes() > fs.dirty_backpressure_threshold()
-        };
         let slots = &self.shared.slots;
-        let over = |op: &Op| match op {
-            Op::PutFh(AnyFileHandle::Live(h)) => slots.get(&h.fs_uuid).is_some_and(|s| full(&s)),
-            // From a root filehandle it can get into any volume.
-            Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => slots.all().iter().any(full),
-            _ => false,
+        let (mut delay, mut fail) = (false, false);
+        let mut see = |status| match status {
+            Some(NFS4ERR_DELAY) => delay = true,
+            Some(_) => fail = true,
+            None => {}
         };
-        if !compound.ops.iter().any(over) {
+        for op in &compound.ops {
+            match op {
+                Op::PutFh(AnyFileHandle::Live(h)) => {
+                    see(slots.get(&h.fs_uuid).and_then(|s| over_limit(&s)));
+                }
+                // From a root filehandle it can get into any volume, in a
+                // cluster also into one that is not open yet. The error of one
+                // of them is not for the others; a change of that one gets it
+                // from the commit it waits for.
+                Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => match &slots.all()[..] {
+                    [only] if self.shared.cluster.is_none() => see(over_limit(only)),
+                    all => (all.iter().map(|s| over_limit(s)))
+                        .filter(|status| *status != Some(NFS4ERR_IO))
+                        .for_each(&mut see),
+                },
+                _ => {}
+            }
+        }
+        if !delay && !fail {
             return None;
         }
-        self.refused = true;
         self.shared.throttle.refuse(Limit::Uncommitted);
-        Some(OpResult::err(first, NFS4ERR_DELAY))
+        if delay {
+            self.refused = true;
+            return Some(OpResult::err(compound.ops.first()?.number(), NFS4ERR_DELAY));
+        }
+        // An error for SEQUENCE would be one of the session.
+        let mut ops = compound.ops.iter();
+        let first = ops.find(|op| !matches!(op, Op::Sequence { .. }))?;
+        Some(OpResult::err(first.number(), NFS4ERR_IO))
     }
 
     /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).

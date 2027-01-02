@@ -79,9 +79,13 @@
 //! last ([`RecentPages`]). A page or an object that is
 //! missing may have been deleted because a newer generation does not need
 //! it, so the read starts over if there is one. If there is none, a missing
-//! page is an error: it would hide data.
+//! object is an error that names it ([`MissingObject`]).
+//!
+//! Zeros are only what was never written: a segment that the table does not
+//! have and this device did not store, and the offsets that an object does not
+//! hold.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -90,9 +94,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use churnfs_core::checksum::checksum32;
+use churnfs_core::health::{missing, missing_object, MissingObject};
 use churnfs_core::{Block, BLOCK_SIZE};
 
-use crate::bucket::{Bucket, CreateError};
+use crate::bucket::{object_name, Bucket, CreateError};
 use crate::keys::VolumeKeys;
 use crate::manifest::Manifest;
 use crate::segcache::{process_cache, CacheKey, Cached, SegmentCache, ENTRY_COST};
@@ -178,24 +183,6 @@ impl RecentPages {
         }
         pages.insert(name, recent);
     }
-}
-
-/// The error for a table page that is not in the bucket.
-#[derive(Debug)]
-struct MissingPage(String);
-
-impl fmt::Display for MissingPage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: a page of the segment table is missing", self.0)
-    }
-}
-
-impl std::error::Error for MissingPage {}
-
-/// Does `e` say that a table page is not there? Its content or an answer of
-/// the store that is no answer do not count.
-pub(crate) fn is_missing_page(e: &io::Error) -> bool {
-    e.get_ref().is_some_and(|e| e.is::<MissingPage>())
 }
 
 /// Encode a segment object from its blocks (offsets `0..blocks.len()`).
@@ -493,6 +480,9 @@ struct WriteState {
     /// The packs of the next commit, stored or not. They stay until the
     /// device reads through a table that has their segments.
     packs: Vec<PackPlan>,
+    /// Segments that were stored as objects of their own, as long as the same
+    /// holds for them.
+    stored: BTreeSet<u64>,
     /// For every sealed segment below this it is decided whether it goes into
     /// a pack.
     planned_to: u64,
@@ -688,7 +678,9 @@ impl SegmentDevice {
         // Only now: a reader that finds the plan gone finds the new table, if
         // not at once then when it looks again, see `with_view`.
         let known = |p: &PackPlan| p.parts.iter().all(|s| s.segno < end);
-        self.writes.lock().unwrap().packs.retain(|p| !known(p));
+        let mut w = self.writes.lock().unwrap();
+        w.packs.retain(|p| !known(p));
+        w.stored = w.stored.split_off(&end);
     }
 
     /// The packs that hold segments of `segments`, for the commit that adds
@@ -763,22 +755,38 @@ impl SegmentDevice {
         segno: u64,
     ) -> io::Result<Option<Location>> {
         if segno >= v.end {
-            return Ok(Some(self.new_place(segno)));
+            return Ok(self.new_place(segno));
         }
         Ok(v.table.locate(pages, segno)?)
     }
 
-    /// Where this device stores a segment that the table does not know. Ask
-    /// only after the view was read: a plan goes when a newer one is there.
-    fn new_place(&self, segno: u64) -> Location {
+    /// Where this device stored a segment that the table does not know. None:
+    /// it did not. Ask only after the view was read: a plan goes when a newer
+    /// one is there.
+    fn new_place(&self, segno: u64) -> Option<Location> {
         let w = self.writes.lock().unwrap();
         let in_pack = w.packs.iter().find_map(|p| {
             let i = p.parts.binary_search_by_key(&segno, |s| s.segno).ok()?;
             // The commit gives the pack its number. Reads need only the name.
             Some(p.place(u64::MAX, &p.parts[i]))
         });
-        in_pack.unwrap_or(Location::Own {
-            epoch: self.epoch as u32,
+        in_pack.or_else(|| {
+            let epoch = self.epoch as u32;
+            w.stored.contains(&segno).then_some(Location::Own { epoch })
+        })
+    }
+
+    /// What to call the object `key` in a message.
+    pub(crate) fn object_name(&self, key: &str) -> String {
+        object_name(self.bucket.as_ref(), key)
+    }
+
+    /// The error for an object that the store does not have.
+    fn lost(&self, key: &str, block: Option<u64>) -> io::Error {
+        missing(MissingObject {
+            volume: self.keys.volume().into(),
+            object: self.object_name(key).into(),
+            block,
         })
     }
 
@@ -867,8 +875,16 @@ impl SegmentDevice {
             let key = self.cache_key(&u.key, p.offset);
             cache.insert(key, Cached::Bytes(Arc::clone(&p.data)));
         }
+        // In one step with that: a reader finds it in the buffer, or finds
+        // where it is stored.
         let mut w = self.writes.lock().unwrap();
-        u.parts.iter().for_each(|p| drop(w.sealed.remove(&p.segno)));
+        for p in &u.parts {
+            // Not there: another `sync` stored it too, and was first.
+            let first = w.sealed.remove(&p.segno).is_some();
+            if first && u.parts.len() == 1 {
+                w.stored.insert(p.segno);
+            }
+        }
     }
 
     /// Store new table pages; idempotent. After an error any of them may
@@ -890,8 +906,10 @@ impl SegmentDevice {
         }
     }
 
-    fn fetch(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
-        self.with_view(|v| {
+    /// The content of segment `segno`, for a reader of block `block`. None: it
+    /// was never written.
+    fn fetch(&self, segno: u64, block: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let found = self.with_view(|v| {
             let Some(at) = self.location(self, v, segno)? else {
                 return Ok(None);
             };
@@ -912,15 +930,26 @@ impl SegmentDevice {
             })?;
             match found {
                 Some(Cached::Bytes(data)) => Ok(Some(data)),
-                None => Ok(None),
+                // Made here and not in the download, which readers of other
+                // blocks may share.
+                None => Err(self.lost(&object, Some(block))),
                 Some(Cached::Page(_)) => unreachable!("a segment has another key than a page"),
             }
+        });
+        found.map_err(|e| match missing_object(&e) {
+            // A page on the way to the segment.
+            Some(m) if m.block.is_none() => missing(MissingObject {
+                block: Some(block),
+                ..m.clone()
+            }),
+            _ => e,
         })
     }
 
     /// Run `read` with the table of the last committed generation. What it
-    /// does not find (`None`, or a missing page) may have been collected
-    /// since that was replaced: then it runs again with the newer one.
+    /// does not find (`None`, or a missing object) may have been collected
+    /// since that was replaced: then it runs again with the newer one. This is
+    /// the only place where "not found" leads to a second look.
     fn with_view<T>(
         &self,
         read: impl Fn(&TableView) -> io::Result<Option<T>>,
@@ -931,7 +960,7 @@ impl SegmentDevice {
             let found = read(&v);
             let missing = match &found {
                 Ok(found) => found.is_none(),
-                Err(e) => is_missing_page(e),
+                Err(e) => missing_object(e).is_some(),
             };
             if !missing || self.view().generation == v.generation {
                 return found;
@@ -951,8 +980,8 @@ impl SegmentDevice {
             Err(e) if e.get_ref().is_some_and(|e| e.is::<NotResident>()) => None,
             at => at?,
         };
-        // A segment that the table does not know may be one of a newer table:
-        // `with_view` decides that.
+        // A segment without a place may have one in a newer table: `with_view`
+        // decides that.
         let Some(at) = at else {
             return Ok(None);
         };
@@ -1104,10 +1133,7 @@ impl PageSource for SegmentDevice {
                 Ok(page)
             }
             Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
-            None => {
-                let missing = MissingPage(object);
-                Err(io::Error::new(io::ErrorKind::InvalidData, missing).into())
-            }
+            None => Err(self.lost(&object, None).into()),
         }
     }
 
@@ -1145,7 +1171,8 @@ impl BlockDevice for SegmentDevice {
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         self.by_segment(start, buf, |segno, off, part| {
             if !self.read_buffered(segno, off, part) {
-                copy_from(self.fetch(segno)?.as_deref(), off, part);
+                let block = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
+                copy_from(self.fetch(segno, block)?.as_deref(), off, part);
             }
             Ok(())
         })
@@ -1285,6 +1312,8 @@ impl BlockDevice for SegmentDevice {
 mod tests {
     use std::cell::RefCell;
     use std::time::Duration;
+
+    use churnfs_core::health::is_outage;
 
     use super::*;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, table, NoPages};
@@ -1994,6 +2023,176 @@ mod tests {
         assert_eq!(missing(&dev, 3, 1), (blk(3).to_vec(), vec![]));
     }
 
+    /// What the error says about `object`.
+    fn gone(object: &str, block: Option<u64>) -> MissingObject {
+        MissingObject {
+            volume: "v".into(),
+            object: object.into(),
+            block,
+        }
+    }
+
+    fn lost(dev: &SegmentDevice, n: u64) -> MissingObject {
+        let e = dev.read_block(n, &mut [0; BLOCK_SIZE]).unwrap_err();
+        assert!(!is_outage(&e), "{e}");
+        missing_object(&e).expect("the object is missing").clone()
+    }
+
+    #[test]
+    fn a_missing_segment_is_an_error_not_zeros() {
+        let (store, bucket, dev) = uploaded(3);
+        let key = dev.keys.segment(1, 1);
+        store.delete(&key).unwrap();
+        assert_eq!(lost(&dev, 9), gone(&key, Some(9)));
+        // Of a run, the first block in that segment.
+        let e = dev.read_blocks(6, &mut [0; 12 * BLOCK_SIZE]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("volume v: {key} is missing, block 8 needs it")
+        );
+        assert_eq!((read(&dev, 7), read(&dev, 16)), (blk(7), blk(16)));
+
+        // It is asked for each time, and nobody has to open the volume again
+        // once it is back.
+        let before = bucket.calls(BucketOp::Get);
+        assert_eq!(lost(&dev, 15), gone(&key, Some(15)));
+        assert_eq!(bucket.calls(BucketOp::Get), before + 1);
+        let payload: Vec<u8> = (8..16).flat_map(blk).collect();
+        store
+            .put_create(&key, encode_segment(1, 1, &payload))
+            .unwrap();
+        assert_eq!(read(&dev, 9), blk(9));
+    }
+
+    /// All segments in it are gone, before and after the commit.
+    #[test]
+    fn a_missing_pack_is_an_error_not_zeros() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let first = view(1, &[]);
+        let dev = device(store.clone(), &keys, 1, first.clone());
+        dev.set_cache_segments(0);
+        (0..3).for_each(|segno| fill(&dev, segno, 2));
+        dev.seal_below(24).unwrap();
+        dev.sync().unwrap();
+        let plans = dev.packs_for(0..3);
+        let key = keys.pack(&plans[0].name);
+        store.delete(&key).unwrap();
+        let all_gone = || {
+            for n in [0, 9, 17] {
+                assert_eq!(lost(&dev, n), gone(&key, Some(n)));
+            }
+        };
+        all_gone();
+        dev.set_table(committed(&first, &plans, 3));
+        all_gone();
+    }
+
+    /// The same for an object of one segment.
+    #[test]
+    fn an_uploaded_segment_that_is_lost_before_its_commit_is_an_error() {
+        let (store, keys, dev) = setup();
+        dev.set_cache_segments(0);
+        fill(&dev, 0, 8);
+        dev.seal_below(8).unwrap();
+        dev.sync().unwrap();
+        assert_eq!(read(&dev, 3), blk(3));
+        store.delete(&keys.segment(1, 0)).unwrap();
+        assert_eq!(lost(&dev, 3), gone(&keys.segment(1, 0), Some(3)));
+    }
+
+    #[test]
+    fn a_hole_still_reads_as_zeros() {
+        let store = Arc::new(MemObjectStore::new());
+        let bucket = Arc::new(FaultBucket::new(store.clone()));
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let dev = device(bucket.clone(), &keys, 1, view(1, &[]));
+        dev.set_cache_segments(0);
+        fill(&dev, 0, 2);
+        fill(&dev, 2, 8);
+        dev.seal_below(24).unwrap();
+        dev.sync().unwrap();
+        let zeros = |dev: &SegmentDevice, n| assert!(read(dev, n) == [0; BLOCK_SIZE], "block {n}");
+        // Not written: in a segment that has others, and in one without an
+        // object, which nobody asks for.
+        zeros(&dev, 5);
+        let before = bucket.calls(BucketOp::SegmentRead);
+        (8..16).chain(24..40).for_each(|n| zeros(&dev, n));
+        assert_eq!(bucket.calls(BucketOp::SegmentRead), before);
+
+        // The same once the table knows them.
+        let mut table = TableRoot::new(SB, 0);
+        for (segno, blocks) in [(0, 2), (2, 8)] {
+            let entry = Entry {
+                held: blocks,
+                live: Live::first(blocks),
+                at: at_epoch(1),
+                dead: None,
+            };
+            table.record(Change::Add { segno, entry }).unwrap();
+        }
+        let known = TableView {
+            generation: 2,
+            table: Arc::new(table),
+            end: 3,
+        };
+        dev.set_table(known.clone());
+        let reader = device(bucket.clone(), &keys, 2, known);
+        for dev in [&dev, &reader] {
+            zeros(dev, 5);
+            let before = bucket.calls(BucketOp::SegmentRead);
+            (8..16).chain(24..40).for_each(|n| zeros(dev, n));
+            assert_eq!(bucket.calls(BucketOp::SegmentRead), before);
+            assert_eq!((read(dev, 1), read(dev, 17)), (blk(1), blk(17)));
+        }
+    }
+
+    /// What a commit takes from the list of stored segments is in the table
+    /// before. A read must never miss it in both, or it would return zeros.
+    #[test]
+    fn a_read_while_a_segment_is_committed() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let first = view(1, &[]);
+        let dev = Arc::new(device(store.clone(), &keys, 1, first.clone()));
+        dev.set_cache_segments(0);
+        fill(&dev, 0, 8);
+        dev.seal_below(8).unwrap();
+        dev.sync().unwrap();
+        let next = committed(&first, &[], 1);
+        // Between both steps of the commit.
+        let at = Arc::clone(&dev);
+        HOOK.set(Some(Box::new(move || assert_eq!(read(&at, 3), blk(3)))));
+        dev.set_table(next.clone());
+        assert!(HOOK.take().is_none(), "nobody read");
+        assert!(dev.writes.lock().unwrap().stored.is_empty());
+
+        // A read with the old table, while the whole commit goes by.
+        fill(&dev, 1, 8);
+        dev.seal_below(16).unwrap();
+        dev.sync().unwrap();
+        let newest = committed(&next, &[], 2);
+        let at = Arc::clone(&dev);
+        HOOK.set(Some(Box::new(move || at.set_table(newest))));
+        assert_eq!(read(&dev, 11), blk(11));
+    }
+
+    /// Readers that wait for the same download get an error each, with the
+    /// block that they want.
+    #[test]
+    fn readers_of_a_missing_segment_each_name_their_block() {
+        let (store, bucket, dev) = uploaded(1);
+        let key = dev.keys.segment(1, 0);
+        store.delete(&key).unwrap();
+        bucket.set_delay(BucketOp::Get, Duration::from_millis(300));
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let (dev, key) = (&dev, &key);
+                s.spawn(move || assert_eq!(lost(dev, n), gone(key, Some(n))));
+            }
+        });
+    }
+
     /// Zeros would look like a file with holes, and a commit would store
     /// them.
     #[test]
@@ -2004,16 +2203,17 @@ mod tests {
         let mut b = [0; BLOCK_SIZE];
         let e = dev.read_block(3, &mut b).unwrap_err();
         assert!(e.to_string().contains(&page), "{e}");
-        assert!(is_missing_page(&e));
-        assert!(!churnfs_core::health::is_outage(&e));
-        dev.committed_live(&mut |_, _| panic!("visited"))
-            .unwrap_err();
+        assert_eq!(missing_object(&e), Some(&gone(&page, Some(3))));
+        assert!(!is_outage(&e));
+        let e = dev.committed_live(&mut |_, _| panic!("visited"));
+        let e = e.unwrap_err();
+        assert_eq!(missing_object(&e), Some(&gone(&page, None)));
         // A damaged one is not a missing one.
         let mut bad = raw.clone();
         bad[20] ^= 1;
         store.put_create(&page, bad).unwrap();
         let e = dev.read_block(3, &mut b).unwrap_err();
-        assert!(!is_missing_page(&e), "{e}");
+        assert!(missing_object(&e).is_none(), "{e}");
         store.overwrite_for_test(&page, raw);
         assert_eq!(read(&dev, 3), blk(3), "no failure is remembered");
         let mut seen = Vec::new();
@@ -2048,8 +2248,8 @@ mod tests {
         bucket.set_down(true);
         let mut b = [0; BLOCK_SIZE];
         let e = dev.read_block(3, &mut b).unwrap_err();
-        assert!(churnfs_core::health::is_outage(&e), "{e:?}");
-        assert!(!is_missing_page(&e));
+        assert!(is_outage(&e), "{e:?}");
+        assert!(missing_object(&e).is_none());
         bucket.heal();
         bucket.fail_nth(BucketOp::Get, "/page/", 1, Fault::After);
         dev.read_block(3, &mut b).unwrap_err();

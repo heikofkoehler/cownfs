@@ -6,7 +6,7 @@ use std::time::Instant;
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::health::patiently;
 
-use super::commit_loop::changes_names;
+use super::commit_loop::{changes_names, over_limit};
 use super::conn::only_reads;
 use super::waiting::{Ticket, Unsettled, Verdict};
 use super::{fs_to_nfs, lock_recover, Fh, Session};
@@ -337,8 +337,9 @@ impl Session {
         }
     }
 
-    /// NFS4ERR_DELAY for a compound that must not begin now. The gate first:
-    /// the others may wait for the lock of the filesystem.
+    /// The error for a compound that must not begin now. NFS4ERR_DELAY, and
+    /// `refused` is set, or an error that counts like one of its operations.
+    /// The gate first: the others may wait for the lock of the filesystem.
     fn keep_out(&mut self, compound: &Compound) -> Option<OpResult> {
         self.gate(compound)
             .or_else(|| self.hold_back(compound))
@@ -430,8 +431,9 @@ impl Session {
         // Throttle only new requests (a replay is served from the cache).
         // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
         // request with the same sequenceid.
-        if let Some(delay) = self.keep_out(compound) {
-            return vec![delay];
+        let kept_out = self.keep_out(compound);
+        if let Some(r) = kept_out.as_ref().filter(|_| self.refused) {
+            return vec![r.clone()];
         }
 
         // New request: SEQUENCE result first, then the rest of the compound.
@@ -450,7 +452,10 @@ impl Session {
         // The rest of the compound runs under this v4.1 session.
         self.session41 = Some(sessionid);
         let mut out = vec![seq_res];
-        self.run_each(&compound.ops[1..], &mut out);
+        match kept_out {
+            Some(failed) => out.push(failed),
+            None => self.run_each(&compound.ops[1..], &mut out),
+        }
         self.session41 = None;
         if self.refused {
             return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_DELAY)];
@@ -678,15 +683,11 @@ impl Session {
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 };
                 // P9: dirty-data backpressure — if uncommitted dirty bytes
-                // exceed the threshold, tell the client to retry later
-                // instead of growing memory without bound.
-                let over_pressure = {
-                    let fs = self.fs();
-                    fs.dirty_bytes() > fs.dirty_backpressure_threshold()
-                };
-                if over_pressure {
+                // exceed the threshold, refuse instead of growing memory
+                // without bound.
+                if let Some(status) = over_limit(self.slot()) {
                     self.shared.throttle.refuse(Limit::Uncommitted);
-                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
+                    return OpResult::err(OP_WRITE, status);
                 }
                 self.op_write(*offset, *stable, data)
             }

@@ -700,6 +700,10 @@ impl<'a> Pass<'a> {
             });
             for (r, raw) in now.iter().zip(objects) {
                 let raw = raw?;
+                if raw.is_none() {
+                    self.missing(&r.key);
+                    continue;
+                }
                 for (segno, e, at) in &r.parts {
                     self.stranded += at.map_or(0, |(_, len)| len);
                     let part = raw.as_ref().and_then(|raw| match *at {
@@ -773,7 +777,7 @@ impl<'a> Pass<'a> {
         self.left.insert(no);
         let key = self.v.keys.pack(&p.name);
         let Some(raw) = self.v.bucket.get(&key)? else {
-            self.bad.push(format!("{key} is missing"));
+            self.missing(&key);
             return Ok(());
         };
         let parts = match segments_of_pack(&raw) {
@@ -806,6 +810,12 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
+    /// The object `key` is not there. What the table has in it stays as it is.
+    fn missing(&mut self, key: &str) {
+        let object = self.v.dev.object_name(key);
+        self.bad.push(format!("{object} is missing"));
+    }
+
     /// Append segment `segno` to the new pack, with its live blocks alone.
     /// `raw` is its old object.
     fn add(&mut self, segno: u64, e: &Entry, raw: Option<&[u8]>) {
@@ -813,8 +823,8 @@ impl<'a> Pass<'a> {
             Location::Own { epoch } => epoch,
             Location::Pack { name, .. } => name.epoch,
         };
-        let missing = || io::Error::new(io::ErrorKind::NotFound, "the object is missing");
-        let found = raw.ok_or_else(missing);
+        let short = || io::Error::new(io::ErrorKind::InvalidData, "the object is too short");
+        let found = raw.ok_or_else(short);
         let (payload, held) = match found.and_then(|raw| decode_held(raw, segno, epoch as u64)) {
             Ok(found) => found,
             Err(e) => return self.bad.push(format!("segment {segno:#x}: {e}")),
