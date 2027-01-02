@@ -642,10 +642,10 @@ fn write_after_empty_stage_is_committed_once() {
     assert_eq!(ro.read(a, 0, 9).unwrap(), b"committed");
 }
 
-/// What the next owner finds if an object is gone: without the data of a file
-/// it opens the volume, and only that file cannot be read. Without the
-/// snapshots it does not, and says each time the same, so that the log of a
-/// server that tries again stays short.
+/// What the next owner finds if an object is gone. It opens the volume, since
+/// that reads neither a tree nor the segment table. Without the data of a file only that file cannot be
+/// read. Without the nodes every access names the object, a change does
+/// nothing, and after the object is back all is as before.
 #[test]
 fn a_new_owner_and_a_missing_object() {
     let store = Arc::new(MemObjectStore::new());
@@ -663,7 +663,7 @@ fn a_new_owner_and_a_missing_object() {
     // This writes all nodes again, in another object.
     let c = fs.create(ROOT_INO, b"c", 0o644, 0, 0).unwrap();
     fs.write(c, 0, b"c").unwrap();
-    fs.snapshot_create(b"s").unwrap();
+    let snapshot = fs.snapshot_create(b"s").unwrap();
     fs.commit().unwrap();
     let keys = VolumeKeys::new("r", "v").unwrap();
     let object = |n: u64| keys.segment(1, n / 512);
@@ -688,16 +688,25 @@ fn a_new_owner_and_a_missing_object() {
         .filter(|k| (k.contains("/seg/") || k.contains("/pack/")) && *k != of_a && *k != of_b)
         .collect();
     let raw: Vec<_> = nodes.iter().map(|k| (k, take(k))).collect();
-    let open = || match open_volume(store.clone(), "r", "v", "n3") {
-        Ok(_) => panic!("opened without its snapshots"),
-        Err(e) => e.to_string(),
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+    let names_it = |e: FsError| {
+        let e = io::Error::other(e);
+        let object = missing_object(&e).expect("names the object").object.clone();
+        assert!(nodes.iter().any(|k| **k == *object), "{object}");
     };
-    let first = open();
-    assert!(first.contains("volume v: r/vol/v/") && first.contains(" is missing, block "));
-    assert_eq!(open(), first);
+    names_it(fs.lookup(ROOT_INO, b"a").unwrap_err());
+    names_it(fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap_err());
+    names_it(fs.snapshot_list().unwrap_err());
+    names_it(fs.snapshot_delete(snapshot).unwrap_err());
     for (key, raw) in raw {
         store.put_create(key, raw).unwrap();
     }
-    let (fs, _) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+    assert_eq!(fs.lookup(ROOT_INO, b"d").unwrap(), None);
+    assert!(fs.read(inos[0], 0, data.len()).unwrap() == data);
+    fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+    let (fs, _) = open_volume(store.clone(), "r", "v", "n4").unwrap();
+    assert_eq!(fs.snapshot_list().unwrap().len(), 1);
     fs.check().unwrap();
 }
