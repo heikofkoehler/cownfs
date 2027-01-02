@@ -275,6 +275,13 @@ impl ClusterAgent {
         events: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
         let ns = Arc::new(NamespaceLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
+        // Before the session: no round helps if the table is of an earlier
+        // version or damaged. After another error the rounds ask again.
+        if let Err(e) = ns.table() {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                return Err(e);
+            }
+        }
         let ctl = Arc::new(ControlLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let lease = NodeLease::start(
             Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket)),
@@ -581,7 +588,7 @@ impl ClusterAgent {
             |m| (self.events)(AgentEvent::Note(m.to_string())),
             || self.is_unwanted(vol),
         )
-        .map_err(|e| std::io::Error::other(format!("take over {vol}: {e:?}")))?;
+        .map_err(|e| std::io::Error::other(format!("take over {vol} at /{name}: {e:?}")))?;
         let Some((fs, sink, why)) = got else {
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: no longer waiting for it"
@@ -859,6 +866,36 @@ mod tests {
         agent.finish(&slot, AgentEvent::Fenced { volume });
         assert!(slot.volume().is_some_and(|v| v.serving()) && !slot.serving());
         assert!(shared.slots.all().is_empty());
+        let _ = agent.lease().stop();
+    }
+
+    /// A table of an earlier version ends the start, before the node has a
+    /// session. A store that does not answer does not.
+    #[test]
+    fn a_node_does_not_join_an_old_cluster() {
+        let store = Arc::new(churnfs_object::MemObjectStore::new());
+        let table = "c/cluster/ns/00000000000000000001";
+        store.put(table, b"cowns1 1\n".to_vec()).unwrap();
+        let net = Arc::new(churnfs_object::FaultBucket::new(store.clone()));
+        let start = || {
+            let cfg = ClusterConfig {
+                bucket: net.clone(),
+                liveness_bucket: Some(store.clone()),
+                root: "c".into(),
+                node: "n1".into(),
+                liveness: LivenessPolicy::default(),
+                gc: None,
+                grace: Duration::ZERO,
+                address_of: Arc::new(|n: &str| n.to_string()),
+            };
+            ClusterAgent::new(cfg, &mut Shared::new(placeholder_fs()), |_| {})
+        };
+        let e = start().err().expect("an old table").to_string();
+        assert!(e.contains("earlier version of ChurnFS"), "{e}");
+        assert_eq!(store.object_keys(), [table]);
+        net.set_down(true);
+        let agent = start().unwrap();
+        assert!(agent.round().is_err());
         let _ = agent.lease().stop();
     }
 

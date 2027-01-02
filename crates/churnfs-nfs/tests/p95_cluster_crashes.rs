@@ -203,7 +203,8 @@ fn clients_wait(rig: &Rig, vol: usize, ino: u64) {
 }
 
 fn not_placed(vol: &str) -> String {
-    format!("volume {}: not placed", test_id(vol))
+    let name = vol.strip_prefix('v').unwrap();
+    format!("volume {} at /{name}: not placed", test_id(vol))
 }
 
 /// Wait until the controller could not place `va`, and nobody else complains.

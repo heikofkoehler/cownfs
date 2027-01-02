@@ -1270,7 +1270,8 @@ impl Controller {
                         }
                         // Only this volume has to wait.
                         Err(e) => {
-                            note(format!("volume {}: not placed: {e}", j.uuid));
+                            let (uuid, name) = (j.uuid, &j.name);
+                            note(format!("volume {uuid} at /{name}: not placed: {e}"));
                             skip.insert(j.uuid, Instant::now());
                             failures += 1;
                         }
@@ -2085,7 +2086,8 @@ mod tests {
         assert_eq!(assigned(&c), want);
         assert_eq!(w.lists() - lists, 3, "sessions, vc and vd");
         assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
-        assert!(n1.notes[0].starts_with(&format!("volume {}: not placed", test_id("vc"))));
+        let text = format!("volume {} at /vc: not placed: ", test_id("vc"));
+        assert!(n1.notes[0].starts_with(&text), "{:?}", n1.notes);
         // It is not tried again in the next round, though a node is free.
         w.beat(&["n4"]);
         let lists = w.lists();

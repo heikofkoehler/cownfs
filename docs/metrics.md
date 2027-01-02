@@ -59,7 +59,8 @@ none.
 
 One series per object volume this node owns; its label `volume` is the uuid. They end when the volume is moved
 away. Image files and read replicas have none. Which name a uuid has is in the log of the node: `serving volume <uuid>
-at /<name>`, or `took over <uri> ... (volume <uuid>)` on a single server.
+at /<name>`, or `took over <uri> ... (volume <uuid>)` on a single server. For a volume that no
+node gets, it is in the log of the controller: `volume <uuid> at /<name>: not placed`.
 
 | Name | Type | For |
 |---|---|---|
