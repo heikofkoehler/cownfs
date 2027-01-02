@@ -624,6 +624,8 @@ nfs/state/{locks,clients,steps,opens}.rs, server/{exec,ops_open}.rs. How it work
 
 Known limits: a CLOSE that comes again after a move or a restart gets `EXPIRED`; LOCKU looks at no filehandle (LKU5 of pynfs); in NFSv4.1 a state ID with the number 0, which means the current one, is not understood. A client at the limit of ranges gets `RESOURCE` and its program an I/O error, and the server shows that nowhere, so an operator cannot find the cause: 4.21 adds a counter.
 
+From 4.23: with the Linux client fcntl locks do not work at all. The reply to OPEN has no flags (`encode_open_response` in server/ops_open.rs), and without `OPEN4_RESULT_LOCKTYPE_POSIX` (4) Linux answers ENOLCK itself and sends no LOCK. With that flag locks worked in a trial, and outlived a drain and a move. 4.11b tests it.
+
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
 *Merged.*
@@ -667,6 +669,10 @@ nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layout
 Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
 Two records share a lease from the moment the second one is known: `apply` does it for a record that came by a move, `confirm` for a client that registers later. Set no lease in another way than by `renew` or `Lease::new`, and never replace that of a known record: requests that run count on it.
+
+From 4.23: the OK to a RENEW in a question for a new place, and `LEASE_MOVED`, make Linux take its lease for renewed. So it may hear only 60 s later that this node has started again, and must still find the grace period open (90 s by default).
+
+Also seen there, before and after 4.23: after a move, and once the client has closed all its files, its next OPEN gets BAD_SEQID. Linux logs "returned a bad sequence-id error", takes a new open owner and goes on; no program notices. Probably the number of an owner whose last step was a CLOSE is lost, as noted above from 4.4.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -751,6 +757,10 @@ From 3.10: a request that starts at the root and changes something looks at ever
 
 Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, mod.rs, admin.rs). `Agent::act` takes one volume per round, which for 250,000 would take six days. Take many at once, within a limit for the node (start with 256), and first those that a client waits for.
 
+From 4.23: a node that serves no volume sends an idle client of an earlier start to look for its volumes (`Session::sends_away`, LEASE_MOVED). One that serves a volume says STALE_CLIENTID, because the client may have something to reclaim in it. With several volumes per node that is the usual case, and an open file in a volume that went elsewhere is lost then. So know for each served volume whether its last owner was this node: only then may a client have something to reclaim here. STALE_CLIENTID is right once the client has been told where its other volumes are.
+
+Also from 4.23: a node exits after it handed its volume over, and a client's question for the new place can be lost with it. The client had sent it on an open connection, got no answer and no end of the connection, and asked again after 60 s (`timeo`). A read waited 57 s then, without an error (once in six runs of a move by hand, Linux 6.8). It goes when a node stays up after a move; a stop or a crash keeps it.
+
 *Local log*: one log for all slots. Nothing in `Session::hold_back` or at the junction looks at the log of other volumes.
 
 From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
@@ -825,6 +835,10 @@ A volume with a live owner stays where it is, and the client is referred there, 
 A node that comes back after a crash finds the volumes that it had in `vols=`, and gives those away that are assigned to others (`NodeLease::left`, thread `hand-off` in nfs/cluster.rs). Without that list the node that wants a volume has to ask the owner named in the manifest. Each takeover also writes its volume there before the manifest (`intend`): one beat more, shared by all that wait.
 
 Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
+
+From 4.23: the lines `m <volume>` of the control log go with the map: a volume with a live owner stays there by itself. So should one whose node comes back with its log: today that node gives a volume away if the controller has assigned it to another one meanwhile (`Giving` in nfs/cluster.rs), also if nobody has it yet, and each such move can crash the kernel of a busy client. For each mounted volume that leaves a node, each connection that uses it causes two look-ups there, whatever the number of requests on it, and connections that ask at the same time share them. A look-up is a LIST and two GETs. At most 32 run at once (`MAX_LOOKUPS` in ns_exec.rs), about 500 a second at 20 ms per request, and clients beyond that wait. Raise it if a drain of many volumes needs it. A node that was killed is named as the owner until its session is broken; see 6.5.
+
+Also from 4.23: every move of a mounted volume can crash the kernel of a busy Linux client ([what is known](architecture.md#what-a-move-can-do-to-a-linux-client)). So do not move a volume that clients use if it can stay, not even for a drain: wait until they are quiet, or let 6.5 take the address along.
 
 *Local log*: a drain ends with no volume that has a mark. The load that a node publishes counts unsaved data, not the size of the log. A node that was killed may be back on its disk within seconds, with its session continued (3.36); so nobody is told to open its volumes before the session is broken, as today. The owner named in the manifest may not answer "full" or "draining" for a volume that it does not have open (3.36): nobody else can free it. It then takes the volume over and gives it up in one commit, without opening it to clients, and names the node that asked. That commit skips the numbers like any takeover (3.33), and says that a grace period is due, as for a volume that is moved during one (4.10). So it is not a "released" manifest in the sense of V2.1. Test: a lock, a crash, the session goes on, another node gets the volume: the lock can be reclaimed, and the handle of a lost file is STALE. If the volume has records in the log, it replays them first.
 
@@ -931,11 +945,22 @@ From 4.10: `StateManager::at_rest(volume)` is the first rule: no open, no lock, 
 
 ### 4.23 No I/O error when all nodes start again (S)
 
-`deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again: whether it was whole is not known. Two other runs of the check, on the commits merged just before, passed.
+*Merged in part; stays open until 6.5.* The server now gives every answer that the client needs, and no mount failed in the tests below. But a mount still fails if the new owner is killed just after the move (6.5), and a move can [crash the kernel of the client](architecture.md#what-a-move-can-do-to-a-linux-client). Only an address that moves with the volume prevents both. `deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again. There were two causes, found with the real servers and the client of Linux 6.8:
 
-The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
+1. **The client gave up**, and that was so for every move, drain and crash after which the old owner came back, not only when all nodes start. The old owner is a new process and answered the client's question for the new place with STALE_CLIENTID. Linux takes that, or an answer without a place, for the end of the move, and every later MOVED of the mount is an I/O error. Nodes could also send a client in a circle, which hung its mount for good, and a client that was idle lost its open files.
+2. **The volume moved though its owner was back.** The node that started first did not see the owner's new session yet and assigned the volume to itself. The owner then handed it over, since a decision of the controller looked like the move of an operator.
 
-nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
+How it works now is in the architecture: [clients](architecture.md#clients-of-a-volume-that-has-moved) and [placement](architecture.md#placement-and-failover). Tests: `p100_moved_clients.rs`, and a step of `deploy/check.sh` that restarts one node after the other with files open. What stays is noted under 4.10, 4.13, 4.16, 6.5 and 6.6, and for locks under 4.7.
+
+Measured with Linux 6.8, two clients with five programs each and one idle client, in a VM of its own. The volume moves to and fro, or its owner is restarted:
+
+| | Actions | Mounts lost | Crashes of the client's kernel |
+| --- | --- | --- | --- |
+| Moves, before the second address | 40 | 12 | 3 |
+| Moves | 89 | 0 | 5 |
+| Restarts of the owner | 21 | 0 | 1 |
+
+In the moves of the second row the clients had the root of both nodes mounted; 58 moves without that, on earlier builds of this change, lost no mount either and gave four crashes. To answer all requests that Linux can repeat at the new node with LEASE_MOVED, and not only LOOKUP, does not work: programs then hung for more than 200 s in two of seven moves. To repeat the moves: `MOVES=30 deploy/check.sh` in a VM, never on a machine that is used for something else. With 20 it ended in such a crash at the 18th, and no call of a program had failed before.
 
 From 4.10: in the log of the run, n1 handed the volume over inside its own grace period. The next owner then skipped the grace period and knew none of the opens that had not been reclaimed. That is repaired: it runs a full one now. Whether it was the cause of the error is not known.
 
@@ -1245,6 +1270,8 @@ The go decision depends on a tested restore.
 
 object/backup.rs, binary. Into an empty prefix under a new uuid. Test between two RustFS instances, since one bucket on one disk is no backup.
 
+From 4.23: the `change` of the root directory is the generation of the junction table. If that comes back from a backup, the same number can return with other junctions, and a client that has seen it keeps the old names. So say in the manual: mount again after a restore.
+
 *Local log*: a restored volume has a new uuid and no mark, so no log on any node fits it.
 
 From 5.7: it keeps the `name_key` of the original, although its uuid is new. With another key no name is found, and only `churnfs-fsck` shows it. The test looks files up by name.
@@ -1269,7 +1296,7 @@ The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 8 s to judge what is left in the log, 5 s to close it, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and in a virtual machine of its own. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 8 s to judge what is left in the log, 5 s to close it, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
 
 - 3.37 (done): the log of a server is in `StateDirectory=churnfs/%i` of the unit, which is the default path of `--log-dir`, and in one named volume for each server in the example. The `ENTRYPOINT` ends with `--log-dir none`; of this option alone the last value counts (`last_wins` of `Options::parse`), and any other one given twice is an error. deploy_files.rs adds up the limits of a stop. The sum is over 88 s, so a new step needs a longer stop time in both files: add it there.
 - 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
@@ -1583,6 +1610,12 @@ Density (decisions 17 and 18): the survivor may already be near its limits for v
 
 From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
 
+From 4.23: a client that is sent to a node that has just died waits there until that node answers again, for good if it never does. If the volume comes back to the first node meanwhile, the mount hangs (seen with Linux 6.8). Only an address that is taken over ends this. That is so too if the killed node is up again after seconds. And if its machine refuses the connection, as it does while the new process waits up to 15 s for its old session, the mount gives I/O errors for good (error 6 in the kernel log; seen each time in three tries). Until this item, a node could open a connection to the new owner before it names it, and answer DELAY if that fails; then the nodes must reach each other on the NFS port. Test it: the owner is killed, and a client follows a referral to it in the 15 s before its session is broken.
+
+Also from 4.23: this item is the only cure for the [crash of the client's kernel](architecture.md#what-a-move-can-do-to-a-linux-client), since a client whose address stays does not move. It may also be what crashed the VM that our containers share, earlier. So test moves only in a VM of their own: `MOVES=30 deploy/check.sh`, several clients with several programs, and look for `Oops` in the kernel log as well as for `migration`. A planned move then has to take the address along too, which the text above plans only for a dead node. With IPv6 a mount is also lost if the client has requests on their way, because a node has no second address to name (`Session::own_place`).
+
+Also from 4.23: when a directory changes, Linux looks up the volumes mounted in it again, and detaches the mount of each one that this node has begun or stopped to serve since the last time, because a referral has no filehandle ([what it does](architecture.md#what-a-move-can-do-to-a-linux-client)). For the root that happens only when a junction comes or goes, but for a directory of a volume (V5.2) or `.branches` ([F5](#answers-of-411a)) with every new name. So the answer to a LOOKUP must depend on the address and not on the process: a volume that belongs to another address than the one the client has come to is a referral, also if this node serves both. Then it changes only when a volume gets another address. Test with `deploy/check.sh`, which compares the mounts.
+
 From 4.9: thousands of clients that register at once cost time that grows with the square of their number, because each SETCLIENTID looks at the leases of all clients, and RENEW, OPEN and LOCK at those of one of the 64 buckets. This was so before 4.9, which made each look several times slower. Measured on Linux with 4 CPUs on a busy machine: 0.5 ms for a SETCLIENTID with 20,000 clients, so 5 s of CPU until all are registered, or 10 s if they come to a node that has as many already, and 1.3 to 2.1 ms with 50,000. With 200,000, in another run, 8 to 10 ms, and 0.12 to 0.17 ms for an OPEN. Remedy: each bucket remembers the earliest end of a lease that its last scan saw, and is not scanned again before that; in a trial a SETCLIENTID then took 7 µs with any number of clients. The remembered time must be set back when a client is added, when a record gets the `Lease` of another one (4.10), and when a test shortens or ends leases (`set_lease`, `end_lease`). The trial did not do all of that, and `a_use_of_either_id_keeps_both` failed. `many_clients` in `open_state_scale` prints the times.
 
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
@@ -1594,6 +1627,8 @@ Ends the grace period early for volumes nobody used, which matters when one node
 New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A session says whether its process writes such records. If it does, and there is no record of any epoch, nobody held state, so that a volume without opens costs no request. For that, an owner that starts a grace period, or gets state by a move, writes a record with the clients it knows of and the mark "grace not over" or "state unknown" before it serves, and if there was no record, before its takeover manifest, with a conditional create (a record left by a node that lost the takeover only costs a full grace period), and replaces or deletes it when the grace period ends. A record with such a mark, or one of an epoch before the previous owner's, means a full grace period; clients that it names may reclaim, and nobody is refused if the state was unknown. An unreadable record, or a session that does not say it, means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch is empty and has no mark, or if there is no record in the sense above. Test two crashes in a row, the second during the grace period. Test: upgrade from the frozen format with a client that holds a lock.
 
 From 3.27: a commit could also store the last reply of each client (4.0) or session slot (4.1) to a change that must not run twice. The next owner would then answer a repeated REMOVE or RENAME as the first one did, instead of `NOENT`. It belongs to the format, so decide before 5.19.
+
+From 4.23: a clean stop has the same effect as a crash for requests that were done but not answered: the client sends them again to the next owner. A stop could send the answers of finished requests first and only then close the connections. That needs no format.
 
 *Local log*: this record is for other nodes, so a client's first open waits for the bucket at both levels. Count what that costs a sandbox: one wait for each volume and client, not for each file.
 

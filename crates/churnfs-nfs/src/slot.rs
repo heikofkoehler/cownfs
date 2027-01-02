@@ -374,6 +374,11 @@ impl Slots {
         table.by_uuid.values().cloned().collect()
     }
 
+    /// Does this process serve nothing?
+    pub fn is_empty(&self) -> bool {
+        self.table.read().unwrap().by_uuid.is_empty()
+    }
+
     /// The server stops: begin that in every slot, and take no new one.
     /// Returns the slots, which stay in the table.
     pub fn stop(&self) -> Vec<Arc<VolumeSlot>> {

@@ -9,7 +9,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -199,9 +198,12 @@ fn text_record_tags() {
     let ctl = Control {
         generation: 4,
         controller: "n".into(),
-        assignments: BTreeMap::new(),
+        assignments: [(test_id("v"), "n2".to_string())].into(),
+        moving: [test_id("v")].into(),
     };
-    assert_eq!(ctl.encode(), b"cowctl1 4 n\n");
+    let v = "76000000000000000000000000000000";
+    let text = format!("cowctl1 4 n\na {v} n2\nm {v}\n");
+    assert_eq!(ctl.encode(), text.as_bytes());
 }
 
 /// A name outside a cluster, in use and given back.

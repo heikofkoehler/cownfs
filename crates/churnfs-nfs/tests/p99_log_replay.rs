@@ -26,7 +26,11 @@ use nodes::{Fate, Rig, RigOptions, ROOT};
 
 /// The last node is the controller, and is never hurt.
 fn rig(volumes: usize, nodes: usize) -> Rig {
-    Rig::new(RigOptions {
+    Rig::new(options(volumes, nodes))
+}
+
+fn options(volumes: usize, nodes: usize) -> RigOptions {
+    RigOptions {
         volumes,
         nodes,
         controller: nodes,
@@ -37,7 +41,7 @@ fn rig(volumes: usize, nodes: usize) -> Rig {
         },
         logs: true,
         ..RigOptions::default()
-    })
+    }
 }
 
 fn id(rig: &Rig, vol: usize) -> VolumeId {
@@ -109,6 +113,11 @@ fn kill(rig: &mut Rig, names: &[&str]) {
 
 /// The decision, whatever the controller thinks of it.
 fn assign(rig: &Rig, to: &[(usize, &str)]) {
+    decide(rig, to, true)
+}
+
+/// `moved`: an operator wants it. Otherwise the nodes were away for too long.
+fn decide(rig: &Rig, to: &[(usize, &str)], moved: bool) {
     let store = Arc::clone(&rig.store) as Arc<dyn Bucket>;
     let log = ControlLog::new(store, ROOT).unwrap();
     let to = to.iter().map(|(v, n)| (id(rig, *v), n.to_string()));
@@ -119,6 +128,7 @@ fn assign(rig: &Rig, to: &[(usize, &str)]) {
             generation: head.generation + 1,
             controller: head.controller,
             assignments: assignments.clone(),
+            moving: assignments.keys().copied().filter(|_| moved).collect(),
         })
         .unwrap()
     });
@@ -158,6 +168,26 @@ fn a_node_that_was_killed_goes_on() {
     assert_eq!(newest(&rig, 0).session, before.session);
 }
 
+/// What was replayed was confirmed before the crash, and only the log has it. So it goes to
+/// the bucket at once, also if nobody asks for a commit and commits are rare.
+#[test]
+fn what_was_replayed_does_not_wait_for_a_client() {
+    let mut rig = Rig::new(RigOptions {
+        on_demand: true,
+        ..options(1, 2)
+    });
+    confirm(&rig, 0, &["a"]);
+    kill(&mut rig, &["n1"]);
+    let before = newest(&rig, 0).log.expect("a mark");
+    rig.start("n1");
+    rig.until("the bucket has what was replayed", |rig| {
+        // Of a commit, and not of the takeover before it.
+        let m = newest(rig, 0);
+        m.epoch > before.epoch && m.log.is_none_or(|log| log.epoch == m.epoch)
+    });
+    has(&rig, 0, "n1", &["a"]);
+}
+
 /// The volume was moved while its node was away, and nobody uses it there.
 #[test]
 fn a_volume_at_rest_is_given_away() {
@@ -194,6 +224,25 @@ fn two_nodes_give_each_other_their_volumes() {
     rig.start("n2");
     has(&rig, 0, "n2", &["a"]);
     has(&rig, 1, "n1", &["b"]);
+}
+
+/// The same without an operator: the nodes were away when the controller decided.
+/// Wherever the volumes end, each has one owner, and nothing is lost.
+#[test]
+fn volumes_that_were_assigned_elsewhere_are_served() {
+    let mut rig = rig(2, 3);
+    confirm(&rig, 0, &["a"]);
+    confirm(&rig, 1, &["b"]);
+    kill(&mut rig, &["n1", "n2"]);
+    decide(&rig, &[(0, "n2"), (1, "n1")], false);
+    rig.start("n1");
+    rig.start("n2");
+    let owners = |r: &Rig| [0, 1].map(|v| r.serving(&r.vols[v].id));
+    rig.until("both", |r| owners(r).iter().all(|o| o.len() == 1));
+    for (vol, name) in [(0, "a"), (1, "b")] {
+        let at = rig.serving(&rig.vols[vol].id).remove(0);
+        has(&rig, vol, &at, &[name]);
+    }
 }
 
 /// Nobody wants the volume any more. What the log has of it is stored, so that it

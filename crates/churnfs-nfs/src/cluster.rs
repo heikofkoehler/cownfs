@@ -33,7 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::liveness::{AcceptLoss, Given};
+use churnfs_object::liveness::{read_session, AcceptLoss, Given};
 use churnfs_object::local_log::{LogDir, LogNotify};
 use churnfs_object::namespace::{
     Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
@@ -256,6 +256,7 @@ fn owners(
     events: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Owners {
     let (bucket, root) = (Arc::clone(&cfg.bucket), cfg.root.clone());
+    let this = cfg.node.clone();
     let events = Arc::clone(events);
     let note = move |m: String| events(AgentEvent::Note(m));
     let find_note = note.clone();
@@ -271,7 +272,25 @@ fn owners(
                 find_note(format!("volume {vol}: cannot find out who serves it: {e}"));
             }
         }
-        Ok(found?.map(|m| (m.generation, m.successor.unwrap_or(m.owner))))
+        let Some(m) = found? else { return Ok(None) };
+        if let Some(next) = m.successor {
+            return Ok(Some((m.generation, next)));
+        }
+        // An owner whose session has ended does not serve the volume any more,
+        // though the table may still have its node, or has it again. A client
+        // that is sent to a node that is down waits there, also if the volume
+        // comes back here. If the session cannot be read, the table decides.
+        if m.session != 0 && m.owner != this {
+            let ended = match read_session(&*bucket, &root, &m.owner, m.session) {
+                Ok(found) => found.is_none_or(|(o, _)| o.is_some_and(|o| o.state.is_final())),
+                Err(_) => false,
+            };
+            if ended {
+                // In no table: nobody.
+                return Ok(Some((m.generation, String::new())));
+            }
+        }
+        Ok(Some((m.generation, m.owner)))
     };
     let (members, me) = (Arc::clone(members), cfg.node.clone());
     let session = move |node: &str| {
@@ -656,7 +675,11 @@ impl ClusterAgent {
         let owned = self.owned_volume();
         match (owned, assigned) {
             (Some(have), want) if want != Some(have) => {
-                // Moved away: hand off to the node it is assigned to now.
+                // Moved away: hand off to the node it is assigned to now. But
+                // only if an operator wants that. Otherwise the controller did
+                // not know yet that this node has the volume, and will
+                // correct it.
+                let control = control.filter(|c| c.moving.contains(&have));
                 let to = control.and_then(|c| c.assignments.get(&have).cloned());
                 if let Some(to) = to {
                     self.hand_off(have, &to);
@@ -1162,6 +1185,7 @@ mod tests {
             generation: 1,
             controller: "n1".into(),
             assignments: [(test_id("va"), "n1".to_string())].into(),
+            ..Control::default()
         };
         assert!(agent.ctl.append(&placed).unwrap());
         let mut errors = Vec::new();

@@ -414,7 +414,7 @@ except when a program starts.
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
 | `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --cluster` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
-| `ctl/<gen>` | text: the controller, and one line `a <uuid> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
+| `ctl/<gen>` | text: the controller, one line `a <uuid> <node>` per assignment, and one line `m <uuid>` per volume that an operator [moves away](architecture.md#placement-and-failover) from its owner, until it has arrived | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
 | `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended, but 30 days after it if the session has the word `synced`, is the one that the claim of its node names, and did not stop cleanly: a node that comes back needs the word to judge its log. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
