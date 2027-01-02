@@ -503,7 +503,7 @@ nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and exis
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
-From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID.
+From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID. That first answer is known only in the process that gave it: the record of a LOCK (`LockRecord`) has neither the number of the open owner nor the ID of the request, so after a replay or a move a repeated LOCK runs again and gets the next state ID.
 
 From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
 
