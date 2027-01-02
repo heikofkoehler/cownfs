@@ -8,7 +8,7 @@
 
 #[path = "common/careless_store.rs"]
 mod careless_store;
-#[path = "common/image.rs"]
+#[path = "../../churnfs-core/tests/common/image.rs"]
 mod image_file;
 #[path = "common/port.rs"]
 mod port;

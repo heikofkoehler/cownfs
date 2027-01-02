@@ -1,6 +1,6 @@
 //! Reliability: lease races, checksum on snapshots, backup corruption.
 
-#[path = "../../churnfs-nfs/tests/common/image.rs"]
+#[path = "common/image.rs"]
 mod image;
 
 use churnfs_core::engine::{Fs, ROOT_INO};

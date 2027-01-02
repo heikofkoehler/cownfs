@@ -601,9 +601,10 @@ fn a_move_with_waiting_replies() {
         };
         send(0, &mut c, &mut opener);
         // An operation counts as run once its commit is there. On a slow machine
-        // the first ones may have theirs by now.
+        // the first ones have theirs before the last ones came: then all get it.
+        // No sum of the two: for a moment a reply counts in both.
         let ran = || r.ran("WRITE") + r.ran("CREATE") + r.ran("OPEN");
-        until("they wait", || r.waiting() + ran() >= 25);
+        until("they wait", || r.waiting() == 25 || ran() == 25);
         let slot = r.srv.shared.slot();
         let last;
         {

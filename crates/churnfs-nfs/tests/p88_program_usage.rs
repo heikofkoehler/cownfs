@@ -1,7 +1,7 @@
 //! Every program explains itself and refuses arguments it does not know,
 //! before it touches a file.
 
-#[path = "common/image.rs"]
+#[path = "../../churnfs-core/tests/common/image.rs"]
 mod image;
 
 use std::path::PathBuf;

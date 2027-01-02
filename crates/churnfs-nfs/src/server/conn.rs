@@ -389,7 +389,9 @@ fn serve_connection(
             held.moved(n);
         }
         while let Some(record) = rr.next_record()? {
-            // In this order, as above.
+            // Both are bound anew for the order in which they are dropped: first
+            // `record`, then `held`. So the bytes are freed before others may have
+            // the memory.
             let (mut held, record) = (held.take(), record);
             // There was room before the memory was taken, but replies can
             // grow: see `follow`.

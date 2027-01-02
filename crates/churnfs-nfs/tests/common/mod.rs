@@ -1760,6 +1760,7 @@ pub fn make_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8],
 }
 
 pub mod cluster;
+#[path = "../../../churnfs-core/tests/common/image.rs"]
 mod image;
 mod port;
 pub use image::{close_image, forget_lock};
