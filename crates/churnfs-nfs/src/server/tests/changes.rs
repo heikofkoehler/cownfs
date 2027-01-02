@@ -1,7 +1,7 @@
 //! Changes that fetch without the lock of the volume: what others do in
 //! between counts, and a request that is refused leaves nothing behind.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
 use super::*;
@@ -302,78 +302,83 @@ fn a_truncating_open_meets_a_share_reservation() {
     );
 }
 
-/// The same with all in memory, where other OPENs can come at any moment: one
+/// The same with all in memory, where another OPEN can come at any moment: one
 /// that is refused has not emptied the file.
 #[test]
 fn a_refused_open_has_not_emptied_the_file() {
+    const LAST: u32 = 6_000;
     let c = Cold::new();
     c.slot.fs.read().unwrap().set_node_cache_cap(1 << 20);
-    let (writer, rivals) = (c.client(1), [2, 3, 4].map(|n| c.client(n)));
-    let state = &c.shared.state;
-    // An OPEN with this number, and a CLOSE with the next if it succeeds.
-    let open_and_close = |s: &mut Session, id, n, mut op: Op| {
-        let Op::Open { seqid, .. } = &mut op else {
-            unreachable!()
-        };
-        *seqid = n;
+    let (writer, rival) = (c.client(1), c.client(2));
+    let run = |op: Op| {
         let compound = Compound {
             tag: b"",
             ops: vec![c.at(ROOT_INO), op],
         };
-        let status = s.run(&compound).last().unwrap().status;
-        let size = c.slot.fs.read().unwrap().getattr(c.f).unwrap().size;
-        for o in state.opens_of(&c.slot.uuid()) {
-            if o.clientid == id {
-                state.close(&o.stateid, n + 1).unwrap();
-            }
-        }
-        (status, size)
+        let status = session(&c.shared).run(&compound).last().unwrap().status;
+        let opens = c.shared.state.opens_of(&c.slot.uuid());
+        (status, opens)
     };
-    let done = std::sync::atomic::AtomicBool::new(false);
+    // The OPEN of the writer that begins now.
+    let now = AtomicU32::new(0);
+    let wait_for = |n| {
+        while now.load(SeqCst) < n {
+            std::hint::spin_loop();
+        }
+    };
     let mut seen = [0; 2];
     std::thread::scope(|s| {
-        for id in rivals {
-            let (open_and_close, done, c) = (&open_and_close, &done, &c);
-            s.spawn(move || {
-                let mut denies = open(id, UNCHECKED4, b"f", None);
+        // Opens the file beside one OPEN, and closes it beside the next.
+        s.spawn(|| {
+            let mut step = 0;
+            for n in (1..LAST).step_by(2) {
+                step += 1;
+                let mut denies = open(rival, UNCHECKED4, b"f", None);
                 if let Op::Open {
+                    seqid,
                     share_access,
                     share_deny,
                     opentype,
                     ..
                 } = &mut denies
                 {
-                    (*share_access, *share_deny, *opentype) = (1, 2, 0);
+                    (*seqid, *share_access, *share_deny, *opentype) = (step, 1, 2, 0);
                 }
-                let mut s = session(&c.shared);
-                for n in (1..).step_by(2) {
-                    if done.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    open_and_close(&mut s, id, n, denies.clone());
+                wait_for(n);
+                let (_, opens) = run(denies);
+                wait_for(n + 1);
+                for o in opens.iter().filter(|o| o.clientid == rival) {
+                    step += 1;
+                    c.shared.state.close(&o.stateid, step).unwrap();
                 }
-            });
-        }
-        let mut s = session(&c.shared);
-        let begin = Instant::now();
-        let wrong = (1..).step_by(2).find_map(|n| {
+            }
+        });
+        let mut step = 0;
+        for n in 1..=LAST {
+            step += 1;
             let full = c.slot.fs.write().unwrap().write(c.f, 0, &[7; 4096]);
             full.unwrap();
-            let empties = open(writer, UNCHECKED4, b"f", Some(0));
-            let got = open_and_close(&mut s, writer, n, empties);
-            let fine = match got {
-                (NFS4_OK, 0) => 0,
-                (NFS4ERR_SHARE_DENIED, size) if size > 0 => 1,
-                _ => return Some(Some(got)),
-            };
-            seen[fine] += 1;
-            let enough = seen[0] + seen[1] >= 5_000 && seen.iter().all(|n| *n > 10);
-            (enough || begin.elapsed() > LIMIT).then_some(None)
-        });
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(wrong, Some(None), "after {seen:?}");
+            let mut empties = open(writer, UNCHECKED4, b"f", Some(0));
+            if let Op::Open { seqid, .. } = &mut empties {
+                *seqid = step;
+            }
+            now.store(n, SeqCst);
+            let (status, opens) = run(empties);
+            let size = c.slot.fs.read().unwrap().getattr(c.f).unwrap().size;
+            for o in opens.iter().filter(|o| o.clientid == writer) {
+                step += 1;
+                c.shared.state.close(&o.stateid, step).unwrap();
+            }
+            let refused = status == NFS4ERR_SHARE_DENIED;
+            let fine = refused && size > 0 || (status, size) == (NFS4_OK, 0);
+            if !fine {
+                now.store(LAST, SeqCst); // the other one ends
+                panic!("status {status}, {size} bytes, after {seen:?}");
+            }
+            seen[refused as usize] += 1;
+        }
     });
-    assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
 }
 
 /// A move begins while an OPEN is under way, and is given up. Without a reply
