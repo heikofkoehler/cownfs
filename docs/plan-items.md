@@ -314,18 +314,26 @@ Left open:
 
 Replaces the AWS gate and gives the baseline for 5.22. Its final run comes last before the gate of M3, after all items up to wave 14.
 
-- **3.28a**, the tools: the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
+- **3.28a**, the tools (*merged*): the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
 - **3.28b**: the runs at `local`, the outage, the audit and the final run. After 3.39b and 4.19.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
 
-From 3.27: at `s3`, and today at the only level there is, unpacking takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, about 11 minutes at 80 ms (calculated), and one unpacker with 1,000 files, about 9 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+From 3.27: at `s3`, and today at the only level there is, unpacking takes [four commits per file](benchmark.md#volumes-in-a-bucket), one after the other. With 20 files one client made 1.4 files/s at 80 ms, so 80,000 files take about 16 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, 16 to 18 minutes at 80 ms (calculated from 640 and 1,280 files), and one unpacker with 1,000 files, about 12 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
 
-At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first.
+At 0 ms the time of RustFS for a PUT decides: 5 ms would be 53 minutes for all files with one client. On a busy Mac it was 1 to 1.5 ms over 20 files, which would be about 25 minutes. Try 1,000 files first.
 
 Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object; 5.5 merges them.
 
-*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the three waits per file is more than one sync.
+*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the four waits per file is more than one sync.
+
+As built (3.28a): `e2e/measure.sh`, described in [benchmark.md](benchmark.md#volumes-in-a-bucket). No real figures yet; the full run needs a quiet machine. How 3.28b plugs in:
+
+- *Level*: the constant `LEVEL` in measure.sh becomes an option. At `local` the server gets the options of 3.37 and a log directory on the volume `disk`, the one that was measured, and the table a column for the syncs of the log.
+- *Outage*: a second toxic on the same proxy while `unpack` runs. Two minutes are more than the 60 s after which the soft mount gives up, so this run needs a hard mount, and its cleanup must bring the store back before the client unmounts.
+- *Write-once audit*: RustFS 1.0.7 has versioning (tried on 2027-01-01). Two PUTs of one key show as two versions in `GET ?versions`, a PUT refused by `If-None-Match` as none, and a delete leaves the version and adds a marker. So switch it on in `rustfs-init`, and at the end no key of a segment, page, pack or manifest may have two `Version` entries. The request log is not needed.
+- *Objects after the unpack*: the tool counts when the server has stopped, and the GC delay is not over then. 'Under 1,000 objects' needs a second count after the delay.
+- *Final run*: `e2e/measure.sh` as it is, then with the new options.
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -635,6 +643,8 @@ The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+
+Known limit, from 3.28a: **a server with 1.5 GiB is killed for memory** when 64 users read back 80,000 files of 4 KiB right after they wrote them. It happened in all three tries, one of them on a491065. Memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the segment cache stayed at its 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments. One `mallopt(M_MMAP_THRESHOLD, …)` at the start of churnfs-server may be enough, and need not wait for this item. `e2e/measure.sh` starts the server again before it reads the files back, so it does not show this; take `unpack` and `verify` without the stop between them to repeat it.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
