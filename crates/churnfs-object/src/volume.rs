@@ -34,8 +34,8 @@ use crate::lab;
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
-    entry_key, CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots,
-    TakeOver, TreeRoot,
+    CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver,
+    TreeRoot,
 };
 use crate::node_log::{MarkState, VolumeLog};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
@@ -2078,7 +2078,7 @@ pub fn debug_create_branch(
         found = start();
     }
     let (start, of) = found?;
-    let entry = entry_key(snap, 0);
+    let entry = churnfs_core::engine::entry_key(snap, 0);
     let m = Manifest::branch_of(&of, entry, &start, id, node, 0, blocks);
     let m = m.map_err(FsError::Invalid)?;
     match log.create(&m) {
@@ -2436,7 +2436,8 @@ mod tests {
     /// both sides.
     #[test]
     fn freed_inherited_blocks_lower_the_counter() {
-        use crate::manifest::{entry_key, Ancestor, Lineage};
+        use crate::manifest::{Ancestor, Lineage};
+        use churnfs_core::engine::entry_key;
         // Segments 0 to 2 are of the parent, which has 100 blocks for us.
         let (mut base, mut c) = base_and_commit();
         let node = TreeRoot {

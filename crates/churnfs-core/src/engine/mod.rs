@@ -30,6 +30,7 @@ mod commit;
 mod dead_lists;
 mod dirs;
 mod files;
+mod forks;
 #[cfg(test)]
 mod full_disk;
 mod record;
@@ -45,6 +46,10 @@ pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
 pub use dirs::Listed;
+pub use forks::{
+    entry_key, least_fork_blocks, Allowance, ForkEntry, ForkExpiry, ForkLevel, ForkMade, NewFork,
+    ENTRY_BIT, SLOT_BITS,
+};
 pub use record::{ChangeLog, LogPosition, Op, Record};
 pub use snapshots::{
     check_snapshot_name, Made, MadeBy, SnapEntry, SnapInfo, SnapOrigin, SnapStart,
@@ -150,6 +155,8 @@ enum Change {
     Xattrs(Option<u64>, u64),
     /// With so many companion records; 0 in an image.
     SnapshotCreate(u64),
+    /// The name of a fork, and the number of them in the record of its snapshot.
+    ForkAdd,
     // These only take away.
     Unlink,
     Rmdir,
@@ -196,6 +203,7 @@ impl Change {
                 let lists = (h.dead == 0) as u64;
                 insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64 + lists
             }
+            Change::ForkAdd => insert(h.snaps) + h.snaps + 1,
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
             Change::Rmdir => remove(h.dirs) + h.inodes + remove(h.inodes),
@@ -842,6 +850,8 @@ pub struct Fs {
     /// The commit that closes this txg, or a later one, has the last change of
     /// the snapshots. See [`Fs::ticket_for_snapshots`].
     snaps_txg: u64,
+    /// Names of forks of all snapshots (see [`forks`]).
+    forks_total: u64,
     /// An operation was about to change an inode with flags this build does
     /// not know. Nothing is changed or committed after that.
     foreign_flags: std::sync::atomic::AtomicBool,
@@ -1141,6 +1151,7 @@ impl Fs {
             change_landed: snaps_change + 1,
             snaps_change,
             snaps_txg: 0,
+            forks_total: 0,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
             op_time: 0,
@@ -1649,6 +1660,7 @@ impl Fs {
             fs.closing = fs.open_work(sink.is_some())?;
         }
         fs.set_newest(fs.stored_newest(&meta.snaps)?);
+        fs.forks_total = meta.snaps.forks;
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);

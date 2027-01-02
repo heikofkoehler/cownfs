@@ -133,6 +133,8 @@ pub struct SnapHead {
     pub boundary: u64,
     /// The tree of the dead lists has rows of unfinished work.
     pub work: bool,
+    /// The names of the forks of all snapshots.
+    pub forks: u64,
 }
 
 /// What the engine persists of an object volume, apart from the space map.
