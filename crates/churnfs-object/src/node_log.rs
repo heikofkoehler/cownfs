@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use churnfs_core::engine::ChangeLog;
 
+#[cfg(not(test))]
+use crate::lab::{off, Rule};
 use crate::local_log::{LastBeat, LocalLog, LogId, Outcome, VolumeId};
 use crate::manifest::{LogMark, Manifest};
 use crate::volume::Stamp;
@@ -448,8 +450,8 @@ pub(crate) enum Wrong {
 }
 
 #[cfg(not(test))]
-pub(crate) fn wrong(_: Wrong) -> bool {
-    false
+pub(crate) fn wrong(rule: Wrong) -> bool {
+    matches!(rule, Wrong::MarkTooLate) && off(Rule::Mark)
 }
 
 #[cfg(test)]

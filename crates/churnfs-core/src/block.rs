@@ -10,6 +10,17 @@ use std::path::Path;
 
 use crate::{Block, BLOCK_SIZE};
 
+/// What a committed generation says beside the live blocks of its segments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Committed {
+    pub generation: u64,
+    /// Blocks below this whose segment was not visited are inherited from
+    /// another volume. 0 in a volume that is no branch.
+    pub own_from: u64,
+    /// How many of those are in use.
+    pub inherited: u64,
+}
+
 /// Abstraction over the raw storage holding fixed-size blocks.
 ///
 /// `Fs` holds an `Arc<dyn BlockDevice>`, so the same engine runs over a
@@ -83,9 +94,12 @@ pub trait BlockDevice: Send + Sync {
 
     /// Visit the live blocks of every segment in the table of the newest
     /// committed generation (bit `i % 64` of word `i / 64` stands for block
-    /// `i`), and return that generation. `None`: the device has no table. An
-    /// error comes before the first visit.
-    fn committed_live(&self, _visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+    /// `i`), and return what else that generation says. `None`: the device has
+    /// no table. An error comes before the first visit.
+    fn committed_live(
+        &self,
+        _visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
         Ok(None)
     }
 
@@ -152,7 +166,10 @@ impl<D: BlockDevice> BlockDevice for std::sync::Arc<D> {
     fn sync(&self) -> io::Result<()> {
         (**self).sync()
     }
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
         (**self).committed_live(visit)
     }
 }

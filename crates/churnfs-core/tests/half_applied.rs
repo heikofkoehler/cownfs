@@ -212,6 +212,24 @@ fn truncate_of_many_extents_with_reads_and_writes_failing() {
     assert!(seen.failed == 1 && seen.harmless == 0, "{seen:?}");
 }
 
+#[test]
+fn changes_that_take_a_run_apart_with_reads_and_writes_failing() {
+    for (name, op) in common::RUN_OPS {
+        let mut img = Image::with(false, common::populate_runs);
+        let seen = common::sweep(&mut img, name, *op);
+        assert!(seen.harmless > 0, "{name}: {seen:?}");
+        let mut img = Image::with(true, common::populate_runs);
+        let seen = common::sweep(&mut img, name, *op);
+        // The last one writes three blocks, a truncate to a border none.
+        let writes = match *name {
+            "truncate to a border in a run" => 0,
+            "overwrite over the end of two runs" => 3,
+            _ => 1,
+        };
+        assert_eq!((seen.failed, seen.harmless), (writes, 0), "{name}");
+    }
+}
+
 /// A formatted image with the committed file "f" holding "old".
 fn small() -> (Arc<Disk>, Fs, u64) {
     let disk = Disk::empty(1024);

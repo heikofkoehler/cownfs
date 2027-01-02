@@ -11,7 +11,7 @@ use super::{
 use crate::btree::{NodeId, Step};
 use crate::store::BlockCodec;
 use crate::superblock;
-use crate::volume::SnapHead;
+use crate::volume::{RootState, SnapHead};
 use crate::wanted::is_noting;
 
 /// Which data blocks the snapshots need.
@@ -229,6 +229,7 @@ pub struct SnapInfo {
     pub closing: bool,
     /// Nodes of the trees of inodes, names and extents.
     pub nodes: [u64; 3],
+    /// Blocks, not extents: a branch starts to count with them.
     pub data_blocks: u64,
     pub next_inode: u64,
     pub change_counter: u64,
@@ -241,6 +242,14 @@ pub struct SnapInfo {
     pub forks: u32,
     /// Blocks used by each user that has any, ascending.
     pub usage: Vec<(u32, u64)>,
+}
+
+/// What a branch begins with. See [`Fs::snapshot_start`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapStart {
+    pub info: SnapInfo,
+    /// Of the trees of inodes, names and extents.
+    pub roots: [RootState; 3],
 }
 
 /// The first companion record of a snapshot that is being deleted from now on.
@@ -405,7 +414,7 @@ impl Fs {
         for id in ids.filter(|id| Some(*id) != except) {
             let (_, _, extents) = self.snap_trees(id)?;
             for (_, ext) in extents.to_sorted_vec()? {
-                blocks.extend(ext.blk..ext.blk + ext.len as u64);
+                blocks.extend(ext.blocks());
             }
         }
         blocks.sort_unstable();
@@ -446,6 +455,20 @@ impl Fs {
         self.not_image()?;
         self.snap_record(id)?;
         self.stored_info(id)
+    }
+
+    /// What a volume that starts from snapshot `id` of this object volume takes
+    /// over: its trees, and what was stored about it.
+    pub fn snapshot_start(&self, id: u64) -> Result<SnapStart, FsError> {
+        let info = self.snapshot_info(id)?;
+        let rec = self.snap_record(id)?;
+        let roots = [0, 1, 2].map(|i| RootState {
+            block: rec.roots[i],
+            gen: rec.root_gens[i],
+            len: rec.lens[i],
+            live_nodes: info.nodes[i],
+        });
+        Ok(SnapStart { info, roots })
     }
 
     /// The same for one that may be being deleted.
@@ -531,7 +554,7 @@ impl Fs {
             boundary,
             closing: false,
             nodes: nodes.map(|n| n.expect("a volume counts its nodes")),
-            data_blocks: self.extents.len() as u64, // an extent is one block
+            data_blocks: self.file_blocks,
             next_inode: self.next_inode,
             change_counter: self.change_counter(),
             time_high_water: self.timestamp_high_water(),
@@ -574,9 +597,7 @@ impl Fs {
             if tree == 2 {
                 for id in &changed {
                     let node = self.extents.get_node(*id)?;
-                    for v in &node.vals {
-                        blocks.push(v.blk);
-                    }
+                    blocks.extend(node.vals.iter().flat_map(|ext| ext.blocks()));
                 }
             }
         }
@@ -680,6 +701,7 @@ impl Fs {
             new.extent,
             new_lens[2] as usize,
         );
+        self.file_blocks = new_lens[2];
         self.snaps = SnapTree::open(self.snaps.store_handle(), new.snap, new_lens[3] as usize);
         // Rebuild the bitmap from the new reachable set. Reserved blocks
         // (superblock slots, bitmap areas, CRC sidecars) stay set.
@@ -860,7 +882,7 @@ impl Fs {
             lens: [
                 self.inodes.len() as u64,
                 self.dirs.len() as u64,
-                self.extents.len() as u64,
+                self.file_blocks,
             ],
             name: name_arr,
         };
@@ -885,7 +907,7 @@ impl Fs {
             Pinned::Blocks(pinned) => {
                 let pinned = pinned.as_mut().expect("built above");
                 for (_, ext) in extents {
-                    for b in ext.blk..ext.blk + ext.len as u64 {
+                    for b in ext.blocks() {
                         // P2: Vec is sorted; insert maintaining order.
                         match pinned.binary_search(&b) {
                             Ok(_) => {} // already present
@@ -1026,7 +1048,7 @@ impl Fs {
     fn blocks_only_in(&self, id: u64, others: &[u64]) -> Result<Vec<u64>, FsError> {
         let blocks_of = |tree: &ExtentTree| -> Result<Vec<u64>, FsError> {
             let extents = tree.to_sorted_vec()?.into_iter().map(|(_, ext)| ext);
-            Ok(extents.flat_map(|e| e.blk..e.blk + e.len as u64).collect())
+            Ok(extents.flat_map(|ext| ext.blocks()).collect())
         };
         let (_, _, extents) = self.snap_trees(id)?;
         let mut blocks = blocks_of(&extents)?;
@@ -1192,7 +1214,9 @@ mod tests {
     use super::*;
     use crate::btree::{BTree, NodeStore};
     use crate::engine::tests::test_fs;
+    use crate::engine::RUN;
     use crate::engine::{FTYPE_FILE, ROOT_INO};
+    use crate::BLOCK_SIZE;
 
     #[test]
     fn diff_empty_on_identical_roots() {
@@ -1251,7 +1275,10 @@ mod tests {
             let ino = fs
                 .create(ROOT_INO, name.as_bytes(), 0o644, 1000, 1000)
                 .unwrap();
-            fs.write(ino, 0, format!("content-{i}").as_bytes()).unwrap();
+            // Extents of 1 to 4 blocks.
+            fs.write(ino, 0, &vec![i as u8; (i % 4 + 1) * BLOCK_SIZE])
+                .unwrap();
+            fs.debug_join_extents(RUN).unwrap();
             if i % 3 == 0 {
                 fs.commit().unwrap();
             }
@@ -1291,7 +1318,7 @@ mod tests {
                 }
                 let node = fs.extents.get_node(id).unwrap();
                 for v in &node.vals {
-                    base_blocks.insert(v.blk);
+                    base_blocks.extend(v.blocks());
                 }
                 for c in node.children {
                     stack.push(c);
@@ -1305,7 +1332,9 @@ mod tests {
             let ino = fs
                 .create(ROOT_INO, name.as_bytes(), 0o644, 1000, 1000)
                 .unwrap();
-            fs.write(ino, 0, format!("content-{i}").as_bytes()).unwrap();
+            fs.write(ino, 0, &vec![i as u8; (i % 4 + 1) * BLOCK_SIZE])
+                .unwrap();
+            fs.debug_join_extents(RUN).unwrap();
         }
         fs.commit().unwrap();
         let cur = fs.roots();
@@ -1325,7 +1354,7 @@ mod tests {
                 }
                 let node = fs.extents.get_node(id).unwrap();
                 for v in &node.vals {
-                    cur_blocks.insert(v.blk);
+                    cur_blocks.extend(v.blocks());
                 }
                 for c in node.children {
                     stack.push(c);

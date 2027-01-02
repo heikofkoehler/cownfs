@@ -260,3 +260,13 @@ fn a_delete_of_many_extents_is_never_half_done() {
         assert_eq!((seen.failed, seen.succeeded), (0, 0), "{seen:?}");
     }
 }
+
+#[test]
+fn a_change_that_takes_a_run_apart_is_never_half_done() {
+    let mut v = Volume::with(common::populate_runs);
+    for (name, op) in common::RUN_OPS {
+        let seen = common::sweep(&mut v, name, |fs| common::unlocked(fs, *op));
+        assert!(seen.harmless > 0, "{name}: {seen:?}");
+        assert_eq!((seen.failed, seen.succeeded), (0, 0), "{name}: {seen:?}");
+    }
+}

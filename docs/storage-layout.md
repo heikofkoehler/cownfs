@@ -12,8 +12,8 @@ an old one wrote. There is no migration: create the volume or image again.
 
 | Format | Version today | Defined in |
 |---|---|---|
-| Image file | tag `churnfs1`, version 5 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 4 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Image file | tag `churnfs1`, version 6 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 5 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 | Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
@@ -60,7 +60,7 @@ are in the superblock or the manifest.
 |---|---|---|---|
 | Inode | inode number (8 bytes) | inode record (128 bytes) | one per file, directory or symlink |
 | Directory | inode of the directory (8), slot (8), part (1) | [a part of the entry](#the-directory-record) (55) | one per name of up to 45 bytes, up to five for longer ones |
-| Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
+| Extent | inode number (8), number of its first 4 KiB block in the file (5) | [place and checksums](#extents) (23) | one for 1 to 4 stored blocks; the writer makes one for each block until item 5.10 |
 | Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
 | [Dead lists](#dead-lists) | snapshot number (8), generation (8), first block (8) | end, the block after the last one (8) | one per run of blocks that a commit let go of; only in an object volume that has or had a snapshot |
 
@@ -78,8 +78,8 @@ A node is one block. Entries are kept in inner nodes as well as in leaves.
 | 16–23 | checksum of the whole block, computed with these bytes as zero |
 | 32– | leaf: key, value, key, value, … Inner node: child, key, value, child, key, value, …, child |
 
-A child is a block number (8 bytes), the generation expected there (4) and 4
-bytes of padding. A wrong generation or checksum is reported as corruption.
+A child is a block number (8 bytes) and the generation expected there (4). A wrong
+generation or checksum is reported as corruption.
 
 | Tree | Keys in a full node |
 |---|---|
@@ -87,6 +87,23 @@ bytes of padding. A wrong generation or checksum is reported as corruption.
 | Directory | 45 |
 | Extent | 83 |
 | Snapshot | 27 |
+
+### Extents
+
+An extent has 1 to 4 blocks that follow each other in the file and on the disk:
+
+| Bytes | Content |
+|---|---|
+| 0–6 | bits 0–53: the first block; bits 54 and 55: the number of blocks less one |
+| 7, 11, 15, 19 | checksum of each block (4 each). Those of blocks that it does not have are 0 |
+
+- It never crosses a multiple of 4 blocks in the file. So whoever looks for a block
+  finds its extent at most three blocks before it.
+- In an object volume all its blocks are in one segment.
+- The extents of a file do not overlap, and none goes beyond its size.
+
+A write to one committed block of an extent, or a truncate into it, takes it apart. The
+other blocks are neither read nor moved. `churnfs-fsck` checks these rules.
 
 ### The directory record
 
@@ -169,7 +186,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 
 ### Snapshots
 
-A snapshot is an entry with the block numbers, generations and entry counts of
+A snapshot is an entry with the block numbers, generations and sizes of
 the inode, directory and extent root at that moment, and a name. It copies no
 data and no nodes.
 
@@ -177,7 +194,7 @@ data and no nodes.
 |---|---|
 | 0, 8, 16 | root block of the inode, directory and extent tree (8 each) |
 | 24, 28, 32 | generation of these three blocks (4 each) |
-| 36, 44, 52 | entries in these three trees (8 each) |
+| 36, 44, 52 | entries in the first two trees, and data blocks in the third (8 each) |
 | 60–123 | name, filled up with zeros |
 
 Blocks a snapshot needs are kept when the live files let go of them. In an
@@ -302,7 +319,7 @@ reported as an error, and the older slot is not tried.
 | 32 | uuid (16) |
 | 48, 56 | first bitmap block, bitmap blocks per slot (8 each) |
 | 64 | checksum of the 320-byte header (8) |
-| 72, 96, 120, 144 | roots of the inode, directory, extent and snapshot tree: block (8), generation (4), padding (4), entries (8) |
+| 72, 96, 120, 144 | roots of the inode, directory, extent and snapshot tree: block (8), generation (4), padding (4), entries (8; of the extent tree the data blocks) |
 | 168, 176 | next inode number, next snapshot number (8 each) |
 | 192 | [key for the hash of names](#the-directory-record) (16) |
 | 184–191, 208–255 | left over from older layouts (a lease, delta bitmaps). Written, but they decide nothing today |
@@ -528,7 +545,7 @@ number (2), a length (4) and its content.
 |---|---|---|---|
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
 | 2 | owner | node, session of the process | does not open |
-| 3 | roots | the four trees: block, generation, entries, nodes (without those that only snapshots have) | does not open |
+| 3 | roots | the four trees: block, generation, entries (of the extent tree the data blocks), nodes (without those that only snapshots have) | does not open |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
@@ -539,6 +556,7 @@ number (2), a length (4) and its content.
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 | 21 | names | [key for the hash of names](#the-directory-record) (16) | does not open |
+| 22 | lineage | the volumes that a branch [reads from](#the-lineage-of-a-branch) | does not open |
 
 Only a server at the level `local` sets a mark (section 19), and only in a volume that was
 changed in the last minute or so. Section 20 is written when a volume with a mark is taken
@@ -546,13 +564,15 @@ over.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
+Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say, and only a
+branch has section 22. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18 or without section 21, which
-test builds from before them made. The version is 4. Version 3 had packs without an index, version 2 had the
+test builds from before them made. The version is 5. Version 4 had one block in each
+extent, version 3 had packs without an index, version 2 had the
 name of the volume in section 2, and version 1 had neither packs nor
-[companion records](#companion-records) of snapshots. All three are refused.
+[companion records](#companion-records) of snapshots. All four are refused.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
 of a byte says that more follow. The ranges of a list are ascending and neither
@@ -564,6 +584,37 @@ section 3. Number 5 are the [dead lists](#dead-lists); a volume that never had a
 snapshot has no section 15. A volume with a tree that a build does not know, or with
 another version of this section, opens read-only. So does one that has snapshots and
 no dead lists: a test build from before them made it.
+
+#### The lineage of a branch
+
+A branch starts with the three roots of a snapshot, as [it was recorded](#companion-records),
+and goes on with the block numbers at the boundary of it. What has a lower number is
+*inherited*: it is in a segment of another volume, and the segment table of the branch does not
+have it. Section 22 says in which:
+
+| Field | Bytes | Content |
+|---|---|---|
+| version | 2 | 1 |
+| inherited | 8 | blocks in use, nodes and data, that are in no segment of the own table. In manifest 1 those of the snapshot, and it never rises |
+| entry | 8 | key of the record of this fork in the parent's tree of snapshots: 2⁶² + snapshot × 2²³ + slot |
+| count | 4 | number of volumes, at most 16 |
+| for each, oldest first, the parent last | 24 | its uuid (16), and the segment that is the first one of the next volume in the list (8). It has the segments from the end of the one before up to there |
+
+So the volume of a segment is found without reading the others. The last end is the first
+own segment in section 16. Two ends are the same if the volume between them had no
+segment of its own yet when it was branched.
+
+Section 22 is there from manifest 1 on, or never, and its volumes do not change. A
+branch that has copied all that it inherits ([V4.9](plan-items.md#v49-detach-a-branch-m)) keeps the section,
+with no volumes, entry 0 and 0 blocks. The table may have a segment below the first own one: that
+is such a copy, and it wins over the other volume. This build opens a volume with half of
+the copies read-only.
+
+Manifest 1 of a branch names a tree of snapshots with 0 nodes, and no other tree and no other
+volume may have that. It means an empty tree, which the first commit stores.
+
+Nothing writes an entry yet ([V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l)): only tests make
+branches, all with slot 0.
 
 ### The segment table
 
@@ -590,7 +641,8 @@ zeros.
 A segment of its own can be in the table without an object: if all its blocks were freed
 in the commit that gave them out, nobody wrote them. All blocks that the table then says
 are in use wait in section 17 of the manifest for their release. Any other
-segment without an object is damage.
+segment without an object is damage. So is a segment below the first own one of a branch that
+no table has.
 
 A commit does not write a page for each change. Section 16 has up to about 4,096
 changes that wait (32,768 while a deletion frees a lot), and a commit moves them
@@ -607,7 +659,8 @@ A write request changes blocks in memory first. For each 4 KiB block it touches:
 2. If the block was written since the last commit, change it again. Otherwise
    take a **new** block number, put the new content there, and put the old number
    on the list of freed blocks.
-3. Enter block number and checksum in the extent tree.
+3. Enter block number and checksum in the extent tree. If the block was in the
+   middle of an [extent](#extents), that one is split.
 
 Then the inode gets its new size, times and change value. The tree nodes on the
 way from each changed entry up to the root are copied too. They stay in memory
@@ -759,7 +812,7 @@ of an object volume yet (items [5.13](plan-items.md#513-backup-and-verify-m) and
 | Part | Content |
 |---|---|
 | Header | tag (8; an integer, so its letters are in reverse order in the file), version (4), uuid (16), generation (8), time (8) |
-| Only in an incremental one | name (64) and roots of the snapshot it starts from; new roots; entries per tree; next inode and snapshot number |
+| Only in an incremental one | name (64) and roots of the snapshot it starts from; new roots; entries per tree, as in the superblock; next inode and snapshot number |
 | Blocks | their number (8), then for each: block number (8), checksum (4), 4096 bytes |
 | Only in an incremental one | number of freed blocks (8), and the block numbers |
 
@@ -793,9 +846,8 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
+| [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | Done by 5.9: one [extent](#extents) has up to 4 blocks. 5.10 writes them, and changes no format |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |

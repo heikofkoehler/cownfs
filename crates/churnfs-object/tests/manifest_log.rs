@@ -177,7 +177,8 @@ fn owner_is_fenced_by_takeover() {
     on_each_store("fence", |bucket, root| {
         let keys = VolumeKeys::new(root, test_id("vol-f")).unwrap();
         let owner_log = ManifestLog::in_bucket(bucket(), &keys);
-        let g1 = Manifest::genesis(test_id("vol-f"), "owner", 1 << 20);
+        let mut g1 = Manifest::genesis(test_id("vol-f"), "owner", 1 << 20);
+        g1.roots.snaps.live_nodes = 1;
         owner_log.create(&g1).unwrap();
 
         let start = Barrier::new(2);

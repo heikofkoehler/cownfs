@@ -11,5 +11,5 @@ signal-hook = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
-# The disk of the local log for tests (local_log::LogDir::on).
+# The simulated disk for the log of a node, and the clock of the tests with it.
 churnfs-object = { path = "../churnfs-object", features = ["sparse-mem"] }

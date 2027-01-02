@@ -556,7 +556,7 @@ impl NodeLease {
         let over = is_listed
             && since.elapsed() + pass.passed >= UNKNOWN_FOR
             && time_of_last(log, records).is_some_and(long_ago);
-        // Without the table it may be a volume that is only not known yet.
+        // Without the table nothing shows that this is the right bucket and root.
         let given_up = (is_listed || self.only.is_some()) && self.accept.has_uuid(volume);
         if over || given_up {
             return Judged::Over(format!("volume {volume}, which is not in the bucket"));

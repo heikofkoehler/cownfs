@@ -110,7 +110,8 @@ use crate::local_log::{
 use crate::manifest::{invalid, LogMark, Manifest, ManifestLog, MarkFate};
 use crate::node_log::{Holds, NodeLog, VolumeLock};
 use crate::volume::{
-    once_a_minute, open_volume_read_only, open_volume_with, wrong_format, Base, ObjectVolume, Stamp,
+    not_a_branch, once_a_minute, open_volume_read_only, open_volume_with, wrong_format, Base,
+    ObjectVolume, Stamp,
 };
 use crate::Bucket;
 
@@ -2081,6 +2082,7 @@ impl<'a> Waiter<'a> {
         if !head.writable {
             return Err(wrong_format());
         }
+        not_a_branch(&head)?;
         Ok(head)
     }
 

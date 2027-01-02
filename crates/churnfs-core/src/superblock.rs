@@ -21,8 +21,9 @@ use crate::{Block, BLOCK_SIZE};
 /// The first 8 bytes of each superblock slot. The test
 /// `churnfs-nfs/tests/p81_format_tags.rs` lists the tags of all stored formats.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
-/// 4 had whole names in the keys of the directory tree.
-pub const VERSION: u32 = 5;
+/// 4 had whole names in the keys of the directory tree, 5 one block in each
+/// extent.
+pub const VERSION: u32 = 6;
 
 /// Magic identifying a bitmap CRC sidecar area. Without it the slot's bitmap
 /// counts as damaged.
@@ -96,6 +97,7 @@ pub struct Superblock {
     pub dir_len: u64,
     pub extent_root: u64,
     pub extent_root_gen: u32,
+    /// Data blocks, not entries.
     pub extent_len: u64,
     pub snap_root: u64,
     pub snap_root_gen: u32,
