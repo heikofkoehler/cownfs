@@ -255,6 +255,7 @@ if [[ $OBJECT -eq 1 ]]; then
   # before the bucket has it. So the same server has to come back with all of them.
   step "obj: it runs with a log" bash -c "
     ${DC[*]} --profile object logs --no-log-prefix churnfs-obj | grep -x 'durability: local, log in /var/lib/churnfs'"
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   step "obj: kill -9 the owner under a ledger" bash -c '
     '"${DC[*]}"' --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj client-a ledger local-'"$RUN"' 30 & pw=$!
     sleep 10
@@ -262,7 +263,7 @@ if [[ $OBJECT -eq 1 ]]; then
     '"${DC[*]}"' --profile object up -d --wait churnfs-obj
     wait $pw'
   step "obj: it read its log" bash -c "
-    ${DC[*]} --profile object logs --no-log-prefix churnfs-obj | grep 'replayed [0-9]* changes from the log of this node'"
+    ${DC[*]} --profile object logs --no-log-prefix --since $SINCE churnfs-obj | grep 'replayed [0-9]* changes from the log of this node'"
   step "obj: every acknowledged write survived" oclient client-b ledger-verify local-$RUN
 
   # --- read replica (plan 2b) -------------------------------------------

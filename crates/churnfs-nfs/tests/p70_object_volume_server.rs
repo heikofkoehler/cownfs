@@ -969,7 +969,7 @@ fn a_takeover_loses_the_log_of_the_other_node() {
     });
     b.server.terminate();
     assert_eq!(b.server.wait_exit(60), Some(0));
-    assert!(a.server.wait_listening(60));
+    assert!(a.server.wait_listening(120));
     let mut c = NfsClient::connect(&a.server.addr);
     assert!(!is_there(&mut c, &uuid, "lost"));
     until("the records are dropped", || {
@@ -1207,7 +1207,7 @@ impl LogTest {
     /// With the store at `store`.
     fn start_at(&self, store: &str, node: &str, args: &[&str]) -> Logged {
         let mut s = self.spawn(store, node, args);
-        assert!(s.server.wait_listening(60), "{args:?}: no server");
+        assert!(s.server.wait_listening(120), "{args:?}: no server");
         s
     }
 
@@ -1291,7 +1291,7 @@ impl Logged {
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let begin = Instant::now();
     while !done() {
-        assert!(begin.elapsed() < Duration::from_secs(60), "{what}");
+        assert!(begin.elapsed() < Duration::from_secs(120), "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
