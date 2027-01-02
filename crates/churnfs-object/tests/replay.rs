@@ -26,7 +26,7 @@ use churnfs_object::local_log::{
 };
 use churnfs_object::namespace::{NamespaceLog, NsTable};
 use churnfs_object::{
-    create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, FaultBucket,
+    create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault, FaultBucket,
     Manifest, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::cut::Cut;
@@ -873,6 +873,32 @@ fn another_node_was_faster() {
     assert_eq!(p.lease().judge_records_now(), 0);
     assert_eq!(p.lease().old_records(), (2, 0));
     assert!(log.old_records().is_empty() && log.held().is_empty());
+}
+
+/// The records are judged while the manifest names an earlier session of this node.
+/// Another node can take the volume then, so the answer of this pass is not for good.
+#[test]
+fn another_node_is_faster_after_a_pass() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    let uuid = volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    p.confirm("v", "f", &mut ledger);
+    break_it(&store, p.lease());
+    drop(p);
+    let p = Proc::start(&store, "n", &disk);
+    let (log, marked) = (p.log(), newest(&store, "v"));
+    assert_ne!(marked.session, p.lease().session());
+    assert_eq!(marked.log.unwrap().log, log.id());
+    assert_eq!(p.lease().judge_records_now(), 1);
+
+    let mut m = Proc::start(&store, "m", &SimDisk::new(2));
+    assert_eq!(m.serve("v"), Free::Broken);
+    assert!(m.sink("v").loss().unwrap().open);
+    assert_eq!(p.lease().judge_records_now(), 0);
+    assert!(log.old_records_of(&uuid).is_empty());
+    assert_eq!(p.lease().old_records(), (2, 0));
 }
 
 /// The takeover manifest of a process is still under way when the process says that it
@@ -1796,6 +1822,27 @@ fn a_stop_does_not_wait_for_all_volumes() {
         (object.state, object.volumes.len()),
         (SessionState::Live, 60)
     );
+}
+
+/// The last pass cannot read the newest manifest of a volume. That is not the answer
+/// that there is none: the volume may need its records, so the session stays `live`.
+#[test]
+fn a_stop_that_cannot_judge_keeps_the_session() {
+    for op in [BucketOp::List, BucketOp::Get] {
+        let (inner, disk) = (mem(), SimDisk::new(1));
+        let names = many(&inner, &disk, 1, steady());
+        let faults = Arc::new(FaultBucket::new(inner));
+        let store: Arc<dyn Bucket> = faults.clone();
+        let p = Proc::start(&store, "n", &disk);
+        p.log();
+        let vol = test_id(&names[0]).to_string();
+        faults.fail_nth(op, &vol, 1, Fault::Broken);
+        p.lease().stop_clean().unwrap();
+        let object = session_of(&store, "r", p.lease());
+        assert_eq!(object.state, SessionState::Live, "{op:?}");
+        assert_eq!(object.volumes, [vol]);
+        assert_eq!(p.lease().old_records(), (0, 0));
+    }
 }
 
 /// Who holds the log is asked for when the store is away, so the answer comes from
