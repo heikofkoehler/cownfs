@@ -12,7 +12,8 @@
 #                  --stall SECS    an unpack fails after this time without a
 #                                  commit (default 120)
 #                  --warm          read the files back once more before the
-#                                  server stops, as a user would
+#                                  server stops, and say how much memory the
+#                                  server took
 #   e2e/measure.sh --down          remove what a killed run left
 #
 # The tables go to stdout, all else to stderr. Exit 0: all passed; 1: something
@@ -91,6 +92,7 @@ bg() {
   PID=""
   return $rc
 }
+quiet() { exec "$@" 2> /dev/null; }   # for bg: a redirection of bg itself would hide the traps
 client() { "${DC[@]}" exec -T client /e2e/measure-client.sh "$@"; }
 
 # The mount goes before the server, whatever happened.
@@ -181,6 +183,9 @@ watched() {
     sleep 2 & wait $!
     rc=0
     unchanged "$TMP/state" || rc=1
+    # Without the page cache, which the kernel takes back when it needs to.
+    [[ $WARM -eq 0 ]] || "${DC[@]}" exec -T server sed -n 's/^anon //p' /sys/fs/cgroup/memory.stat \
+      < /dev/null >> "$TMP/anon" 2> /dev/null
     if [[ $rc -eq 0 && $((SECONDS - asked)) -ge 10 ]]; then
       asked=$SECONDS; count=""
       metrics "$TMP/count" \
@@ -221,6 +226,7 @@ delta() {  # delta <regex>: the sum of these metrics now, less that before the u
   awk -v re="$1" '$1 ~ re {if (FILENAME ~ /before$/) n -= $2; else n += $2} END {printf "%.6f", n}' \
     "$TMP/before" "$TMP/after"
 }
+highest() { sort -n "$TMP/anon" | awk '{n = $1} END {printf "%.0f", n / 1e6}'; rm -f "$TMP/anon"; }
 calc() { awk "BEGIN {printf \"$1\", ($2)}"; }   # calc <format> <expression>
 commas() { printf '%.0f' "$1" | awk '{while (match($0, /[0-9][0-9][0-9][0-9]+/)) {
   e = RSTART + RLENGTH - 3; $0 = substr($0, 1, e - 1) "," substr($0, e)} print}'; }
@@ -263,16 +269,17 @@ unpack() {  # unpack <unpackers> <files> <delay>
 
   # The caches of the server are full of what it just stored.
   if [[ $WARM -eq 1 ]]; then
+    say "  the server took up to $(highest) MB without the page cache"
     say "  reading it back from the running server"
     watched "$TMP/out" verify "$u" "$each" $((LIMIT > 1500 ? LIMIT : 1500)) \
       || { docker logs --tail 20 "$id" >&2; return; }
-    say "  the server took at most $("${DC[@]}" exec -T server cat /sys/fs/cgroup/memory.peak < /dev/null 2>/dev/null) bytes"
+    say "  the server took up to $(highest) MB without the page cache"
   fi
 
   # Counted after a clean stop, when nothing is deleted any more.
   client leave < /dev/null >&2 || problem "could not unmount"
-  bg "${DC[@]}" stop client 2> /dev/null
-  bg "${DC[@]}" stop server 2> /dev/null
+  bg quiet "${DC[@]}" stop client
+  bg quiet "${DC[@]}" stop server
   code=$(docker inspect -f '{{.State.ExitCode}}' "$id")
   [[ "$code" == 0 ]] || problem "the server ended with status $code when it was told to stop"
   say "  fsck"

@@ -170,7 +170,7 @@ passed both reviews. Its own reviews then look at these places again.
 
 #### The items of each lane
 
-All 65 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
+All 66 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
 NFS side, the next three the storage engine, the last one is packaging and tooling.
 
 - *Needs* says what an item builds on, and so when it can start. Only items that are not merged yet
@@ -313,7 +313,8 @@ parts, a before b.
 | nfs/state/, server/ops_open.rs | 4.5, 4.6, 4.7, 4.9, 4.10, 4.8, 6.2, 6.4 |
 | nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
 | server/admin.rs | V3.4, 4.13, 4.21, 4.16, 4.22, V4.7, 6.1 |
-| server/conn.rs | 4.20, 4.21, V4.7 |
+| server/conn.rs | 4.20, 3.40, 4.21, V4.7 |
+| object/segcache.rs | 3.40, 4.15 |
 | server/{mod,exec,ops_names}.rs | 4.5, V4.2, 4.13, V3.7, V4.7, V4.13 |
 | server/readdir.rs | V4.2, 5.8, V4.7 |
 | deploy/, pr.yml | 5.23, 5.16, 3.37 |
@@ -346,9 +347,9 @@ can start when the one before it has passed its reviews:
 - **The files make it longer.** With the order in the table of files the chain to the freeze has 14
   steps, because many items change volume.rs, manifest.rs or cluster.rs. The chain to the gate of M3
   stays at 5.
-- **Up to the freeze the machine limits more than the chain.** There are 65 items in waves 11 to
+- **Up to the freeze the machine limits more than the chain.** There are 66 items in waves 11 to
   23. If all were equally large, four at a time would need at least 17 turns, and three at least
-  22. Up to the gate of M3 both limit alike: 20 items are 5 turns, and the chain has 5 steps. So the
+  22. Up to the gate of M3 too: 21 items are 6 turns, and the chain has 5 steps. So the
   items of the chain always get a place first.
 
 ## Rules
