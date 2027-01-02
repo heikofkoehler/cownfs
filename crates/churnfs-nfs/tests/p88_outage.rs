@@ -1,5 +1,6 @@
 //! P88: an outage of the object store causes delays, but no errors and no
-//! lost locks (docs/architecture.md, "When the store does not answer").
+//! lost locks (docs/architecture.md, "When the store does not answer"). An
+//! object that is missing is no outage, and an error.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -8,10 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use churnfs_core::checksum::checksum32;
 use churnfs_core::engine::ROOT_INO;
+use churnfs_core::txg::Synced;
 use churnfs_nfs::nfs4::{
-    FATTR4_CHANGE, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_EXIST,
-    NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
+    FATTR4_CHANGE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED,
+    NFS4ERR_EXIST, NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
 use churnfs_object::{
@@ -131,6 +134,29 @@ impl Rig {
         rx
     }
 
+    /// The keys of the objects with blocks.
+    fn objects(&self) -> Vec<String> {
+        let mut all = self.store.object_keys();
+        all.retain(|k| k.contains("/seg/") || k.contains("/pack/"));
+        all
+    }
+
+    /// Delete an object, and return its content.
+    fn take(&self, key: &str) -> Vec<u8> {
+        let raw = self.store.get(key).unwrap().unwrap();
+        self.store.delete(key).unwrap();
+        raw
+    }
+
+    /// What an operator sees of missing objects.
+    fn missing_reads(&self) -> u64 {
+        let mut text = String::new();
+        churnfs_nfs::metrics::render_waits(self.srv.shared.state.health(), &mut text);
+        let name = "\nchurnfs_missing_object_reads_total ";
+        let (_, n) = text.split_once(name).expect("the metric");
+        n.trim().parse::<u64>().unwrap()
+    }
+
     /// Forget the nodes read so far.
     fn forget(&self) {
         let slot = self.srv.shared.slot();
@@ -181,7 +207,8 @@ fn get<T>(rx: &mpsc::Receiver<T>, limit: Duration, what: &str) -> T {
 /// Open f`i` and lock all of it.
 fn lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize) -> [u8; 16] {
     let mut ops = r.at(ROOT_INO);
-    ops.open_nocreate(id, b"owner", 3, format!("f{i}").as_bytes());
+    let name = format!("f{i}");
+    ops.open_nocreate(id, name.as_bytes(), 3, name.as_bytes());
     let res = c.check_ok(b"open", ops);
     let Reply::Open { stateid } = res[1] else {
         panic!("{res:?}");
@@ -191,7 +218,7 @@ fn lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize) -> [u8; 16] {
 
 fn try_lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize, open: &[u8; 16]) -> u32 {
     let mut ops = r.at(r.inos[i]);
-    ops.lock_new(id, WRITE_LT, 0, u64::MAX, open, b"lock");
+    ops.lock_new(2, id, WRITE_LT, 0, u64::MAX, open, b"lock");
     c.call(b"lock", ops).0
 }
 
@@ -561,7 +588,7 @@ fn a_read_in_an_outage_is_delayed() {
 
 /// Any one GET of a request fails: the answer is NFS4ERR_DELAY for the first
 /// operation, or the right one. Not a stale handle, a missing entry or a
-/// handle without a generation.
+/// handle without a generation. If the object is not there, it is NFS4ERR_IO.
 #[test]
 fn a_look_up_never_gives_a_wrong_answer() {
     let r = Rig::new(3);
@@ -619,25 +646,28 @@ fn a_look_up_never_gives_a_wrong_answer() {
     ];
     for (what, ops) in &requests {
         let want = format!("{:?}", c.check_ok(b"want", ops()));
-        let mut delayed = 0;
-        for n in 1.. {
-            let before = r.net.calls(BucketOp::SegmentRead);
-            r.forget();
-            r.net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
-            let (status, replies) = c.call(b"look", ops());
-            let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
-            r.net.heal();
-            if status == NFS4ERR_DELAY {
-                assert_eq!(replies.len(), 1, "{what}, GET {n}: {replies:?}");
-                delayed += 1;
-            } else {
-                assert_eq!(format!("{replies:?}"), want, "{what}, GET {n}");
+        for (fault, error) in [(Fault::Before, NFS4ERR_DELAY), (Fault::Missing, NFS4ERR_IO)] {
+            let mut failed = 0;
+            for n in 1.. {
+                let before = r.net.calls(BucketOp::SegmentRead);
+                r.forget();
+                r.net.fail_nth(BucketOp::SegmentRead, "", n, fault);
+                let (status, replies) = c.call(b"look", ops());
+                let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
+                r.net.heal();
+                if status == error {
+                    let first = replies.len() == 1;
+                    assert!(first || error == NFS4ERR_IO, "{what}, GET {n}: {replies:?}");
+                    failed += 1;
+                } else {
+                    assert_eq!(format!("{replies:?}"), want, "{what}, GET {n}, {fault:?}");
+                }
+                if made < n {
+                    break;
+                }
             }
-            if made < n {
-                break;
-            }
+            assert!(failed > 0, "{what} made no GET");
         }
-        assert!(delayed > 0, "{what} made no GET");
     }
 }
 
@@ -689,6 +719,327 @@ fn damage_is_an_error() {
     let (status, _) = c.call(b"read", r.read(0));
     assert_eq!(status, NFS4ERR_IO);
     assert!(begin.elapsed() < Duration::from_secs(1));
+}
+
+/// A block that the engine takes for one without a checksum.
+fn with_checksum_0() -> Vec<u8> {
+    let mut block = vec![0x5A; 4096];
+    // CRC32C backwards over four bytes, from the state that gives 0.
+    let mut state = !0u32;
+    for _ in 0..32 {
+        state = match state >> 31 {
+            1 => (state ^ 0x82F6_3B78) << 1 | 1,
+            _ => state << 1,
+        };
+    }
+    state ^= !checksum32(&block[..4092]);
+    block[4092..].copy_from_slice(&state.to_le_bytes());
+    assert_eq!(checksum32(&block), 0);
+    block
+}
+
+/// A file whose object is missing cannot be read, at once. It never reads as
+/// zeros, all else goes on, and the operator sees it.
+#[test]
+fn a_missing_object_is_an_error() {
+    let r = Rig::new(2);
+    let mut c = r.client();
+    let big = with_checksum_0().repeat(100);
+    let key = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        // Too much for a pack, and the nodes are in another object.
+        fs.debug_close_segment();
+        fs.write(r.inos[0], 0, &big).unwrap();
+        fs.debug_close_segment();
+        fs.commit().unwrap();
+        let last = fs.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
+        fs.write(last, 0, b"new").unwrap();
+        fs.commit().unwrap();
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[50];
+        let name = format!("/{:016x}", block / 512);
+        let found = r.objects().into_iter().find(|k| k.ends_with(&name));
+        found.expect("it has an object of its own")
+    };
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), &big[..LEN]);
+    let raw = r.take(&key);
+    let metric = || r.missing_reads();
+    assert_eq!(metric(), 0);
+    for round in 1..=3 {
+        assert_eq!(c.call(b"read", r.read(0)).0, NFS4ERR_IO);
+        assert_eq!(metric(), round);
+    }
+    // It has to read the rest of the block.
+    let part = |data: &[u8]| {
+        let mut ops = r.at(r.inos[0]);
+        ops.write(4096 + 5, FILE_SYNC4, data);
+        ops
+    };
+    assert_eq!(c.call(b"write", part(b"part")).0, NFS4ERR_IO);
+    // The same connection, and the same volume.
+    assert_eq!(data(&c.check_ok(b"read", r.read(1))), [1; LEN]);
+    c.check_ok(b"write", r.write(1, &[9; LEN]));
+    assert_eq!(data(&c.check_ok(b"read", r.read(1))), [9; LEN]);
+
+    r.store.put(&key, raw).unwrap();
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), &big[..LEN]);
+    c.check_ok(b"write", part(b"part"));
+    let n = metric();
+    c.check_ok(b"read", r.read(0));
+    assert_eq!(metric(), n);
+    r.stop();
+}
+
+/// A sequential reader gets all that is there. What the server reads ahead is
+/// not asked for, so nobody gets an error for it.
+#[test]
+fn a_missing_object_ahead_of_a_reader() {
+    const PART: usize = 25 * 4096;
+    let r = Rig::new(1);
+    let mut c = r.client();
+    let content: Vec<u8> = (0..200 * 4096).map(|i| (i / 4096) as u8 + 1).collect();
+    let (half, key) = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        let half = content.len() / 2;
+        // Each half has an object of its own, and the nodes another one.
+        for (at, part) in [(0, &content[..half]), (half, &content[half..])] {
+            fs.debug_close_segment();
+            fs.write(r.inos[0], at as u64, part).unwrap();
+        }
+        fs.debug_close_segment();
+        fs.commit().unwrap();
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[150];
+        let name = format!("/{:016x}", block / 512);
+        let found = r.objects().into_iter().find(|k| k.ends_with(&name));
+        (half, found.expect("it has an object of its own"))
+    };
+    let raw = r.take(&key);
+    let read = |at: usize| {
+        let mut ops = r.at(r.inos[0]);
+        ops.read(at as u64, PART as u32);
+        ops
+    };
+    for at in (0..half).step_by(PART) {
+        let replies = c.check_ok(b"read", read(at));
+        assert_eq!(data(&replies), &content[at..at + PART], "at {at}");
+    }
+    assert_eq!(r.missing_reads(), 0);
+    assert_eq!(c.call(b"read", read(half)).0, NFS4ERR_IO);
+    assert_eq!(r.missing_reads(), 1);
+    r.store.put(&key, raw).unwrap();
+    for at in (half..content.len()).step_by(PART) {
+        let replies = c.check_ok(b"read", read(at));
+        assert_eq!(data(&replies), &content[at..at + PART], "at {at}");
+    }
+    r.stop();
+}
+
+/// No commit is possible without the pages of the segment table. Whoever waits
+/// for one gets an error, the operator sees which object it is, and a client
+/// that only writes is not told to try again for ever.
+#[test]
+fn a_commit_without_its_segment_table() {
+    let r = Rig::with(2, false);
+    let mut c = r.client();
+    let uuid = r.srv.uuid;
+    r.sink.set_gc_policy(GcPolicy {
+        merge_after: Duration::ZERO,
+        ..r.sink.gc_policy()
+    });
+    // The changes of the table go into pages.
+    c.check_ok(b"write", r.write(0, &[7; LEN]));
+    c.check_ok(b"write", r.write(0, &[8; LEN]));
+    r.sink.device().set_cache_segments(0);
+    let mut keys = r.store.object_keys();
+    keys.retain(|k| k.contains("/page/"));
+    assert!(!keys.is_empty());
+    let pages: Vec<_> = keys.iter().map(|k| (k, r.take(k))).collect();
+
+    for round in 1..=3 {
+        assert_eq!(c.call(b"write", r.write(0, &[9; LEN])).0, NFS4ERR_IO);
+        // Once for a commit that is given up, not for each of its three tries.
+        let given_up = r.missing_reads();
+        assert!(given_up >= round && given_up * 3 <= r.sink.stats().commit_errors);
+    }
+    let coord = {
+        let slot = r.srv.shared.slot();
+        let fs = slot.fs.read().unwrap();
+        fs.set_dirty_backpressure_threshold(1 << 20);
+        fs.txg()
+    };
+    // The error that is reported names the page.
+    let id = coord.mark_dirty();
+    let error = loop {
+        match coord.wait_for(id, TIMEOUT) {
+            Synced::Failed(e) => break e,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(keys.iter().any(|k| error.contains(k.as_str())), "{error}");
+
+    let unstable = |n: u64| {
+        let mut ops = r.at(r.inos[1]);
+        ops.write(n << 16, UNSTABLE4, &[n as u8; 1 << 16]);
+        ops
+    };
+    let begin = Instant::now();
+    let mut written = 0;
+    loop {
+        match c.call(b"write", unstable(written)).0 {
+            NFS4_OK => written += 1,
+            NFS4ERR_IO => break,
+            error => assert_eq!(error, NFS4ERR_DELAY),
+        }
+        assert!(written < 1000, "no limit");
+        assert!(begin.elapsed() < TIMEOUT, "told to try again for ever");
+    }
+    assert!(written >= 10, "{written}");
+    let mkdir = |root: bool| {
+        let mut ops = Ops::new();
+        match root {
+            true => ops.putrootfh(),
+            false => ops.putfh(&uuid, ROOT_INO),
+        }
+        ops.create_dir(b"d", 0o755);
+        ops
+    };
+    assert!(r.srv.shared.slot().commits_fail());
+    for root in [false, true] {
+        let (status, replies) = c.call(b"mkdir", mkdir(root));
+        // Nothing of it ran.
+        assert_eq!((status, replies.len()), (NFS4ERR_IO, 1), "{replies:?}");
+    }
+    // In a session the error is not for SEQUENCE, which counts.
+    let sid = session(&mut c);
+    for n in 1..=2 {
+        let mut ops = Ops::new();
+        ops.sequence(&sid, n, 0, true);
+        ops.putfh(&uuid, ROOT_INO);
+        ops.create_dir(b"d", 0o755);
+        let (status, replies) = c.call(b"session", ops);
+        assert_eq!((status, replies.len()), (NFS4ERR_IO, 2), "{replies:?}");
+    }
+    // What needs no commit goes on.
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), [9; LEN]);
+
+    // An outage is one also now: wait.
+    r.net.set_down(true);
+    let begin = Instant::now();
+    while c.call(b"write", unstable(written)).0 != NFS4ERR_DELAY {
+        assert!(begin.elapsed() < TIMEOUT, "an outage is an error");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.net.heal();
+
+    for (key, raw) in pages {
+        r.store.put(key, raw).unwrap();
+    }
+    let begin = Instant::now();
+    while c.call(b"write", r.write(0, &[10; LEN])).0 != NFS4_OK {
+        assert!(begin.elapsed() < TIMEOUT, "the commits still fail");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // That is over: a commit that is only slow is no error again. The answer
+    // can be out a moment before the thread notes it.
+    while r.srv.shared.slot().commits_fail() {
+        assert!(begin.elapsed() < TIMEOUT, "the old error stays");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (status, _) = patient(&mut c, || mkdir(false));
+    assert_eq!(status, NFS4_OK);
+    let inos = r.inos.clone();
+    let fs = r.stop();
+    assert_eq!(fs.read(inos[0], 0, LEN).unwrap(), [10; LEN]);
+    // What was confirmed without a commit is not lost either.
+    for n in 0..written {
+        let part = fs.read(inos[1], n << 16, 1 << 16).unwrap();
+        assert!(part == [n as u8; 1 << 16], "part {n}");
+    }
+}
+
+/// A new session of NFSv4.1.
+fn session(c: &mut NfsClient) -> [u8; 16] {
+    let mut ops = Ops::new();
+    ops.exchange_id(&[1; 8], b"session");
+    let Reply::ClientId(id) = c.check_ok(b"exchange", ops)[0] else {
+        panic!("no client ID");
+    };
+    let mut ops = Ops::new();
+    ops.create_session(id, 1, 1);
+    match c.check_ok(b"create", ops)[0] {
+        Reply::Session(sid) => sid,
+        ref r => panic!("{r:?}"),
+    }
+}
+
+/// The attributes of some entries cannot be read. All names are listed: one
+/// left out would look like a file that was deleted.
+#[test]
+fn a_listing_names_what_cannot_be_read() {
+    let r = Rig::new(200);
+    let mut c = r.client();
+    let (bad, good) = (60, 199);
+    let key = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        fs.commit().unwrap();
+        let before = r.objects();
+        fs.write(r.inos[bad], 0, b"x").unwrap();
+        fs.commit().unwrap();
+        let mut new = r.objects();
+        new.retain(|k| !before.contains(k));
+        // The way to the other files is in a newer object now.
+        fs.write(r.inos[good], 0, b"x").unwrap();
+        fs.commit().unwrap();
+        assert_eq!(new.len(), 1, "{new:?}");
+        new.remove(0)
+    };
+    let list = |attrs: &[u32]| {
+        let mut ops = r.at(ROOT_INO);
+        ops.readdir(0, 1 << 20, attrs);
+        ops
+    };
+    let names = |replies: &[Reply]| match replies.last() {
+        Some(Reply::Dir { entries, eof: true }) => entries
+            .iter()
+            .map(|e| (e.name.clone(), e.attrs.clone()))
+            .collect::<Vec<_>>(),
+        r => panic!("{r:?}"),
+    };
+    let attrs = [FATTR4_SIZE, FATTR4_RDATTR_ERROR];
+    let before = names(&c.check_ok(b"readdir", list(&attrs)));
+    assert!(before.len() >= 200);
+
+    let raw = r.take(&key);
+    let after = names(&c.check_ok(b"readdir", list(&attrs)));
+    assert_eq!(after.len(), before.len());
+    let mut failed = Vec::new();
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(old.0, new.0);
+        if old != new {
+            let error = common::av_u32(NFS4ERR_IO);
+            assert_eq!(new.1, [(FATTR4_RDATTR_ERROR, error)]);
+            failed.push(String::from_utf8(new.0.clone()).unwrap());
+        }
+    }
+    assert!(failed.contains(&format!("f{bad}")), "{failed:?}");
+    assert!(failed.len() < 100, "{failed:?}");
+    // Nobody could tell which one it is.
+    let (status, _) = c.call(b"readdir", list(&[FATTR4_SIZE]));
+    assert_eq!(status, NFS4ERR_IO);
+
+    let look_up = |i: usize| {
+        let mut ops = r.at(ROOT_INO);
+        ops.lookup(format!("f{i}").as_bytes());
+        ops.getattr(&[FATTR4_SIZE]);
+        ops
+    };
+    assert_eq!(c.call(b"lookup", look_up(bad)).0, NFS4ERR_IO);
+    c.check_ok(b"lookup", look_up(good));
+    r.store.put(&key, raw).unwrap();
+    assert_eq!(names(&c.check_ok(b"readdir", list(&attrs))), before);
+    r.stop();
 }
 
 // -- ownership ---------------------------------------------------------------
@@ -942,7 +1293,7 @@ fn a_lock_after_the_gate_closed_is_not_confirmed() {
         let open = lock(&mut c, &r, id, i);
         r.forget();
         let mut ops = r.at(r.inos[i]);
-        ops.lock_new(id, WRITE_LT, 0, u64::MAX, &open, b"lock");
+        ops.lock_new(2, id, WRITE_LT, 0, u64::MAX, &open, b"lock");
         ops.read(0, LEN as u32);
         r.net
             .set_delay(BucketOp::SegmentRead, Duration::from_millis(300));

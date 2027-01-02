@@ -134,22 +134,6 @@ services:
       storenet: { aliases: [store] }
     profiles: [cluster, ns]
 
-  # etcd for the logs (plan phase 5a): the namespace e2e with --etcd
-  # keeps every log here and writes segments without conditional PUTs.
-  etcd:
-    <<: *server-memory
-    image: quay.io/coreos/etcd:v3.5.17
-    command: ["etcd", "--listen-client-urls", "http://0.0.0.0:2379",
-              "--advertise-client-urls", "http://etcd:2379"]
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 1s
-      retries: 60
-    networks:
-      default: {}
-      storenet: {}
-    profiles: [object, ns]
-
   rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
     <<: *small-memory
     image: curlimages/curl:8.24.0
@@ -213,17 +197,14 @@ services:
     image: ${COMPOSE_PROJECT_NAME}-builder
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
-      etcd: { condition: service_healthy }
     environment:
       CHURNFS_MINIO_ENDPOINT: http://rustfs:9000
       CHURNFS_MINIO_REQUIRED: "1"
-      CHURNFS_ETCD_TEST: http://etcd:2379
-      CHURNFS_ETCD_REQUIRED: "1"
     # conformance: the store behaviors the shared design depends on
     # (conditional create, listing, range GET); e2e: the engine on the store.
     command: ["cargo", "test", "--release", "-p", "churnfs-object",
               "--test", "conformance", "--test", "manifest_log", "--test", "segment_device",
-              "--test", "volume", "--test", "e2e", "--test", "etcd",
+              "--test", "volume", "--test", "e2e",
               "--test", "ownership", "--test", "sparse_files",
               "--", "--nocapture"]
     volumes:                  # keep the test build between runs
@@ -289,13 +270,9 @@ services:
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
       toxiproxy: { condition: service_healthy }
-      etcd: { condition: service_healthy }
     entrypoint: ["/usr/local/bin/ns-init.sh"]
     environment: &nsenv
       CHURNFS_CLUSTER: s3://churnfs-test/ns-${CHURNFS_RUN:-0}
-      # --etcd: logs in etcd, segments without conditional writes.
-      CHURNFS_ETCD: ${CHURNFS_ETCD:-}
-      CHURNFS_S3_CONDITIONAL: ${CHURNFS_S3_CONDITIONAL:-1}
       AWS_ENDPOINT_URL: http://store:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin

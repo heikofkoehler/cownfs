@@ -191,14 +191,12 @@ dependencies = [
 name = "churnfs-object"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "churnfs-core",
  "churnfs-object",
  "crc",
  "futures",
  "libc",
  "object_store",
- "serde_json",
  "tokio",
 ]
 

@@ -11,7 +11,6 @@ import argparse
 import os
 import re
 import signal
-import subprocess
 import sys
 import time
 import traceback
@@ -903,7 +902,9 @@ def ask(q):
         q.fn()
     except CannotAsk as e:
         problem = str(e)
-    except (OSError, AssertionError, subprocess.SubprocessError, StopIteration) as e:
+    except Ended:
+        raise
+    except Exception as e:
         traceback.print_exc()
         problem = repr(e)
     if problem:
@@ -953,8 +954,10 @@ def main():
         for q in chosen:
             if problem := ask(q):
                 problems.append(f"{q.id}: {problem}")
-    except Ended as e:
-        problems.append(str(e))
+    except Exception as e:   # the mounts must go before the servers, whatever it was
+        if not isinstance(e, Ended):
+            traceback.print_exc()
+        problems.append(str(e) if isinstance(e, Ended) else repr(e))
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     clean = teardown()
     for d in daemon:

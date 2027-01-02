@@ -8,7 +8,9 @@
 mod common;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{OPEN4_CREATE, UNCHECKED4, WRITE_LT};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,24 @@ fn wait_ready(port: u16) {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("server did not start on {addr}");
+}
+
+fn start(img: &Path, port: u16, wal: &Path) -> Child {
+    let child = Command::new(server_bin())
+        .arg(img)
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--state-wal")
+        .arg(wal)
+        .arg("--grace-period-secs")
+        .arg("0")
+        .arg("--server-id")
+        .arg("77")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn server");
+    wait_ready(port);
+    child
 }
 
 fn kill9(child: &mut Child) {
@@ -52,35 +72,24 @@ fn wal_replay_restores_state() {
     let port = free_port();
 
     // Start server with WAL.
-    let mut server: Child = Command::new(server_bin())
-        .arg(&img)
-        .arg(format!("127.0.0.1:{port}"))
-        .arg("--state-wal")
-        .arg(&wal)
-        .arg("--grace-period-secs")
-        .arg("0")
-        .arg("--server-id")
-        .arg("77")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server");
-    wait_ready(port);
+    let mut server = start(&img, port, &wal);
 
     // Establish client, create and open a file.
+    let open = |c: &mut NfsClient, clientid| {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.open_step(2, clientid, b"owner", 3, 0, 0, &[], 0, b"w.txt");
+        match &c.check_ok(b"open", ops)[1] {
+            Reply::Open { stateid } => *stateid,
+            r => panic!("open failed: {r:?}"),
+        }
+    };
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let (clientid, stateid, ino) = {
         let mut c = NfsClient::connect(&addr);
         let clientid = establish_client(&mut c, b"wal-client");
         let ino = common::create_file(&mut c, &uuid, clientid, ROOT_INO, b"w.txt", 0o644);
-        let mut ops = Ops::new();
-        ops.putrootfh();
-        ops.open_nocreate(clientid, b"owner", 3, b"w.txt");
-        let res = c.check_ok(b"open", ops);
-        let stateid = match &res[1] {
-            Reply::Open { stateid } => *stateid,
-            r => panic!("open failed: {r:?}"),
-        };
+        let stateid = open(&mut c, clientid);
         (clientid, stateid, ino)
     };
 
@@ -89,20 +98,7 @@ fn wal_replay_restores_state() {
     assert!(wal.exists(), "WAL file should exist");
 
     // Restart with the same WAL.
-    let mut server2: Child = Command::new(server_bin())
-        .arg(&img)
-        .arg(format!("127.0.0.1:{port}"))
-        .arg("--state-wal")
-        .arg(&wal)
-        .arg("--grace-period-secs")
-        .arg("0")
-        .arg("--server-id")
-        .arg("77")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server2");
-    wait_ready(port);
+    let mut server2 = start(&img, port, &wal);
 
     // The pre-restart clientid should map to the same client (SETCLIENTID
     // with same name/verifier returns the same id, no reclaim needed).
@@ -114,10 +110,12 @@ fn wal_replay_restores_state() {
         // Re-establish with same verifier/name -> same clientid.
         let cid2 = establish_client(&mut c, b"wal-client");
         assert_eq!(cid2, clientid, "clientid should survive WAL replay");
+        // The client did not get the reply to its last OPEN.
+        assert_eq!(open(&mut c, clientid), stateid, "a repeated OPEN");
         // Use the old stateid: close the open.
         let mut ops = Ops::new();
         ops.putfh(&uuid, ino);
-        ops.close(2, &stateid);
+        ops.close(3, &stateid);
         let res = c.call(b"close", ops).1;
         match &res[1] {
             Reply::Ok => {}
@@ -127,6 +125,93 @@ fn wal_replay_restores_state() {
 
     let _ = server2.kill();
     let _ = server2.wait();
+    let _ = std::fs::remove_file(&img);
+    let _ = std::fs::remove_file(&wal);
+}
+
+/// After a restart an owner has locked just what it had: of two ranges one and
+/// a half, and nothing of a file that it unlocked as a whole.
+#[test]
+fn locked_ranges_survive_a_restart() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let img = dir.join(format!("churnfs-wal-locks-{pid}.img"));
+    let wal = dir.join(format!("churnfs-wal-locks-{pid}.wal"));
+    let _ = std::fs::remove_file(&wal);
+    let uuid = Fs::format(&img, 8192).expect("format").uuid();
+    let port = free_port();
+    let mut server = start(&img, port, &wal);
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let mut c = NfsClient::connect(&addr);
+    let [a, b] = [&b"a"[..], b"b"].map(|name| establish_client(&mut c, name));
+    let open = |c: &mut NfsClient, n, id, name: &[u8]| {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        let create = (OPEN4_CREATE, UNCHECKED4);
+        ops.open_step(n, id, b"o", 3, create.0, create.1, &[], 0, name);
+        ops.getfh();
+        match &c.check_ok(b"open", ops)[1..] {
+            [Reply::Open { stateid }, Reply::Fh(fh)] => (*stateid, fh.inode),
+            r => panic!("{r:?}"),
+        }
+    };
+    // Each file has its own lock owner.
+    let lock = |c: &mut NfsClient, n, id, (open, ino): &([u8; 16], u64), offset, length| {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, *ino);
+        ops.lock_new(n, id, WRITE_LT, offset, length, open, &ino.to_be_bytes());
+        c.call(b"lock", ops).1.pop().unwrap()
+    };
+    let unlock = |c: &mut NfsClient, n, reply: Reply, offset, length| {
+        let Reply::Lock { stateid } = reply else {
+            panic!("{reply:?}")
+        };
+        let mut ops = Ops::new();
+        ops.locku(WRITE_LT, n, &stateid, offset, length);
+        c.check_ok(b"locku", ops);
+    };
+    let whole = open(&mut c, 1, a, b"whole");
+    let parts = open(&mut c, 2, a, b"parts");
+    let locked = lock(&mut c, 3, a, &whole, 0, 10);
+    unlock(&mut c, 1, locked, 0, u64::MAX);
+    lock(&mut c, 4, a, &parts, 0, 10);
+    let locked = lock(&mut c, 5, a, &parts, 20, 10);
+    unlock(&mut c, 1, locked, 25, 100);
+
+    for restarted in [false, true] {
+        if restarted {
+            drop(c);
+            kill9(&mut server);
+            server = start(&img, port, &wal);
+            c = NfsClient::connect(&addr);
+        }
+        // Of another client with the same opens. What it gets, it gives back.
+        let mut n = if restarted { 100 } else { 0 };
+        let (whole, parts) = (
+            open(&mut c, n + 1, b, b"whole"),
+            open(&mut c, n + 2, b, b"parts"),
+        );
+        n += 2;
+        for (file, offset, length, free) in [
+            (&whole, 0, 10, true),
+            (&parts, 0, 1, false),
+            (&parts, 9, 1, false),
+            (&parts, 10, 10, true),
+            (&parts, 24, 1, false),
+            (&parts, 25, u64::MAX, true),
+        ] {
+            n += 1;
+            let got = lock(&mut c, n, b, file, offset, length);
+            let what = format!("{offset} {length}, restarted: {restarted}, {got:?}");
+            assert_eq!(matches!(got, Reply::Lock { .. }), free, "{what}");
+            if free {
+                unlock(&mut c, 1, got, offset, length);
+            }
+        }
+    }
+    drop(c);
+    kill9(&mut server);
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&wal);
 }
@@ -156,7 +241,7 @@ fn wal_of_another_version_stops_the_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = format!(
-        "error: state WAL {}: open state of version 1, this build reads 2: \
+        "error: state WAL {}: open state of version 1, this build reads 4: \
          delete the file or start the build that wrote it",
         wal.display()
     );

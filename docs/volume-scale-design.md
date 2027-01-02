@@ -130,8 +130,7 @@ GETs for the first file.
   `cluster/session/<node>/<session>`. It replaces the heartbeat object. It no
   longer lists volumes (until item 4.16 it does, for the controller).
 - The owner rewrites it every 2 s with a **conditional PUT** (`If-Match` on the
-  version it wrote before). The `Bucket` trait has this call since item 3.2. Stores
-  without it use etcd.
+  version it wrote before). The `Bucket` trait has this call since item 3.2.
 - A beat that started at `t0` and succeeded confirms **all** volumes of the node
   as of `t0`. They may serve reads until `t0 + T`, as today.
 - To take volumes from a node, someone must first **break** its session: watch
@@ -268,10 +267,8 @@ uploads of a crashed owner.
 - One object holds a line of text per volume (`Namespace`,
   `crates/churnfs-object/src/namespace.rs:58`), about 60-100 bytes. Every change
   rewrites it all (`update`, `:154`); every node reads all of it.
-- With the log in etcd, an entry is limited to 1 MiB
-  (`etcd.rs:29`), which is about 12,000 volumes. In the bucket there is no hard
-  limit, but a million volumes make an object of about 80 MB, rewritten per
-  change and read by every node.
+- An entry has no hard limit, but a million volumes make an object of about 80 MB,
+  rewritten per change and read by every node.
 - The log is never trimmed: only `volume.rs:597` calls `trim_below`. Finding the
   newest entry lists the whole log (`caslog.rs:135`). Every node does this in
   every round, for the control log too, so an idle cluster pays more with every
@@ -540,9 +537,8 @@ segments. It is writable, and can have snapshots and branches of its own.
 
 `crates/churnfs-object/src/split.rs:7`: "Volumes never share segments". A split
 copies all data. The segment device derives the key of a segment from its own
-volume (`EpochRange`, `manifest.rs:86`). A missing object is not an error: the
-device returns zeros (`segment.rs:503`, `:540`). The block's checksum then fails,
-but the cause is hidden.
+volume (`EpochRange`, `manifest.rs:86`). A missing object is an
+[error that names it](architecture.md#when-an-object-is-missing).
 
 ### Who may delete a shared segment: options
 
@@ -1123,10 +1119,6 @@ and one manifest. Recommendations:
 - **Do not** put the data of several volumes into one shared object. It would
   save PUTs, but break R1.
 
-**etcd.** The manifest logs of all volumes can be kept in etcd today. That does
-not fit millions of volumes: etcd is made for a few GB. With many volumes, etcd
-should hold the sessions and the control log only.
-
 ## 9. What each step proves
 
 Every step below is done when its condition holds. Conditions are tests that run in
@@ -1167,7 +1159,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 |---|---|
 | V3.1 Create by block number **F** (5.1, done) | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
 | V3.2 Dead lists and deletion in steps **F** (5.2, done) | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
-| V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
+| V3.3 Tree nodes by the same rule (5.3, done) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
 | V3.4 Create, list and delete through the cluster **F** | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one, also after a takeover |
 | V3.5 Policy per volume, catch-up at open **F** (5.20) | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |
 | V3.6 Roll back to a snapshot | The switch is one commit, whatever was written since; the space follows in batches. After random operations with rollbacks the live map equals full reachability. No old handle or cached page stands for other content |

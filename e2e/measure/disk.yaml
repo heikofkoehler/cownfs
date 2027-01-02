@@ -1,0 +1,9 @@
+# Added to compose.yaml by ../measure.sh if MEASURE_DISK is set: that directory
+# in place of the volume `disk`.
+services:
+  client:
+    volumes:
+      - type: bind
+        source: ${MEASURE_DISK}
+        target: /disk
+        bind: { create_host_path: false }   # a missing one would be made in the VM

@@ -139,12 +139,6 @@ pub struct Shared {
     /// still has, as (snapshot, block). The next stage puts them on the list
     /// of that snapshot, see [`crate::engine::Fs::snapshot_delete`].
     pub(crate) left: Vec<(u64, u64)>,
-    /// Last generation used for each block (in-memory). When a block is
-    /// reallocated, the generation is bumped from this map (not just from
-    /// disk, which may have unflushed stale data). Prevents stale NodeId
-    /// aliasing across free/reallocate cycles. Stays empty on an object
-    /// volume, which never reuses a block number.
-    pub last_gen: HashMap<u64, u32>,
     /// Armed deterministic crash point (P7). Checked at commit boundaries.
     pub fault_point: Option<crate::engine::FaultPoint>,
 }
@@ -157,7 +151,6 @@ impl Shared {
             pending_free: Default::default(),
             newest: Newest::default(),
             left: Vec::new(),
-            last_gen: HashMap::new(),
             fault_point: None,
         }
     }
@@ -378,21 +371,12 @@ pub struct BlockArena<K, V> {
     /// Counts uses of cached nodes; the node with the lowest stamp is the
     /// least recently used one.
     clock: AtomicU64,
-    /// Blocks currently allocated to this arena's nodes (leak-check aid).
-    alloc_count: AtomicU64,
-    /// Authoritative refcounts other than 1, keyed by block index; a node
-    /// without an entry has refcount 1. The value encoded in a node's block is
-    /// only the count at flush time and is not used on load. Committed (frozen)
-    /// nodes are never rewritten, so a refcount change on one (a snapshot
-    /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
-    /// rather than only in the cache entry means eviction cannot lose it;
-    /// `lock_loaded` re-applies it on every load. Rebuilt on open by
-    /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
-    rc_override: Mutex<HashMap<u64, u32>>,
-    /// Of an object volume. References are not counted there, and every count
-    /// stays 1: the block number of a node says whether a snapshot has it
-    /// ([`Newest`]).
-    volume: bool,
+    /// None in an object volume. References are not counted there, and every
+    /// count stays 1: the block number of a node says whether a snapshot has
+    /// it ([`Newest`]). How many nodes a tree has, [`BTree::nodes`] says.
+    ///
+    /// [`BTree::nodes`]: crate::btree::BTree::nodes
+    counts: Option<Counts>,
     /// Of an object volume: no snapshot ever has nodes of this tree, and it
     /// must be able to change when the volume is full. See
     /// [`Self::apart_from_snapshots`].
@@ -407,6 +391,40 @@ pub struct BlockArena<K, V> {
     keep: AtomicBool,
     /// How many cached nodes are dirty. They stay in memory until a flush.
     dirty: AtomicU64,
+}
+
+/// What an image counts of the nodes of one arena.
+#[derive(Default)]
+struct Counts {
+    /// Blocks currently allocated to this arena's nodes (leak-check aid).
+    live: AtomicU64,
+    /// Authoritative refcounts other than 1, keyed by block index; a node
+    /// without an entry has refcount 1. The value encoded in a node's block is
+    /// only the count at flush time and is not used on load. Committed (frozen)
+    /// nodes are never rewritten, so a refcount change on one (a snapshot
+    /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
+    /// rather than only in the cache entry means eviction cannot lose it;
+    /// `lock_loaded` re-applies it on every load. Rebuilt on open by
+    /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
+    refs: Mutex<HashMap<u64, u32>>,
+}
+
+impl Counts {
+    /// Record `rc` as the authoritative refcount of `block` (0 = freed).
+    fn set_refs(&self, block: u64, rc: u32) {
+        let mut refs = self.refs.lock().unwrap();
+        if rc <= 1 {
+            refs.remove(&block);
+        } else {
+            refs.insert(block, rc);
+        }
+    }
+
+    /// `block` is no node any more.
+    fn freed(&self, block: u64) {
+        self.set_refs(block, 0);
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Maximum cached nodes per arena (A5: bounds memory; ~40 MiB for 10k nodes).
@@ -434,9 +452,7 @@ impl<K, V> BlockArena<K, V> {
             dev,
             cache: RwLock::new(HashMap::new()),
             clock: AtomicU64::new(0),
-            alloc_count: AtomicU64::new(0),
-            rc_override: Mutex::new(HashMap::new()),
-            volume,
+            counts: (!volume).then(Counts::default),
             apart: false,
             changes: AtomicU64::new(0),
             cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
@@ -520,20 +536,15 @@ impl<K, V> BlockArena<K, V> {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Record `rc` as the authoritative refcount of `block` (0 = freed).
-    fn set_rc_override(&self, block: u64, rc: u32) {
-        let mut ov = self.rc_override.lock().unwrap();
-        if rc <= 1 {
-            ov.remove(&block);
-        } else {
-            ov.insert(block, rc);
-        }
-    }
-
     /// The refcount of a block that is not cached.
     fn stored_count(&self, block: u64) -> u32 {
-        let ov = self.rc_override.lock().unwrap();
-        ov.get(&block).copied().unwrap_or(1)
+        let refs = self.counts.as_ref().map(|c| c.refs.lock().unwrap());
+        refs.and_then(|refs| refs.get(&block).copied()).unwrap_or(1)
+    }
+
+    /// What only an image has.
+    fn counts(&self) -> &Counts {
+        (self.counts.as_ref()).expect("an object volume counts no references")
     }
 
     /// Allocate a fresh empty root and return the arena in an `Arc`.
@@ -615,8 +626,8 @@ impl<K, V> BlockArena<K, V> {
                 // while shared with a snapshot says 2 even after the snapshot
                 // is gone, and trusting that after a reopen leaks the node on
                 // its next CoW. Every shared node has an entry in
-                // `rc_override`; the rest have exactly one owner.
-                // Lock order: cache, then rc_override (as in dec_ref).
+                // `Counts::refs`; the rest have exactly one owner.
+                // Lock order: cache, then `refs` (as in dec_ref).
                 node.refcount = self.stored_count(id.idx);
                 // A5: LRU eviction if cache is full. Before the insert, so
                 // the new node is not evicted itself.
@@ -661,18 +672,18 @@ impl<K, V> BlockArena<K, V> {
         if let Some(mut e) = self.cache.write().unwrap().remove(&block) {
             self.not_dirty(&mut e);
         }
-        self.set_rc_override(block, 0);
         // Deferred: the bit is cleared at commit, after the new bitmap
         // area is written. See `Shared::pending_free`.
         self.shared.lock().unwrap().pending_free[0].push(block);
-        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
+        self.counts().freed(block);
     }
+
     /// Seed the live-node count after opening an existing image. The arena
     /// starts empty; the nodes already on disk must be counted (via a
     /// reachability walk) or the first `take`/`free_block` after reopen
     /// underflows the counter and panics.
     pub fn set_live(&self, n: usize) {
-        self.alloc_count.store(n as u64, Ordering::Relaxed);
+        self.counts().live.store(n as u64, Ordering::Relaxed);
     }
 
     /// Recompute every refcount from the graph reachable from `roots` and
@@ -682,7 +693,7 @@ impl<K, V> BlockArena<K, V> {
     /// each snapshot record's pinned root; list a node once per holder).
     /// A node's refcount is the number of such holders plus the number of
     /// reachable parent nodes linking to it. Values encoded on disk can be
-    /// stale for committed nodes (see `rc_override`), so this must run on
+    /// stale for committed nodes (see `Counts::refs`), so this must run on
     /// open whenever nodes may be shared, i.e. whenever snapshots exist.
     pub fn rebuild_refcounts(&self, roots: &[NodeId]) -> Result<usize, StoreError>
     where
@@ -708,17 +719,17 @@ impl<K, V> BlockArena<K, V> {
         }
         // Keep only counts other than 1, and fix up cached copies so `get`
         // reports the corrected value.
-        // Lock order: cache, then rc_override (as in dec_ref).
+        // Lock order: cache, then `refs` (as in dec_ref).
         let mut cache = self.cache.write().unwrap();
-        let mut ov = self.rc_override.lock().unwrap();
-        ov.clear();
+        let mut refs = self.counts().refs.lock().unwrap();
+        refs.clear();
         for (idx, rc) in counts {
             if let Some(e) = cache.get_mut(&idx).filter(|e| e.node.refcount != rc) {
                 Arc::make_mut(&mut e.node).refcount = rc;
             }
             // Also for a node that was evicted during the walk.
             if rc != 1 {
-                ov.insert(idx, rc);
+                refs.insert(idx, rc);
             }
         }
         Ok(seen.len())
@@ -726,7 +737,7 @@ impl<K, V> BlockArena<K, V> {
 
     /// Refcount overrides currently held (tests / diagnostics).
     pub fn rc_override_len(&self) -> usize {
-        self.rc_override.lock().unwrap().len()
+        self.counts().refs.lock().unwrap().len()
     }
 
     /// Nodes reachable from any of `roots`, counted once (union).
@@ -853,7 +864,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     fn is_committed(&self, id: NodeId) -> Result<bool, StoreError> {
         // A snapshot has the nodes below its boundary, also one that no commit
         // has yet.
-        let snapshot = self.volume && !self.apart && {
+        let snapshot = self.counts.is_none() && !self.apart && {
             let newest = self.shared.lock().unwrap().newest;
             newest.fate(id.idx) != Fate::Free && !wrong(Wrong::InPlace)
         };
@@ -878,7 +889,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
             // reallocated before the free is flushed to disk.
             // Object volumes never reuse a block number, so there is no
             // older node to outrun (and reading would cost a GET).
-            let gen = if shared.space.bump().is_some() {
+            let gen = if self.counts.is_none() {
                 1
             } else {
                 let mut buf = [0u8; BLOCK_SIZE];
@@ -897,16 +908,20 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 } else {
                     0
                 };
-                let mem_gen = shared.last_gen.get(&block).copied().unwrap_or(0);
+                let last_gen = &mut shared.bitmap().last_gen;
+                let mem_gen = last_gen.get(&block).copied().unwrap_or(0);
                 let gen = disk_gen.max(mem_gen).wrapping_add(1);
-                shared.last_gen.insert(block, gen);
+                last_gen.insert(block, gen);
                 gen
             };
             self.changed();
             (block, gen)
         };
-        // A reused block starts with the new node's refcount (1).
-        self.set_rc_override(block, 0);
+        if let Some(counts) = &self.counts {
+            // A reused block starts with the new node's refcount (1).
+            counts.set_refs(block, 0);
+            counts.live.fetch_add(1, Ordering::Relaxed);
+        }
         {
             let mut cache = self.cache.write().unwrap();
             // Evict if full (same policy as lock_loaded).
@@ -923,7 +938,6 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
             );
             self.dirty.fetch_add(1, Ordering::Relaxed);
         }
-        self.alloc_count.fetch_add(1, Ordering::Relaxed);
         Ok(NodeId { idx: block, gen })
     }
 
@@ -934,34 +948,35 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         self.not_dirty(&mut entry);
         self.changed();
         drop(cache);
-        self.set_rc_override(id.idx, 0);
         self.shared.lock().unwrap().pending_free[0].push(id.idx);
-        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(counts) = &self.counts {
+            counts.freed(id.idx);
+        }
         // Caller owns the only reference (debug_asserted above).
         Ok(Arc::try_unwrap(entry.node).unwrap_or_else(|a| (*a).clone()))
     }
 
     fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
-        if self.volume {
+        let Some(counts) = &self.counts else {
             return Ok(());
-        }
+        };
         let mut cache = self.lock_loaded(id)?;
         let e = cache.get_mut(&id.idx).expect("loaded above");
         // Frozen nodes can have their refcount adjusted without a rewrite
-        // (CoW forbids rewriting committed blocks); `rc_override` keeps the
+        // (CoW forbids rewriting committed blocks); `refs` keeps the
         // new value authoritative across cache eviction.
         let node = Arc::make_mut(&mut e.node);
         node.refcount += 1;
         self.changed();
         // Before the cache is unlocked: a reload must see the new value.
-        self.set_rc_override(id.idx, node.refcount);
+        counts.set_refs(id.idx, node.refcount);
         Ok(())
     }
 
     fn dec_ref(&self, id: NodeId) -> Result<(), StoreError> {
-        if self.volume {
+        let Some(counts) = &self.counts else {
             return Ok(());
-        }
+        };
         // Iterative post-order release.
         let mut stack = vec![id];
         while let Some(nid) = stack.pop() {
@@ -976,8 +991,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 if node.refcount == 0 {
                     Some(node.children.clone())
                 } else {
-                    // Freed nodes drop their override in free_block.
-                    self.set_rc_override(nid.idx, node.refcount);
+                    // Freed nodes drop their entry in free_block.
+                    counts.set_refs(nid.idx, node.refcount);
                     None
                 }
             };
@@ -991,11 +1006,11 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn counts_references(&self) -> bool {
-        !self.volume
+        self.counts.is_some()
     }
 
     fn let_go(&self, id: NodeId) -> Result<(), StoreError> {
-        if !self.volume {
+        if self.counts.is_some() {
             return self.dec_ref(id);
         }
         let listed = {
@@ -1014,7 +1029,6 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 self.not_dirty(&mut e);
             }
         }
-        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
         self.changed();
         Ok(())
     }
@@ -1072,7 +1086,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn live(&self) -> usize {
-        self.alloc_count.load(Ordering::Relaxed) as usize
+        self.counts().live.load(Ordering::Relaxed) as usize
     }
 
     fn reachable(&self, root: NodeId) -> Result<usize, StoreError> {
@@ -1478,7 +1492,6 @@ mod tests {
                 assert!(old.iter().copied().eq(model.clone()), "snapshot {snap:?}");
             }
             let live = t.verify().unwrap();
-            assert_eq!(a.live(), live.len());
             assert_eq!(t.nodes(), Some(live.len() as u64));
             has.retain(|b, _| live.iter().all(|id| id.idx != *b));
             let sh = shared.lock().unwrap();
@@ -1800,7 +1813,7 @@ mod tests {
         {
             let mut shared = td.shared.lock().unwrap();
             shared.dev = dev.clone();
-            shared.last_gen.clear();
+            shared.bitmap().last_gen.clear();
             shared.space.release(old.idx).unwrap();
         }
         let free = || td.shared.lock().unwrap().space.free_count();

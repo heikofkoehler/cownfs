@@ -6,20 +6,23 @@ use std::time::Instant;
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::health::patiently;
 
-use super::commit_loop::changes_names;
+use super::commit_loop::{changes_names, over_limit};
 use super::conn::only_reads;
 use super::waiting::{Ticket, Unsettled, Verdict};
 use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
-    NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
-    NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
-    OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
-    OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
-    OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SEQUENCE, OP_SETATTR,
-    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
+    NFS4ERR_BAD_SEQID, NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL,
+    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED,
+    NFS4ERR_STALE_CLIENTID, NFS4_OK, OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
+    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK,
+    OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
+    OP_SAVEFH, OP_SEQUENCE, OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
-use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
+use crate::state::{
+    request_id, Asked, Begun, StateManager, StepOwner, OPEN4_SHARE_ACCESS_WRITE,
+    OPEN4_SHARE_DENY_READ,
+};
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
@@ -78,9 +81,8 @@ impl Session {
     /// are three ways:
     ///
     /// - Nothing was changed: `refused` is set. The client gets
-    ///   NFS4ERR_DELAY for the first operation, not for the one that failed,
-    ///   because a refused OPEN or LOCK would still count for the sequence
-    ///   number of its owner.
+    ///   NFS4ERR_DELAY for the first operation, not for the one that failed.
+    ///   Then no sequence number counts.
     /// - Something was changed: the rest waits for the store.
     /// - The change may be lost: `close` is set.
     ///
@@ -93,6 +95,7 @@ impl Session {
         self.changed = false;
         self.settled = false;
         self.pending = None;
+        let state = Arc::clone(&self.shared.state);
         // What succeeded: a change, and one of opens or locks.
         let (mut done, mut locks) = (false, false);
         for op in ops {
@@ -115,6 +118,17 @@ impl Session {
                     break;
                 }
             }
+            let begun = self.begin_step(&state, op);
+            if matches!(begun, Begun::Busy) {
+                // The same request on another connection, or one that overtook
+                // the one before it.
+                if !self.changed {
+                    self.refused = true;
+                    return;
+                }
+                self.close = true;
+                break;
+            }
             // The changes before this one that it joins. Until the two are put
             // together, exactly one of `before` and `pending` has each.
             let before = self.pending.take_if(|_| joins);
@@ -124,9 +138,9 @@ impl Session {
                 if !reads {
                     self.settled = false;
                 }
-                patiently(|| self.exec(op))
+                patiently(|| self.exec_step(op, begun))
             } else {
-                self.exec(op)
+                self.exec_step(op, begun)
             };
             let failed = res.status != NFS4_OK;
             match &mut self.pending {
@@ -164,6 +178,119 @@ impl Session {
             locks |= changes_locks(op);
         }
         self.check_owner(done, locks, out);
+    }
+
+    /// The sequence step of `op`, if it has one: decided here, before anything
+    /// else of the operation, and in `state::steps` only. In NFSv4.1 the slots
+    /// of the session do this, and the numbers mean nothing.
+    fn begin_step<'a>(&self, state: &'a StateManager, op: &Op) -> Begun<'a> {
+        if self.session41.is_some() {
+            return Begun::Unknown;
+        }
+        let (who, seqid, asked) = match op {
+            Op::Open {
+                seqid,
+                clientid,
+                owner,
+                ..
+            } => {
+                let who = StepOwner::Name {
+                    client: *clientid,
+                    owner,
+                };
+                (who, seqid, Asked::Open(self.request_id(op)))
+            }
+            Op::Close { seqid, stateid } => {
+                (StepOwner::Of(stateid), seqid, Asked::Close(stateid.other))
+            }
+            Op::OpenDowngrade {
+                stateid,
+                seqid,
+                share_access,
+                share_deny,
+            } => {
+                let asked = Asked::Downgrade(stateid.other, *share_access, *share_deny);
+                (StepOwner::Of(stateid), seqid, asked)
+            }
+            Op::Lock {
+                new_lock_owner: true,
+                open_seqid,
+                open_stateid,
+                ..
+            } => {
+                let asked = Asked::Lock(self.request_id(op));
+                (StepOwner::Of(open_stateid), open_seqid, asked)
+            }
+            _ => return Begun::Unknown,
+        };
+        state.begin_step(who, *seqid, asked)
+    }
+
+    /// Of an OPEN or LOCK, see [`request_id`]: who asks for it, with which
+    /// filehandle, and the arguments.
+    fn request_id(&self, op: &Op) -> u64 {
+        let mut w = Writer::new();
+        w.u32(self.cred.uid);
+        if let (Some(fh), Some(slot)) = (self.cfh, &self.slot) {
+            let (kind, ino) = match fh {
+                Fh::Live(ino) => (0, ino),
+                Fh::SnapshotsDir => (1, 0),
+                Fh::Snapshot { snap_id, ino } => (1 + snap_id as u64, ino),
+            };
+            w.opaque_fixed(&slot.uuid());
+            w.u64(kind);
+            w.u64(ino);
+        }
+        match op {
+            Op::Open {
+                seqid: _,
+                share_access,
+                share_deny,
+                clientid,
+                owner,
+                opentype,
+                createmode,
+                createattrs,
+                createverf,
+                claim_type,
+                filename,
+            } => {
+                let words = [share_access, share_deny, opentype, createmode, claim_type];
+                words.iter().for_each(|v| w.u32(**v));
+                w.u64(*clientid);
+                w.opaque(owner);
+                w.opaque_fixed(createverf);
+                w.opaque(filename);
+                for (attr, value) in createattrs {
+                    w.u32(*attr);
+                    w.opaque(value);
+                }
+            }
+            Op::Lock {
+                locktype,
+                reclaim,
+                offset,
+                length,
+                new_lock_owner,
+                open_seqid: _,
+                open_stateid,
+                lock_seqid,
+                lock_stateid: _,
+                lock_owner,
+            } => {
+                w.u32(*locktype);
+                w.bool(*reclaim);
+                w.u64(*offset);
+                w.u64(*length);
+                w.bool(*new_lock_owner);
+                open_stateid.encode(&mut w);
+                w.u32(*lock_seqid);
+                w.u64(lock_owner.0);
+                w.opaque(&lock_owner.1);
+            }
+            _ => debug_assert!(false, "no step with a request ID"),
+        }
+        request_id(&w.into_bytes())
     }
 
     /// Does `op` go on without waiting for the changes before it, so that they
@@ -210,8 +337,9 @@ impl Session {
         }
     }
 
-    /// NFS4ERR_DELAY for a compound that must not begin now. The gate first:
-    /// the others may wait for the lock of the filesystem.
+    /// The error for a compound that must not begin now. NFS4ERR_DELAY, and
+    /// `refused` is set, or an error that counts like one of its operations.
+    /// The gate first: the others may wait for the lock of the filesystem.
     fn keep_out(&mut self, compound: &Compound) -> Option<OpResult> {
         self.gate(compound)
             .or_else(|| self.hold_back(compound))
@@ -303,8 +431,9 @@ impl Session {
         // Throttle only new requests (a replay is served from the cache).
         // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
         // request with the same sequenceid.
-        if let Some(delay) = self.keep_out(compound) {
-            return vec![delay];
+        let kept_out = self.keep_out(compound);
+        if let Some(r) = kept_out.as_ref().filter(|_| self.refused) {
+            return vec![r.clone()];
         }
 
         // New request: SEQUENCE result first, then the rest of the compound.
@@ -323,7 +452,10 @@ impl Session {
         // The rest of the compound runs under this v4.1 session.
         self.session41 = Some(sessionid);
         let mut out = vec![seq_res];
-        self.run_each(&compound.ops[1..], &mut out);
+        match kept_out {
+            Some(failed) => out.push(failed),
+            None => self.run_each(&compound.ops[1..], &mut out),
+        }
         self.session41 = None;
         if self.refused {
             return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_DELAY)];
@@ -345,7 +477,18 @@ impl Session {
         out
     }
 
+    /// Runs an operation without its sequence step.
+    #[cfg(test)]
     pub(super) fn exec(&mut self, op: &Op) -> OpResult {
+        self.exec_step(op, Begun::Unknown)
+    }
+
+    /// Runs an operation. Its step, if it has one, fails unless the operation
+    /// says that it succeeded, whoever refuses it on the way.
+    fn exec_step(&mut self, op: &Op, begun: Begun<'_>) -> OpResult {
+        if matches!(begun, Begun::Refused) {
+            return OpResult::err(op.number(), NFS4ERR_BAD_SEQID);
+        }
         if let Some(cl) = self.shared.cluster.clone() {
             if let Some(r) = self.ns_exec(&cl, op) {
                 return r;
@@ -418,7 +561,7 @@ impl Session {
             Op::ReadLink => self.op_readlink(),
             Op::Access { access } => self.op_access(*access),
             Op::Open {
-                seqid,
+                seqid: _,
                 clientid,
                 owner,
                 share_access,
@@ -438,7 +581,7 @@ impl Session {
                     return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
                 }
                 self.op_open(
-                    *seqid,
+                    begun,
                     *clientid,
                     owner,
                     *share_access,
@@ -540,15 +683,11 @@ impl Session {
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 };
                 // P9: dirty-data backpressure — if uncommitted dirty bytes
-                // exceed the threshold, tell the client to retry later
-                // instead of growing memory without bound.
-                let over_pressure = {
-                    let fs = self.fs();
-                    fs.dirty_bytes() > fs.dirty_backpressure_threshold()
-                };
-                if over_pressure {
+                // exceed the threshold, refuse instead of growing memory
+                // without bound.
+                if let Some(status) = over_limit(self.slot()) {
                     self.shared.throttle.refuse(Limit::Uncommitted);
-                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
+                    return OpResult::err(OP_WRITE, status);
                 }
                 self.op_write(*offset, *stable, data)
             }
@@ -566,31 +705,31 @@ impl Session {
             Op::SetClientIdConfirm { clientid, verifier } => {
                 self.op_setclientid_confirm(*clientid, *verifier)
             }
-            Op::Close { seqid, stateid } => self.op_close(*seqid, stateid),
+            Op::Close { seqid: _, stateid } => self.op_close(begun, stateid),
             Op::OpenDowngrade {
                 stateid,
-                seqid,
+                seqid: _,
                 share_access,
                 share_deny,
-            } => self.op_open_downgrade(stateid, *seqid, *share_access, *share_deny),
+            } => self.op_open_downgrade(begun, stateid, *share_access, *share_deny),
             Op::Lock {
                 locktype,
                 reclaim,
                 offset,
                 length,
                 new_lock_owner,
-                open_seqid,
+                open_seqid: _,
                 open_stateid,
                 lock_seqid,
                 lock_stateid,
                 lock_owner,
             } => self.op_lock(
+                begun,
                 *locktype,
                 *reclaim,
                 *offset,
                 *length,
                 *new_lock_owner,
-                *open_seqid,
                 open_stateid,
                 *lock_seqid,
                 lock_stateid,

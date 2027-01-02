@@ -24,9 +24,7 @@ use std::time::{Duration, Instant};
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
-use churnfs_object::{
-    create_volume, set_log_backend, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeKeys,
-};
+use churnfs_object::{create_volume, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeKeys};
 use scale_common::{Cluster, CountingBucket, Kind, Op, Tally};
 
 const ROOT: &str = "c";
@@ -128,7 +126,6 @@ impl Sim {
     }
 
     fn with_policy(nodes: usize, volumes: usize, liveness: LivenessPolicy) -> Self {
-        set_log_backend(None);
         let mut sim = Sim {
             cluster: Cluster::new(ROOT, DELAY),
             nodes: Vec::new(),

@@ -6,3 +6,4 @@ target/
 /churnfs-mkfs
 /churnfs-fsck
 *.img
+/deploy/.env

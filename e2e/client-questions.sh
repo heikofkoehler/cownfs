@@ -10,6 +10,7 @@
 #   e2e/client-questions.sh --long          also the one that takes 20 minutes
 #   e2e/client-questions.sh --log DIR       answers.tsv and wire.log go there
 #   e2e/client-questions.sh --keep-image
+#   e2e/client-questions.sh --may-crash     needed everywhere but on a CI runner
 #   e2e/client-questions.sh --shared        also while other containers run
 #
 # Exit status: 0 all as expected, 1 this kernel or a program does something
@@ -18,7 +19,8 @@
 #
 # It can crash the kernel: some questions hang the client on purpose, and Linux
 # 6.8 does not survive every forced unmount of such a client (e2e/README.md).
-# So it does not begin while other containers run, unless --shared is given.
+# So outside a CI runner (CI=true) it does not begin without --may-crash, and
+# nowhere while other containers run, unless --shared is given too.
 #
 # Needs Docker with privileged containers and an NFS-capable kernel. The
 # container has no network, and nothing of the host is changed, but for the
@@ -26,7 +28,7 @@
 # was not there before.
 set -uo pipefail
 
-LOG=""; KEEP=0; TLS=1; SHARED=0; ARGS=()
+LOG=""; KEEP=0; TLS=1; SHARED=0; MAY_CRASH=0; ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --only) [[ $# -ge 2 ]] || { echo "--only needs groups or questions"; exit 2; }
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --long) ARGS+=(--long) ;;
     --keep-image) KEEP=1 ;;
     --shared) SHARED=1 ;;
+    --may-crash) MAY_CRASH=1 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
   shift
@@ -48,6 +51,11 @@ cd "$(dirname "$0")" || exit 2
 IMAGE=churnfs-client-questions
 NAME=$IMAGE-$$
 
+if [[ $MAY_CRASH -eq 0 && ${CI:-} != true ]]; then
+  echo "a run can crash the kernel that Docker uses, with all its containers (e2e/README.md)"
+  echo "start the workflow 'Questions to the Linux client', or give --may-crash on a machine of its own"
+  exit 2
+fi
 running=$(docker ps --format '{{.Names}}') || { echo "Docker does not answer"; exit 2; }
 if [[ $SHARED -eq 0 && -n $running ]]; then
   echo "other containers run on this kernel, which a run can crash:" $running

@@ -6,6 +6,8 @@
 //! past the flag check stops at once with exit 1, before any connection. So
 //! does one whose own name does not resolve.
 
+#[path = "common/careless_store.rs"]
+mod careless_store;
 #[path = "common/port.rs"]
 mod port;
 
@@ -123,6 +125,60 @@ fn cluster_needs_a_node_id() {
     assert!(err.contains("error: --cluster needs --node-id\n"), "{err}");
 }
 
+/// Exit 2, as for every wrong call: a supervisor does not repeat it.
+#[test]
+fn a_start_without_a_volume_is_a_wrong_call() {
+    let cases: [&[&str]; 4] = [
+        &[],
+        &["--node-id", "n1"],
+        &["--cluster", "--node-id", "n1"],
+        &["--read-only"],
+    ];
+    for args in cases {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        let named = err.contains("error: no image or volume given\n");
+        assert_eq!(named, !args.is_empty(), "{args:?}: {err}");
+    }
+}
+
+/// Exit 2 before the volume is opened. Later, each start of a supervisor would
+/// take it over first. There is no image, and no key for the bucket: whoever
+/// gets to the volume exits with 1.
+#[test]
+fn a_wrong_value_is_found_before_the_volume_is_opened() {
+    let dir = std::env::temp_dir();
+    let bad = dir.join(format!("p73-{}.referrals", std::process::id()));
+    std::fs::write(&bad, "2 other:2049\n").unwrap();
+    let at = "127.0.0.1:0";
+    #[rustfmt::skip]
+    let cases: [(&[&str], &str, &str); 8] = [
+        (&["--snapshot-policy", "hourly=24"], at, "error: --snapshot-policy: "),
+        (&["--snapshot-policy", ""], at, "error: --snapshot-policy: "),
+        (&["--read-only", "--snapshot-policy", "x"], at, "error: --snapshot-policy: "),
+        (&["--referrals", "/nonexistent/r.conf"], at, "error: --referrals: /nonexistent/r.conf: "),
+        (&["--referrals", bad.to_str().unwrap()], at, "line 1"),
+        (&[], "127.0.0.1", "error: cannot listen on '127.0.0.1'"),
+        (&[], "0.0.0.0:99999", "error: cannot listen on '0.0.0.0:99999'"),
+        (&["--cluster", "--node-id", "n1"], "0.0.0.0:nfs", "error: cannot listen on "),
+    ];
+    for volume in ["/nonexistent/cow.img", URI] {
+        for (flags, addr, want) in cases {
+            let (code, err) = server(&[flags, &[volume, addr]].concat());
+            assert_eq!(code, Some(2), "{volume} {flags:?} {addr}: {err}");
+            assert!(err.contains(want), "{volume} {flags:?} {addr}: {err}");
+            assert!(!err.contains("panicked"), "{volume} {flags:?}: {err}");
+        }
+        // A name may resolve later: not a wrong call, but found as early.
+        let (code, err) = server(&[volume, "n1.invalid:2049"]);
+        assert_eq!(code, Some(1), "{volume}: {err}");
+        let want = "error: cannot listen on 'n1.invalid:2049'";
+        assert!(err.contains(want), "{volume}: {err}");
+    }
+    let _ = std::fs::remove_file(&bad);
+}
+
 #[test]
 fn a_node_id_that_does_not_resolve_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
@@ -133,12 +189,77 @@ fn a_node_id_that_does_not_resolve_is_refused() {
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .env("AWS_REGION", "us-east-1")
         .env_remove("CHURNFS_ETCD")
+        .env_remove("CHURNFS_S3_CONDITIONAL")
         .output()
         .expect("spawn churnfs-server");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = "error: node id n1.invalid does not resolve to an address\n";
     assert!(err.contains(want), "{err}");
+}
+
+/// A setting of an earlier version ends the start in every mode, before the
+/// store is asked: nobody listens there.
+#[test]
+fn old_settings_are_refused() {
+    let modes = [&[][..], &["--read-only"], &["--cluster", "--node-id", "n1"]];
+    let settings = [
+        ("CHURNFS_ETCD", "http://127.0.0.1:1"),
+        ("CHURNFS_S3_CONDITIONAL", "0"),
+    ];
+    for mode in modes {
+        for (name, value) in settings {
+            let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+                .args(mode)
+                .args([URI, "127.0.0.1:0"])
+                .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test")
+                .env_remove("CHURNFS_ETCD")
+                .env_remove("CHURNFS_S3_CONDITIONAL")
+                .env(name, value)
+                .output()
+                .expect("spawn churnfs-server");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{mode:?} {name}: {err}");
+            assert!(err.contains(name), "{mode:?}: {err}");
+            assert!(err.contains("Unset it"), "{mode:?} {name}: {err}");
+        }
+    }
+}
+
+/// A server that is going to write tests the store before anything else, even
+/// before its session. One that only reads does not.
+#[test]
+fn a_store_that_ignores_conditional_writes_is_refused() {
+    let modes = [
+        &[][..],
+        &["--force-takeover"],
+        &["--cluster", "--node-id", "localhost"],
+        &["--read-only"],
+    ];
+    for mode in modes {
+        let (url, seen) = careless_store::start();
+        let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+            .args(mode)
+            .args([URI, "127.0.0.1:0"])
+            .env("AWS_ENDPOINT_URL", url)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .expect("spawn churnfs-server");
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Without the check the next complaint is about the missing volume.
+        assert_eq!(out.status.code(), Some(1), "{mode:?}: {err}");
+        let writes = mode != ["--read-only"];
+        let refused = err.contains("ignores If-None-Match");
+        assert_eq!(refused, writes, "{mode:?}: {err}");
+        let seen = seen.lock().unwrap();
+        let mut puts = seen.iter().filter(|r| r.starts_with("put "));
+        assert!(puts.all(|r| r.contains("/cluster/check/")), "{seen:?}");
+        assert_eq!(seen.iter().any(|r| r.contains("check")), writes, "{mode:?}");
+    }
 }
 
 /// Nobody shall believe by a typo that changes are stored, or that they are not.
@@ -169,11 +290,124 @@ fn a_server_id_is_a_number() {
             }
             let (code, err) = server(&args);
             assert_eq!(code, Some(2), "{args:?}: {err}");
-            assert!(err.contains("error: --server-id "), "{args:?}: {err}");
+            assert!(err.contains("error: --server-id: "), "{args:?}: {err}");
         }
     }
     let (code, err) = server(&["/tmp/never-created.img", "--server-id"]);
     assert_eq!(code, Some(2), "{err}");
+}
+
+/// Nobody gets a default where a value was meant, and every error is named.
+#[test]
+fn a_wrong_or_missing_value_is_never_ignored() {
+    let numbers = [
+        "--gc-delay-secs",
+        "--grace-period-secs",
+        "--heartbeat-ms",
+        "--lease-ttl",
+        "--max-clients",
+        "--stale-margin-ms",
+        "--stale-ms",
+        "--txg-interval-ms",
+    ];
+    let addresses = [
+        "--admin-addr",
+        "--ds-addr",
+        "--state-log-addr",
+        "--tail-state",
+    ];
+    let image = "/nonexistent/cow.img";
+    let refused = |args: &[&str], want: &str| {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    };
+    for (flags, bad) in [
+        (&numbers[..], "30s"),
+        (&numbers[..], "-1"),
+        (&addresses[..], "3049"),
+        (&addresses[..], "n1:nfs"),
+        (&["--log-level"][..], "verbose"),
+        (&["--quota"][..], "1000"),
+        (&["--quota"][..], "1000:10G"),
+        (&["--node-id", "--overflow-addr"][..], ""),
+        (&["--overflow-addr"][..], "n1:nfs"),
+        // Numbers that would stop the server later, or keep it busy for nothing.
+        (
+            &[
+                "--heartbeat-ms",
+                "--stale-ms",
+                "--txg-interval-ms",
+                "--lease-ttl",
+            ][..],
+            "0",
+        ),
+        (&numbers[..4], "18446744073709551615"),
+        (&numbers[5..], "18446744073709551615"),
+    ] {
+        for flag in flags {
+            refused(
+                &[flag, bad, image],
+                &format!("error: {flag}: '{bad}' is not "),
+            );
+        }
+    }
+    let texts = [
+        "--admin-token-file",
+        "--export",
+        "--node-id",
+        "--overflow-addr",
+        "--referrals",
+        "--snapshot-policy",
+        "--state-wal",
+    ];
+    for flag in numbers.iter().chain(&addresses).chain(&texts) {
+        let want = format!("error: {flag}: needs a value\n");
+        refused(&[image, flag], &want);
+        refused(&[flag, "--read-only", image], &want);
+    }
+    refused(
+        &["--stale-ms", "3999", image],
+        "error: --heartbeat-ms (2000) must be at most half of --stale-ms (3999)\n",
+    );
+    // Good values: only the image is missing.
+    for (flag, value) in [
+        ("--stale-ms", "4000"),
+        ("--overflow-addr", "10.0.0.2"),
+        ("--overflow-addr", "fd00::2049"),
+        ("--admin-addr", "[::1]:0"),
+    ] {
+        let (code, err) = server(&[flag, value, image]);
+        assert_eq!(code, Some(1), "{flag}: {err}");
+    }
+    for args in [
+        ["--stale-ms", "x", "--stale-ms", "4000", image],
+        ["--stale-ms", "4000", image, "--stale-ms", "4000"],
+    ] {
+        refused(&args, "error: --stale-ms: given twice\n");
+    }
+    refused(
+        &[image, "127.0.0.1:0", "extra"],
+        "error: 'extra' is one argument too many\n",
+    );
+    // A good quota does not hide the bad one after it.
+    refused(
+        &["--quota", "1:2", "--quota", "x:2", image],
+        "error: --quota: 'x:2' is not <uid>:<blocks>\n",
+    );
+    let (_, err) = server(&["--stale-ms", "x", "--gc-delay-secs", "y", image]);
+    assert!(
+        err.contains("--stale-ms: 'x'") && err.contains("--gc-delay-secs: 'y'"),
+        "{err}"
+    );
+}
+
+/// An image may have the name that is also the value of a flag.
+#[test]
+fn a_value_is_not_taken_for_the_image() {
+    let (code, err) = server(&["--node-id", "n1", "n1", "127.0.0.1:0"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("error: open n1: "), "{err}");
 }
 
 /// A limit the server cannot read ends the start, in both modes.
@@ -205,7 +439,10 @@ fn a_bad_limit_is_refused() {
         }
         let (code, err) = server(&["/nonexistent/cow.img", flag]);
         assert_eq!(code, Some(2), "{flag}: {err}");
-        assert!(err.contains(&format!("{flag} needs a number")), "{err}");
+        assert!(
+            err.contains(&format!("error: {flag}: needs a value\n")),
+            "{err}"
+        );
     }
     for flag in counts {
         bad(flag, "1.5");
@@ -340,7 +577,7 @@ fn the_connection_limit_is_a_flag() {
     let nfs = format!("127.0.0.1:{port}");
     #[rustfmt::skip]
     let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
-        .args(["--max-connections", "1", "--max-connections", "2"])
+        .args(["--max-connections", "2"])
         .args(["--file-max-writers", "7", "--client-ops-per-sec", "0"])
         .arg(&img)
         .args(["--file-mib-per-sec", "9", &nfs, "--client-mib-per-sec", "8"])

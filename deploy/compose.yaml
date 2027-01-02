@@ -1,0 +1,96 @@
+# Two servers and a RustFS on one Linux machine, to try ChurnFS. README.md says
+# how to start it, and what real use needs instead.
+name: churnfs-deploy
+
+x-store: &store
+  AWS_ENDPOINT_URL: http://rustfs:9000
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: ${CHURNFS_ACCESS_KEY:?put it into deploy/.env, see README.md}
+  AWS_SECRET_ACCESS_KEY: ${CHURNFS_SECRET_KEY:?put it into deploy/.env, see README.md}
+
+x-server: &server
+  image: &image "${CHURNFS_SERVER_IMAGE:-churnfs-deploy-server}"
+  pull_policy: never            # no image is published: never run a stranger's
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # A clean stop may take 30 s for running requests, 30 s for the last commit
+  # and a few requests more. Docker kills after 10 s otherwise.
+  stop_grace_period: 90s
+  # A node exits with 0 after a move and with 3 when it is fenced, and has to
+  # come back.
+  restart: unless-stopped
+  environment: *store
+  depends_on: { bucket: { condition: service_completed_successfully } }
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+    interval: 5s
+    start_period: 60s
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.7  # the version of e2e/compose.yaml
+    environment:
+      RUSTFS_ACCESS_KEY: ${CHURNFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${CHURNFS_SECRET_KEY}
+    restart: unless-stopped
+    volumes: ["bucket:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health"]
+      interval: 1s
+      retries: 60
+    networks: [net]
+
+  bucket:                       # creates it; again is no error
+    image: curlimages/curl:8.24.0
+    depends_on: { rustfs: { condition: service_healthy } }
+    environment: *store
+    # --variable takes the keys from the environment: ps does not show them.
+    command: ["-fsS", "--variable", "%AWS_ACCESS_KEY_ID", "--variable", "%AWS_SECRET_ACCESS_KEY",
+              "--aws-sigv4", "aws:amz:us-east-1:s3",
+              "--expand-user", "{{AWS_ACCESS_KEY_ID}}:{{AWS_SECRET_ACCESS_KEY}}",
+              "-X", "PUT", "http://rustfs:9000/churnfs"]
+    networks: [net]
+
+  # Fixed addresses: a mounted client keeps the address of its server. The first
+  # rule is for the machine that runs Docker, where root may do everything.
+  n1:
+    <<: *server
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { REVISION: "${CHURNFS_REVISION:-unknown}" }
+    hostname: n1
+    command: ["--cluster", "--node-id", "n1",
+              "--export", "${CHURNFS_NET:-10.213.78}.1/32:rw,no_root_squash",
+              "--export", "${CHURNFS_NET:-10.213.78}.0/24:rw,root_squash",
+              "s3://churnfs/ns", "0.0.0.0:2049"]
+    # One for each server, and empty today.
+    volumes: ["n1:/var/lib/churnfs"]
+    networks: { net: { ipv4_address: "${CHURNFS_NET:-10.213.78}.11" } }
+
+  n2:
+    <<: *server
+    hostname: n2
+    command: ["--cluster", "--node-id", "n2",
+              "--export", "${CHURNFS_NET:-10.213.78}.1/32:rw,no_root_squash",
+              "--export", "${CHURNFS_NET:-10.213.78}.0/24:rw,root_squash",
+              "s3://churnfs/ns", "0.0.0.0:2049"]
+    volumes: ["n2:/var/lib/churnfs"]
+    networks: { net: { ipv4_address: "${CHURNFS_NET:-10.213.78}.12" } }
+
+  tools:                        # docker compose run --rm tools churnfs-mkfs ...
+    image: *image
+    pull_policy: never
+    entrypoint: ["/usr/bin/tini", "--"]
+    environment: *store
+    networks: [net]
+    profiles: [tools]
+
+networks:
+  net: { ipam: { config: [{ subnet: "${CHURNFS_NET:-10.213.78}.0/24" }] } }
+
+volumes:
+  bucket:
+  n1:
+  n2:

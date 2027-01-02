@@ -145,15 +145,12 @@ struct Model {
     start: Stamp,
 }
 
-fn version(n: u32) -> Version {
-    Version::Raw(n.to_be_bytes().into())
+fn version(n: u32) -> ETag {
+    ETag::new(n.to_string())
 }
 
-fn number(v: Option<&Version>) -> u32 {
-    match v {
-        Some(Version::Raw(raw)) => u32::from_be_bytes(raw[..].try_into().unwrap()),
-        _ => unreachable!("always set"),
-    }
+fn number(v: Option<&ETag>) -> u32 {
+    v.expect("always set").as_str().parse().unwrap()
 }
 
 impl Model {
@@ -355,7 +352,7 @@ impl Model {
         let taker = &mut w.takers[i];
         let verdict = match of == i {
             true => Verdict::Free(Free::Ours),
-            false => judge(&mut taker.watch, found, (now, now), false, &self.policy()),
+            false => judge(&mut taker.watch, found, (now, now), &self.policy()),
         };
         let manifest = Write::Manifest { by: i, after: head };
         match verdict {

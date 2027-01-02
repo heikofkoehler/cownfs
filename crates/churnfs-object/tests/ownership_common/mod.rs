@@ -284,11 +284,6 @@ pub fn session_key(root: &str, lease: &NodeLease) -> String {
     keys.session(lease.node(), lease.session()).unwrap()
 }
 
-/// The operations a beat can be, with and without `If-Match`.
-pub fn is_write(op: BucketOp) -> bool {
-    matches!(op, BucketOp::Put | BucketOp::PutIfMatch)
-}
-
 pub const HOUR: Duration = Duration::from_secs(3600);
 
 /// Short, but long enough for a real store and many tests at once.
@@ -329,13 +324,9 @@ pub fn all_orders() -> Vec<String> {
 ///
 /// - P's steps: its beat reaches the store; P gets the answer; the store
 ///   answers the read that follows if the beat was refused; P gets that.
-///   Without `If-Match` the read comes first, and then the beat.
 /// - Q's steps: the last read of P's session, the break, and the takeover
 ///   manifest. Q is another node, or the next process of P's node (`q_node` is
 ///   "p"): that one breaks the session before it has one of its own.
-///
-/// Without `If-Match` a process can find that another one wrote over its
-/// object, and give up. With it, never.
 ///
 /// Returns what happened if both served at some moment.
 pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str) -> Option<String> {
@@ -353,39 +344,23 @@ pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str)
 
     // Q reads P's session again and again. Every read, the break and the
     // manifest wait for us.
-    let same_node = q_node == "p";
-    let no_tag = ETag::new("x".into());
-    let if_match = !matches!(
-        store.put_if_match(&format!("{root}/probe"), Vec::new(), &no_tag),
-        Err(ReplaceError::Io(_))
-    );
-    let breaks = match if_match {
-        true => BucketOp::PutIfMatch,
-        false => BucketOp::Put,
-    };
     let watched = session_key(root, &p_lease);
     let broke = AtomicBool::new(false);
     q_gate.hold(move |op, key| match op {
         BucketOp::PutCreate => key.contains("/manifest/"),
         // What it reads after the break is no step of its own.
         BucketOp::Get => key == watched && !broke.load(SeqCst),
-        op => key == watched && op == breaks && !broke.swap(true, SeqCst),
+        op => key == watched && op == BucketOp::PutIfMatch && !broke.swap(true, SeqCst),
     });
     let (tx, taken) = mpsc::channel();
     std::thread::scope(|s| {
         s.spawn(|| {
             let tx = tx;
-            let gave_up = |e: &dyn std::fmt::Display| {
-                assert!(same_node && !if_match, "{order}: Q gave up: {e}");
-            };
-            let lease = match NodeLease::start(q_store.clone(), root, q_node, policy()) {
-                Ok(lease) => lease,
-                Err(e) => return gave_up(&e),
-            };
-            match acquire_volume(&q_store, root, "v", &lease, |_| {}) {
-                Ok((fs, sink, _)) => tx.send((fs, sink, lease)).unwrap(),
-                Err(e) => gave_up(&e),
-            }
+            let lease = NodeLease::start(q_store.clone(), root, q_node, policy())
+                .unwrap_or_else(|e| panic!("{order}: Q gave up: {e}"));
+            let (fs, sink, _) = acquire_volume(&q_store, root, "v", &lease, |_| {})
+                .unwrap_or_else(|e| panic!("{order}: Q gave up: {e}"));
+            tx.send((fs, sink, lease)).unwrap();
         });
         let long = Duration::from_secs(20);
         // Until the next read is the last one, or the break has come already.
@@ -463,7 +438,7 @@ pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str)
                     // does not trust it yet.
                     _ => {
                         let state = session_of(store, root, &p_lease).state;
-                        if_match && state == SessionState::Broken
+                        state == SessionState::Broken
                     }
                 };
                 if !goes_on {
@@ -494,7 +469,7 @@ pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str)
         }
         round.join().unwrap();
         let (_, q, lease) = taker.as_ref().unwrap();
-        while !q.serving() && (if_match || !lease.is_replaced()) {
+        while !q.serving() {
             assert!(Instant::now() < end, "{order}: Q never served");
             lease.round();
         }

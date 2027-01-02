@@ -17,6 +17,7 @@
 //! <root>/cluster/session/<node-id>/<session:016x>    lease of a process
 //! <root>/cluster/nodes/<node-id>                     claim of a node id
 //! <root>/cluster/members                             table of nodes, by the controller
+//! <root>/cluster/check/<secs:016x>-<random:016x>     test of the store at a start
 //! ```
 //!
 //! Numbers are zero-padded so lexicographic order (the order S3 lists
@@ -129,6 +130,11 @@ impl VolumeKeys {
     /// `<root>/vol/<vol-id>`.
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// The id of the volume, which is the last component of the base.
+    pub fn volume(&self) -> &str {
+        self.base.rsplit('/').next().unwrap_or(&self.base)
     }
 
     /// Directory of the manifest log.
@@ -322,6 +328,25 @@ impl ClusterKeys {
     pub fn members(&self) -> String {
         format!("{}/members", self.base)
     }
+
+    /// The objects with which processes test the store when they start
+    /// ([`crate::store_check`]).
+    pub fn checks_dir(&self) -> String {
+        format!("{}/check", self.base)
+    }
+
+    /// The one of a process that started at `secs` (Unix time).
+    pub fn check(&self, secs: u64, random: u64) -> String {
+        format!("{}/{secs:016x}-{random:016x}", self.checks_dir())
+    }
+
+    /// The time in a key of [`Self::check`], or `None` for anything else.
+    pub fn parse_check(&self, key: &str) -> Option<u64> {
+        let rest = key.strip_prefix(&self.checks_dir())?.strip_prefix('/')?;
+        let (secs, random) = rest.split_once('-')?;
+        parse_hex(random, 16)?;
+        parse_hex(secs, 16)
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +479,12 @@ mod tests {
         }
         assert_eq!(k.sessions_dir(), "r/cluster/session");
         assert_eq!(k.members(), "r/cluster/members");
+        let check = k.check(0x1f, 0xab);
+        assert_eq!(check, "r/cluster/check/000000000000001f-00000000000000ab");
+        assert_eq!(k.parse_check(&check), Some(0x1f));
+        for other in ["r/cluster/check/1f-ab", "r/cluster/check", &session] {
+            assert_eq!(k.parse_check(other), None);
+        }
     }
 
     #[test]

@@ -33,10 +33,12 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 use churnfs_core::space::in_both;
-use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES};
+use churnfs_core::volume::{
+    now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
+};
 
 use crate::bucket::ETag;
-use crate::caslog::{CasError, CasLog, EntryTag};
+use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
@@ -59,6 +61,7 @@ const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
 const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
 const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
 const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
+const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -76,6 +79,7 @@ const DROPPED_TAGS: [u16; 8] = [
 
 const MORE_ROOTS_VERSION: u16 = 1;
 const DEFERRED_FREE_VERSION: u16 = 1;
+const SNAPSHOTS_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -142,6 +146,8 @@ pub struct Manifest {
     pub roots: Roots,
     pub next_inode: u64,
     pub next_snap: u64,
+    /// What an open needs of the trees of the snapshots.
+    pub snaps: SnapHead,
     /// Bump allocator: the next unused block number. Never decreases.
     pub next_block: u64,
     pub segment_blocks: u32,
@@ -205,6 +211,7 @@ impl Manifest {
             roots: Roots::default(),
             next_inode: 0,
             next_snap: 0,
+            snaps: SnapHead::default(),
             next_block: 0,
             segment_blocks: DEFAULT_SEGMENT_BLOCKS,
             table: Arc::new(TableRoot::new(DEFAULT_SEGMENT_BLOCKS as u16, 0)),
@@ -332,6 +339,22 @@ impl Manifest {
                 return Err(format!("root of tree {id} out of order"));
             }
             before = id;
+        }
+        let SnapHead {
+            newest,
+            boundary,
+            work,
+        } = self.snaps;
+        // With a boundary of 0 every block of the snapshot would be free.
+        if (newest == 0) != (boundary == 0) || boundary > self.next_block {
+            return Err(format!("snapshot {newest} has the boundary {boundary}"));
+        }
+        if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
+            return Err(format!("the newest snapshot {newest} does not exist"));
+        }
+        let lists = self.roots.more.iter().find(|r| r.0 == tree::DEAD);
+        if work && lists.is_none_or(|(_, r)| r.len == 0) {
+            return Err("unfinished work, but no row that says which".into());
         }
         if self.copy_from > self.generation {
             return Err("copies are accounted for up to a future generation".into());
@@ -462,6 +485,13 @@ impl Manifest {
             s.ranges(q);
         }
         section(&mut body, TAG_DEFERRED_FREE, s)?;
+
+        let mut s = W::default();
+        s.bytes(&SNAPSHOTS_VERSION.to_le_bytes());
+        s.u64(self.snaps.newest);
+        s.u64(self.snaps.boundary);
+        s.bytes(&[self.snaps.work as u8]);
+        section(&mut body, TAG_SNAPSHOTS, s)?;
 
         let mut s = W::default();
         s.u64(self.copy_from);
@@ -603,6 +633,21 @@ impl Manifest {
                     }
                     m.deferred_free = [s.ranges()?, s.ranges()?];
                 }
+                TAG_SNAPSHOTS => {
+                    if s.u16()? != SNAPSHOTS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.snaps = SnapHead {
+                        newest: s.u64()?,
+                        boundary: s.u64()?,
+                        work: match s.take(1)?[0] {
+                            0 => false,
+                            1 => true,
+                            other => return Err(bad(&format!("unfinished work is {other}"))),
+                        },
+                    };
+                }
                 TAG_QUOTA => {
                     let n = s.count(12)?;
                     for _ in 0..n {
@@ -648,6 +693,11 @@ impl Manifest {
         }
         if !(core && owner && roots) {
             return Err(bad("manifest is missing a required section"));
+        }
+        // Without it, blocks of a snapshot could pass for free ones.
+        if !seen.contains(&TAG_SNAPSHOTS) {
+            return Err(bad("manifest of an older test build without a section \
+                 about its snapshots; create the volume again"));
         }
         m.validate().map_err(|e| bad(&e))?;
         Ok(m)
@@ -846,19 +896,12 @@ impl From<io::Error> for CommitError {
 
 /// The manifest log of one volume: typed access over a [`CasLog`].
 pub struct ManifestLog {
-    log: Box<dyn CasLog>,
+    log: CasLog,
     /// Size of the last manifest appended here, for the metrics.
     appended: AtomicU64,
 }
 
 impl ManifestLog {
-    pub fn new(log: Box<dyn CasLog>) -> Self {
-        Self {
-            log,
-            appended: AtomicU64::new(0),
-        }
-    }
-
     /// Size in bytes of the last manifest this node put in the log.
     pub(crate) fn appended_bytes(&self) -> u64 {
         self.appended.load(Relaxed)
@@ -866,7 +909,10 @@ impl ManifestLog {
 
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
-        Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))
+        Self {
+            log: CasLog::new(bucket, keys.manifest_dir()),
+            appended: AtomicU64::new(0),
+        }
     }
 
     /// The retained generations at or after `from`, ascending.
@@ -895,13 +941,13 @@ impl ManifestLog {
         self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
     }
 
-    /// The ETag of generation `gen`, without reading it.
-    pub(crate) fn tag(&self, gen: u64) -> io::Result<EntryTag> {
+    /// The ETag of generation `gen`, without reading it. None: it is missing.
+    pub(crate) fn tag(&self, gen: u64) -> io::Result<Option<ETag>> {
         self.log.tag(gen)
     }
 
-    /// [`ManifestLog::get`] with the ETag, if the log has them.
-    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, Option<ETag>)>> {
+    /// [`ManifestLog::get`] with the ETag.
+    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, ETag)>> {
         self.log
             .get_tagged(gen)?
             .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
@@ -914,8 +960,8 @@ impl ManifestLog {
         self.create_tagged(genesis).map(drop)
     }
 
-    /// [`ManifestLog::create`] that returns the ETag, if the log has them.
-    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<Option<ETag>, CommitError> {
+    /// [`ManifestLog::create`] that returns the ETag.
+    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<ETag, CommitError> {
         if genesis.generation != 1 {
             return Err(CommitError::Io(bad("a new volume starts at generation 1")));
         }
@@ -928,13 +974,12 @@ impl ManifestLog {
         self.commit_tagged(prev, next).map(drop)
     }
 
-    /// [`ManifestLog::commit`] that returns the ETag of `next`, if the log
-    /// has them.
+    /// [`ManifestLog::commit`] that returns the ETag of `next`.
     pub(crate) fn commit_tagged(
         &self,
         prev: &Manifest,
         next: &Manifest,
-    ) -> Result<Option<ETag>, CommitError> {
+    ) -> Result<ETag, CommitError> {
         if !prev.writable {
             return Err(CommitError::Io(bad(
                 "manifest has sections this build cannot carry forward",
@@ -954,12 +999,12 @@ impl ManifestLog {
     }
 
     /// [`ManifestLog::take_over`] by the process `session` of `owner`. Also
-    /// returns the ETag of the new manifest, if the log has them.
+    /// returns the ETag of the new manifest.
     pub(crate) fn take_over_tagged(
         &self,
         owner: &str,
         session: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
@@ -970,13 +1015,13 @@ impl ManifestLog {
     /// naming the process `session` of `owner`. Fails with
     /// [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
-    /// Returns the new manifest and its ETag, if the log has them.
+    /// Returns the new manifest and its ETag.
     pub(crate) fn take_over_at(
         &self,
         owner: &str,
         session: u64,
         gen: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
         self.follow(&head, owner, session)
     }
@@ -986,7 +1031,7 @@ impl ManifestLog {
         head: &Manifest,
         owner: &str,
         session: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let next = head.takeover_by(owner, session);
         let etag = self.commit_tagged(head, &next)?;
         Ok((next, etag))
@@ -997,10 +1042,10 @@ impl ManifestLog {
         self.log.trim_below(gen)
     }
 
-    fn append(&self, m: &Manifest) -> Result<Option<ETag>, CommitError> {
+    fn append(&self, m: &Manifest) -> Result<ETag, CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         let bytes = m.try_encode()?;
-        match self.log.append_tagged(m.generation, &bytes) {
+        match self.log.append(m.generation, &bytes) {
             Ok(tag) => {
                 self.appended.store(bytes.len() as u64, Relaxed);
                 Ok(tag)
@@ -1115,6 +1160,7 @@ mod tests {
         };
         m.next_inode = 77;
         m.next_snap = 2;
+        (m.snaps.newest, m.snaps.boundary) = (1, 1536);
         m.next_block = 5000;
         m.table = Arc::new(some_table());
         m.copy_from = 39;
@@ -1153,12 +1199,16 @@ mod tests {
     }
 
     /// Volumes with the first four trees only are stored as they were before
-    /// a manifest could have more, but for the version.
+    /// a manifest could have more, but for the version and the section about
+    /// the snapshots.
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
         for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 546, 0xefb9_6a77)] {
-            let mut raw = m.encode();
+            let raw = m.encode();
+            assert_eq!(raw.len(), len + 25);
+            let before = |tag, p: &[u8]| (tag != TAG_SNAPSHOTS).then(|| p.to_vec());
+            let mut raw = map_sections(&raw, before);
             assert_eq!(raw[8], MANIFEST_VERSION as u8);
             raw[8] = 1;
             assert_eq!((raw.len(), checksum(&raw)), (len, sum));
@@ -1212,6 +1262,65 @@ mod tests {
             let e = Manifest::decode(&map_sections(&raw, resize)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{by} bytes");
         }
+    }
+
+    /// A wrong answer about the snapshots would free their blocks.
+    #[test]
+    fn what_an_open_knows_of_the_snapshots_is_checked() {
+        let mut m = with_more(&[tree::DEAD]);
+        m.snaps.work = true;
+        let raw = m.encode();
+        assert_eq!(Manifest::decode(&raw).unwrap(), m);
+        assert_eq!(m.takeover("node-c").snaps, m.snaps);
+        let head = |newest, boundary, work| SnapHead {
+            newest,
+            boundary,
+            work,
+        };
+        m.snaps = head(0, 0, true);
+        m.validate().unwrap();
+        for wrong in [
+            head(1, 0, false),
+            head(0, 512, false),
+            head(1, 5001, false),
+            head(2, 1536, false),
+        ] {
+            m.snaps = wrong;
+            assert!(Manifest::decode(&m.encode()).is_err(), "{wrong:?}");
+        }
+        let mut none = full();
+        none.roots.snaps.len = 0;
+        assert!(none.validate().is_err());
+        // Work without a tree that says which, and with an empty one.
+        let mut m = full();
+        m.snaps.work = true;
+        assert!(m.validate().is_err());
+        let mut m = with_more(&[tree::DEAD]);
+        m.snaps.work = true;
+        m.roots.more[0].1.len = 0;
+        assert!(m.validate().is_err());
+
+        let with = |bytes: Option<&[u8]>| {
+            Manifest::decode(&map_sections(&raw, |tag, p| match tag {
+                TAG_SNAPSHOTS => bytes.map(|b| b.to_vec()),
+                _ => Some(p.to_vec()),
+            }))
+        };
+        let good = [&[1, 0, 1][..], &[0; 8], &[6], &[0; 6], &[1]].concat();
+        assert_eq!(with(Some(&good)).unwrap().snaps, head(1, 1536, true));
+        for len in 0..good.len() {
+            assert!(with(Some(&good[..len])).is_err(), "{len} bytes");
+        }
+        let longer = [&good[..], &[0]].concat();
+        let other = [&good[..18], &[2]].concat();
+        for bytes in [longer, other] {
+            assert!(with(Some(&bytes)).is_err(), "{bytes:?}");
+        }
+        let missing = with(None).unwrap_err().to_string();
+        assert!(missing.contains("older test build"), "{missing}");
+        // A form that this build does not know can be read, not replaced.
+        let got = with(Some(b"\x02\0?")).unwrap();
+        assert!(!got.writable && got.snaps == SnapHead::default());
     }
 
     #[test]

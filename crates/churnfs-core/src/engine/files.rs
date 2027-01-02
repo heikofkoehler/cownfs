@@ -3,11 +3,12 @@
 
 use super::{
     check_new_size, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode,
-    SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
+    Op, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::btree::Step;
 use crate::checksum::checksum32;
+use crate::health::{is_outage, reading_ahead};
 use crate::store::StoreError;
 use crate::wanted::is_wanted;
 use crate::{Block, BLOCK_SIZE};
@@ -214,7 +215,9 @@ impl Fs {
     /// Fail with QuotaExceeded if `uid` adding `new_blocks` would exceed
     /// its quota. No-op if the uid has no quota.
     pub(super) fn check_quota(&self, uid: u32, new_blocks: u64) -> Result<(), FsError> {
-        if let Some(&limit) = self.quotas.get(&uid) {
+        // Of a change that is repeated it was checked the first time.
+        let limit = self.quotas.get(&uid).filter(|_| self.replaying.is_none());
+        if let Some(&limit) = limit {
             let used = self.quota_usage(uid);
             if used + new_blocks > limit {
                 return Err(FsError::QuotaExceeded);
@@ -428,10 +431,11 @@ impl Fs {
     }
 
     pub fn setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
-        self.change(|fs| fs.do_setattr(ino, attrs))
+        let attrs = attrs.clone();
+        self.change_op(Op::Setattr { ino, attrs }).map(drop)
     }
 
-    fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
+    pub(super) fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
         if let Some(size) = attrs.size {
             self.do_truncate(ino, size)?;
         }
@@ -508,7 +512,8 @@ impl Fs {
         new_ra
     }
 
-    /// Read, and `ahead` bytes more, which only go into the caches.
+    /// Read, and `ahead` bytes more, which only go into the caches. If these
+    /// cannot be read, that is an error only for whoever asks for them.
     pub fn read_ahead(
         &self,
         ino: u64,
@@ -524,14 +529,19 @@ impl Fs {
             .saturating_add(ahead)
             .min(inode.size);
         let fetch_len = max_end.saturating_sub(offset) as usize;
-        let mut data = read_from(
-            &self.extents,
-            self.dev.as_ref(),
-            &inode,
-            ino,
-            offset,
-            fetch_len,
-        )?;
+        let dev = self.dev.as_ref();
+        let read = |len| read_from(&self.extents, dev, &inode, ino, offset, len);
+        if fetch_len <= len {
+            return read(len);
+        }
+        let mut data = match reading_ahead(|| read(fetch_len)) {
+            // These are about the store, and not about the blocks.
+            Err(FsError::Store(StoreError::Io(e))) if is_wanted(&e) || is_outage(&e) => {
+                return Err(FsError::Store(StoreError::Io(e)));
+            }
+            Err(_) => return read(len),
+            Ok(data) => data,
+        };
         // Truncate to the requested length; the extra data was only for
         // warming the page cache.
         data.truncate(len);
@@ -564,10 +574,16 @@ impl Fs {
         data: &[u8],
         mode: Option<u32>,
     ) -> Result<(), FsError> {
-        self.change(|fs| fs.do_write(ino, offset, data, mode))
+        self.change_op(Op::Write {
+            ino,
+            offset,
+            mode,
+            data,
+        })
+        .map(drop)
     }
 
-    fn do_write(
+    pub(super) fn do_write(
         &mut self,
         ino: u64,
         offset: u64,
@@ -837,10 +853,10 @@ impl Fs {
     /// Resize a regular file. Symlinks and directories return `NotFile`
     /// (POSIX: ftruncate on a symlink is not possible).
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
-        self.change(|fs| fs.do_truncate(ino, size))
+        self.change_op(Op::Truncate { ino, size }).map(drop)
     }
 
-    fn do_truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
+    pub(super) fn do_truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let inode = self.getattr(ino)?;
         if inode.ftype != FTYPE_FILE {
             return Err(FsError::NotFile);

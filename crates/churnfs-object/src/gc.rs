@@ -166,12 +166,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
-use crate::segment::{at_once, is_missing_page, SegmentDevice};
+use crate::segment::{at_once, SegmentDevice};
 use crate::segtable::{
     Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
 };
 use crate::Bucket;
-use churnfs_core::health::is_outage;
+use churnfs_core::health::{is_outage, missing_object};
 
 /// When garbage may be deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +433,8 @@ pub struct SegmentAudit {
     pub live: usize,
     /// Those of them whose object is missing: data loss.
     pub missing: Vec<u64>,
+    /// These objects, each once.
+    pub missing_objects: Vec<String>,
     /// Packs of which the table says something else than what its segments
     /// say. With a count that is too low, live data may be deleted.
     pub wrong_packs: Vec<String>,
@@ -567,7 +569,7 @@ pub fn delete_orphans(
                 return false;
             }
             // Any other error comes again when the walk reads the page.
-            let gone = |e| matches!(e, TableError::Io(e) if is_missing_page(&e));
+            let gone = |e| matches!(e, TableError::Io(e) if missing_object(&e).is_some());
             newest.0 == gen || !dev.page(&r).is_err_and(gone)
         })?;
     }
@@ -615,6 +617,7 @@ pub fn audit_segments(
     let mut waiting = HashSet::new();
     // Several segments have the same pack.
     let mut live_packs = HashSet::new();
+    let mut missing_objects = BTreeSet::new();
     let (mut packs, mut packed) = (BTreeMap::new(), BTreeMap::<u64, Vec<Packed>>::new());
     m.table.objects(&dev, &mut |named| {
         let key = named_key(keys, &named);
@@ -644,6 +647,7 @@ pub fn audit_segments(
                     }
                 } else if !live_packs.contains(&key) {
                     audit.missing.push(segno);
+                    missing_objects.insert(dev.object_name(&key));
                 }
             }
             Named::Page(_) => {
@@ -661,6 +665,7 @@ pub fn audit_segments(
     })?;
     audit.wrong_packs = check_packs(&packs, packed);
     audit.missing.sort_unstable();
+    audit.missing_objects = missing_objects.into_iter().collect();
     audit.pending = waiting.iter().filter(|k| left.remove(*k)).count();
     audit.unreferenced = left.into_iter().collect();
     audit.unreferenced.sort();
@@ -899,6 +904,7 @@ mod tests {
             pages,
             live: 3,
             missing: vec![],
+            missing_objects: vec![],
             wrong_packs: vec![],
             // Segment 2, the old place of 3, and what is retired.
             pending: 5,
@@ -914,7 +920,9 @@ mod tests {
         );
         assert_eq!(deleted, orphans);
         store.delete(&k.location(3, &at)).unwrap();
-        assert_eq!(audit_segments(&store, &k, &m).unwrap().missing, [3]);
+        let audit = audit_segments(&store, &k, &m).unwrap();
+        assert_eq!(audit.missing, [3]);
+        assert_eq!(audit.missing_objects, [k.location(3, &at)]);
         // Without the table nobody knows what is an orphan.
         store.put_create(&orphans[3], vec![1]).unwrap();
         store.delete(&named[0]).unwrap();

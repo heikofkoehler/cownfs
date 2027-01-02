@@ -3,7 +3,8 @@
 Date: 2027-01-01. Status: the owner decided the promise on the same day
 ([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
-**The file is built (3.34: section 3 without the `tail-…` files), but nothing uses it yet.**
+**Built, but not used by the server yet:** the file (3.34: section 3 without the `tail-…`
+files), and records and replay in the engine (3.35: section 2).
 Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
 [plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
 day. Figures marked *est.* are estimates.
@@ -58,40 +59,51 @@ Use `s3` for data that cannot be made again and has no other copy.
 | Against it | replay must give the same result | nodes change in place until a commit, so each sync would flush whole paths | a commit closes a segment, so each fsync would leave one to upload, and the order of commits in the bucket would depend on local ones |
 
 **Recommended: A**, like the intent log of ZFS. It is the smallest, and it leaves the
-commit to the bucket as it is. A small file costs one client three syncs (OPEN with
-CREATE, COMMIT, SETATTR) and about 16 KiB of log (est.). With many clients they share
-both.
+commit to the bucket as it is. A small file that GNU tar unpacks on Linux costs one client
+[four syncs](benchmark.md#volumes-in-a-bucket) (OPEN with CREATE, SETATTR, WRITE, SETATTR)
+and about 20 KiB of log (est.). With many clients they share both.
 
-**Records.** Every change goes through `Fs::change`. It gets a record: the kind, the
+**Records.** Every change goes through one function of the engine, `Fs::run_change`. A kind
+that can be repeated is an `Op` (core/engine/record.rs). It gets a record: the kind, the
 arguments, and what the first run decided:
 
-- the time it used, in place of the clock. A change reads the clock once (today a SETATTR
-  with a size reads it twice), and replay raises the highest time issued to it;
+- the time it used, in place of the clock. A change reads the clock once, and replay
+  raises the highest time issued to it;
 - the first change value, and the next one after it;
 - the number of the new inode.
 
 Replay runs the same function with these values instead of new ones, and compares the
 next change value at the end. Each record must begin with the change value at which the one
-before it ended. Permissions, locks and share modes were checked before, and
+before it ended. The first one begins at the change counter of the commit that the replay
+starts from, not at that of the takeover manifest, which has skipped some. What is new
+after a takeover gets the skipped numbers all the same: replay goes back to those of the
+records and, at its end, forward again. New inode numbers follow each other in the same way.
+Permissions, locks and share modes were checked before, and
 are not in the record. Opens and locks are not logged: clients reclaim them in the grace
 period, as after any restart.
 
 **Rules for replay:**
 
 1. *It starts from the state of a manifest*, and that manifest says which record comes
-   next. So each record runs exactly once.
+   next. So each record runs exactly once. Until the replay has ended, no commit may be
+   made and nothing else changed: such a commit would say that it has more or less than it
+   does. A crash in the middle just starts the same replay again.
 2. *It ignores quotas and free space.* They were checked the first time. Blocks that were
    free then may still wait for a commit now, so the check could fail on a full volume.
+   Until those are released, a volume may use more than its size.
 3. *Block numbers need not be the same.* No client sees them, and the new epoch gives new
    segment keys.
 4. *Work without visible content has no record*: releasing blocks, compaction, the
    batches of a large delete (5.11). It runs again by itself.
-5. *A change without a record is a **barrier***. The log only gets a line that says so, and
-   replay ends there. Whatever comes after it is confirmed only once a commit with it is
-   in the bucket. Snapshots, extended attributes and everything new are barriers until
-   somebody writes a record for them. An operation that failed but left something
-   changed, such as a write that ran out of space halfway, is one too. So a forgotten kind
-   makes the server slower, never wrong.
+5. *A change without a record is a **barrier***. It takes the next `seq` and nothing is
+   written, so the log has a gap, and replay ends there. Whatever comes after it is confirmed
+   only once a commit with it is in the bucket. What happened decides, not the kind: if the
+   change counters of the engine moved and there is no record, it is a barrier. So are
+   snapshots and extended attributes until somebody writes a record for them, an operation
+   that failed but left something changed, such as a write that ran out of space halfway,
+   and a change that somebody makes beside `Fs::run_change`, which the next change finds. So
+   a forgotten kind makes the server slower, never wrong. An operation that changed nothing
+   is not in the log at all.
 6. *If the result differs, stop.* The volume is not served, its records stay, and the
    server says why. An operator may accept the loss.
 
@@ -111,7 +123,8 @@ safe with its own change, as in 3.27. There is no order between volumes.
 The lock is held for the copy into the buffer, never for a write or a sync.
 
 **The commit to the bucket** stays as it is. Staging holds the read lock, so no change is
-half in it. It notes `seq` of that moment, and the manifest stores it. Once that is stored,
+half in it. It notes `seq` of that moment (`VolumeCommit::seq`), and the manifest stores it
+(3.36). Once that is stored,
 the records up to there are not needed, and those not written yet are dropped. Changes
 during an upload go on into the log.
 
@@ -447,7 +460,7 @@ uses a volume in a bucket.
   takeover.
 - **Use `--state-wal`:** it logs opens and locks for image files, not what is written to
   files, and it is never compacted.
-- **A shared disk or a log service:** a second store to run, which is what removing etcd ends.
+- **A shared disk or a log service:** a second store to run besides the bucket.
 - **A copy on a second node before the reply:** would close most of the gap for one network
   round trip. In the backlog, as the owner accepted the loss.
 
@@ -459,7 +472,7 @@ and the restart with a full log in 4.17.
 
 | What | Target |
 |---|---|
-| One client unpacks 40,000 files of 4 KiB, where a sync of the disk takes at most 1 ms | under 5 minutes, at any delay of the bucket. On the Mac above, three syncs of 3.1 ms per file already take 6 minutes |
+| One client unpacks 40,000 files of 4 KiB, where a sync of the disk takes at most 1 ms | under 5 minutes, at any delay of the bucket. On the Mac above, four syncs of 3.1 ms per file already take 8 minutes |
 | 64 clients unpack | at least 1,677 files/s, what 3.27 measured with a bucket without delay |
 | One small change alone | the time of a sync and 0.5 ms |
 | Small changes beside a client that writes at full speed | at most the time of two frames of 8 MiB |

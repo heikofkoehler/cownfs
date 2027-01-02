@@ -27,7 +27,7 @@ use churnfs_core::health::unavailable;
 use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
 use futures::{stream, StreamExt, TryStreamExt};
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
@@ -38,7 +38,7 @@ use object_store::{
 };
 use tokio::runtime::Runtime;
 
-use crate::bucket::{copy_error, unsupported};
+use crate::bucket::copy_error;
 use crate::volume::once_a_minute;
 use crate::{block_key, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 
@@ -282,13 +282,9 @@ impl BlockDevice for S3ObjectDevice {
 /// conditional replace is `If-Match: <etag>` (`PutMode::Update`).
 pub struct S3Bucket {
     store: Arc<dyn ObjectStore>,
+    /// For messages. None after [`S3Bucket::from_store`].
+    name: Option<String>,
     rt: Runtime,
-    /// `put_create` with `If-None-Match: *`. Off for stores without
-    /// conditional writes: then logs must live in etcd (plan phase 5),
-    /// and the remaining write-once objects have names only one writer
-    /// ever uses (segments carry their epoch), so a check-then-put is
-    /// enough to make a retry idempotent.
-    conditional: bool,
     /// See [`Limits::call_timeout`].
     call_timeout: Option<Duration>,
     /// See [`Limits::read_timeout`].
@@ -564,13 +560,17 @@ impl S3Bucket {
     /// Conditional writes are enabled whatever it says, and it uses an HTTP
     /// client that checks the replies to batch deletes.
     pub fn from_builder(builder: AmazonS3Builder) -> io::Result<Self> {
+        let name = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
         let store = builder
             .with_http_connector(CheckDeletes)
             // Create => `If-None-Match: *`, Update => `If-Match: <etag>`.
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()
             .map_err(io::Error::other)?;
-        Ok(Self::from_store(Arc::new(store)))
+        Ok(Self {
+            name,
+            ..Self::from_store(Arc::new(store))
+        })
     }
 
     /// [`S3Bucket::from_builder`] with `limits` instead of the client and
@@ -600,8 +600,8 @@ impl S3Bucket {
     pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
+            name: None,
             rt: Runtime::new().expect("tokio runtime for object store"),
-            conditional: true,
             call_timeout: None,
             read_timeout: Limits::default().read_timeout,
             noted: Mutex::default(),
@@ -697,17 +697,6 @@ impl S3Bucket {
     async fn create_async(&self, key: &str, data: Vec<u8>) -> Result<PutResult, CreateError> {
         let path = ObjPath::from(key);
         let payload = PutPayload::from(data);
-        if !self.conditional {
-            return match self.store.head(&path).await {
-                Ok(_) => Err(CreateError::Exists),
-                Err(object_store::Error::NotFound { .. }) => self
-                    .store
-                    .put(&path, payload)
-                    .await
-                    .map_err(|e| CreateError::Io(self.error(e))),
-                Err(e) => Err(CreateError::Io(self.error(e))),
-            };
-        }
         let mut pauses = CONFLICT_PAUSES_MS.iter();
         loop {
             let opts = PutOptions {
@@ -749,18 +738,13 @@ impl S3Bucket {
         objects.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
         Ok(objects)
     }
-
-    /// For stores without conditional writes: `put_create` checks for the
-    /// object, then writes it unconditionally. Only safe when no two
-    /// writers ever create the same key, which holds for everything but
-    /// the logs; those must then be in etcd. `put_if_match` is refused.
-    pub fn without_conditional_create(mut self) -> Self {
-        self.conditional = false;
-        self
-    }
 }
 
 impl crate::Bucket for S3Bucket {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         self.create(key, data).map(drop)
     }
@@ -871,9 +855,6 @@ impl crate::Bucket for S3Bucket {
         data: Vec<u8>,
         expected: &ETag,
     ) -> Result<ETag, ReplaceError> {
-        if !self.conditional {
-            return Err(unsupported("put_if_match").into());
-        }
         let opts = PutOptions {
             mode: PutMode::Update(UpdateVersion {
                 e_tag: Some(expected.as_str().to_string()),
@@ -1160,13 +1141,13 @@ mod tests {
     /// client's repeat is refused, and only reading back tells the truth.
     #[test]
     fn a_create_refused_after_a_503_may_be_our_own() {
-        use crate::{CasLog, ObjectCasLog};
+        use crate::CasLog;
         let (url, _) = scripted(&[SLOW_DOWN, REFUSED]);
         let r = connect(&url).put_create("k", vec![1]);
         assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
 
         let (url, seen) = scripted(&[SLOW_DOWN, REFUSED, ("200 OK", "mine")]);
-        let log = ObjectCasLog::new(Arc::new(connect(&url)), "log");
+        let log = CasLog::new(Arc::new(connect(&url)), "log");
         log.append(1, b"mine").unwrap();
         assert_eq!(seen.lock().unwrap().len(), 3);
     }
@@ -1199,33 +1180,6 @@ mod tests {
         let (url, _) = scripted(&[CONFLICT, ("200 OK", "")]);
         let r = connect_impatient(&url).put_if_match("k", vec![1], &v1);
         assert!(r.is_ok(), "{r:?}");
-    }
-
-    #[test]
-    fn replace_needs_conditional_writes() {
-        let (url, seen) = scripted(&[("200 OK", "")]);
-        let b = connect(&url).without_conditional_create();
-        match b.put_if_match("k", vec![1], &ETag::new("\"e\"".into())) {
-            Err(ReplaceError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
-            other => panic!("{other:?}"),
-        }
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn create_etag_without_conditional_writes_checks_first() {
-        let (url, seen) = scripted(&[("404 Not Found", ""), ("200 OK", "")]);
-        let b = connect(&url).without_conditional_create();
-        assert_eq!(b.put_create_etag("k", vec![1]).unwrap().as_str(), "\"e\"");
-        let lines: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|r| r.line.clone())
-            .collect();
-        assert_eq!(lines, ["HEAD /b/k", "PUT /b/k"]);
-        let r = b.put_create_etag("k", vec![1]);
-        assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
     }
 
     fn keys(n: usize) -> Vec<String> {
@@ -1278,6 +1232,72 @@ mod tests {
             .remove(0)
             .unwrap();
         assert_eq!(unescape("&apos;&amp;&lt;&gt;&quot;&x;y&"), "'&<>\"&x;y&");
+    }
+
+    /// The check at the start does not wait for a store that refuses the
+    /// request, although a running server would.
+    #[test]
+    fn a_store_without_conditional_writes_is_refused_at_once() {
+        // Where the client knows a status, it has words of its own for it.
+        for (method, status, text) in [
+            ("PUT", "501 Not Implemented", "501 Not Implemented"),
+            ("PUT", "400 Bad Request", "400 Bad Request"),
+            ("PUT", "403 Forbidden", "lacked the necessary privileges"),
+            ("PUT", "401 Unauthorized", "lacked valid authentication"),
+            ("GET", "403 Forbidden", "403 Forbidden"),
+            ("GET", "401 Unauthorized", "401 Unauthorized"),
+        ] {
+            let (url, seen) = stub(move |_, request| match request.line.starts_with(method) {
+                true => (status.into(), String::new()),
+                false => ("200 OK".into(), "<ListBucketResult/>".into()),
+            });
+            let bucket = connect_impatient(&url);
+            let patience = Duration::from_secs(3600);
+            let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(text) && !e.contains("so conditional"), "{e}");
+            let seen = seen.lock().unwrap();
+            let mut asked: Vec<_> = seen.iter().map(|r| r.line.clone()).collect();
+            asked.retain(|line| line.starts_with(method));
+            asked.dedup();
+            assert_eq!(asked.len(), 1, "{status}");
+        }
+        // The stub sends the headers below with every reply, so without an
+        // ETag only from here.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = connect_impatient(&format!("http://{}", l.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n\
+                      <ListBucketResult/>",
+                );
+            }
+        });
+        let patience = Duration::from_secs(3600);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("ETag") && !e.contains("so conditional"), "{e}");
+    }
+
+    /// S3 answers a request that came too slowly with 400. That passes.
+    #[test]
+    fn a_slow_request_is_no_refusal_of_the_check() {
+        let (url, seen) = stub(|_, request| match request.line.starts_with("PUT") {
+            true => (
+                "400 Bad Request".into(),
+                "<Error><Code>RequestTimeout</Code></Error>".into(),
+            ),
+            false => ("200 OK".into(), "<ListBucketResult/>".into()),
+        });
+        let bucket = connect_impatient(&url);
+        let patience = Duration::from_millis(250);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        assert!(e.to_string().contains("so conditional"), "{e}");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().filter(|r| r.line.starts_with("PUT")).count() > 1);
     }
 
     /// A store that does not take the request may still delete one at a time.
@@ -1485,7 +1505,7 @@ mod tests {
 
     #[test]
     fn default_limits_are_those_of_the_client() {
-        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
+        use object_store::ClientConfigKey;
         let theirs = AmazonS3Builder::new();
         let ours = Limits::default();
         for (key, limit) in [
@@ -1645,13 +1665,6 @@ mod tests {
             assert!(!is_outage(&e), "{status}: {e}");
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
-        // Not possible at all.
-        let b = connect("http://127.0.0.1:1").without_conditional_create();
-        let r = b.put_if_match("k", vec![1], &ETag::new("\"e\"".into()));
-        assert!(
-            matches!(&r, Err(ReplaceError::Io(e)) if !is_outage(e)),
-            "{r:?}"
-        );
     }
 
     /// The client repeats a request by itself, but the caller decides how

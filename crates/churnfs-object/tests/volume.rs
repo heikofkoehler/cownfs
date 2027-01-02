@@ -13,10 +13,11 @@ use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::health::missing_object;
 use churnfs_core::volume::CHANGE_STEP;
 use churnfs_object::manifest::ManifestLog;
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, MemObjectStore,
+    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, MemObjectStore,
     VolumeKeys,
 };
 use common::on_each_store;
@@ -442,26 +443,14 @@ struct RecordingBucket {
 }
 
 impl Bucket for RecordingBucket {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.inner.put_create(key, data.clone())?;
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        let tag = self.inner.put_create_etag(key, data.clone())?;
         self.log.lock().unwrap().push((key.to_string(), data));
-        Ok(())
+        Ok(tag)
     }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.inner.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+    );
 }
 
 /// Crash enumeration over PUT boundaries (design phase 1 test). A
@@ -651,4 +640,100 @@ fn write_after_empty_stage_is_committed_once() {
 
     let (ro, _) = open_volume_read_only(store, "r", "v", None).unwrap();
     assert_eq!(ro.read(a, 0, 9).unwrap(), b"committed");
+}
+
+/// What the next owner finds if an object is gone. It opens the volume, since
+/// that reads no tree unless a deletion is unfinished. Without the data of a file only that file cannot be
+/// read. Without the nodes every access names the object, a change does
+/// nothing, and after the object is back all is as before.
+#[test]
+fn a_new_owner_and_a_missing_object() {
+    let store = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let data = pattern(100 * 4096, 1);
+    let mut inos = Vec::new();
+    // Too long for a pack, so each has an object of its own.
+    for name in [b"a", b"b"] {
+        let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &data).unwrap();
+        fs.debug_close_segment();
+        inos.push(ino);
+    }
+    fs.commit().unwrap();
+    // This writes all nodes again, in another object.
+    let c = fs.create(ROOT_INO, b"c", 0o644, 0, 0).unwrap();
+    fs.write(c, 0, b"c").unwrap();
+    let snapshot = fs.snapshot_create(b"s").unwrap();
+    fs.commit().unwrap();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let object = |n: u64| keys.segment(1, n / 512);
+    let of_a = object(fs.debug_extent_blocks(inos[0]).unwrap()[0]);
+    let of_b = object(fs.debug_extent_blocks(inos[1]).unwrap()[0]);
+    drop(fs);
+    let take = |key: &str| {
+        let raw = store.get(key).unwrap().unwrap();
+        store.delete(key).unwrap();
+        raw
+    };
+
+    let raw = take(&of_a);
+    let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let e = io::Error::other(fs.read(inos[0], 0, 10).unwrap_err());
+    assert_eq!(*missing_object(&e).unwrap().object, *of_a);
+    assert!(fs.read(inos[1], 0, data.len()).unwrap() == data);
+    drop(fs);
+    store.put_create(&of_a, raw).unwrap();
+
+    let nodes: Vec<String> = (store.object_keys().into_iter())
+        .filter(|k| (k.contains("/seg/") || k.contains("/pack/")) && *k != of_a && *k != of_b)
+        .collect();
+    let raw: Vec<_> = nodes.iter().map(|k| (k, take(k))).collect();
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+    let names_it = |e: FsError| {
+        let e = io::Error::other(e);
+        let object = missing_object(&e).expect("names the object").object.clone();
+        assert!(nodes.iter().any(|k| **k == *object), "{object}");
+    };
+    names_it(fs.lookup(ROOT_INO, b"a").unwrap_err());
+    names_it(fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap_err());
+    names_it(fs.snapshot_list().unwrap_err());
+    names_it(fs.snapshot_delete(snapshot).unwrap_err());
+    for (key, raw) in raw {
+        store.put_create(key, raw).unwrap();
+    }
+    assert_eq!(fs.lookup(ROOT_INO, b"d").unwrap(), None);
+    assert!(fs.read(inos[0], 0, data.len()).unwrap() == data);
+    fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n4").unwrap();
+    assert_eq!(fs.snapshot_list().unwrap().len(), 1);
+    fs.check().unwrap();
+
+    // The owner dies in the middle of a deletion. To go on with it the next one
+    // needs its list. It says each time the same, so that the log of a server
+    // that tries again stays short.
+    fs.snapshot_delete(snapshot).unwrap();
+    fs.sync_txg().unwrap();
+    assert!(fs.has_snapshot_work());
+    drop(fs);
+    let nodes: Vec<String> = (store.object_keys().into_iter())
+        .filter(|k| (k.contains("/seg/") || k.contains("/pack/")) && *k != of_a && *k != of_b)
+        .collect();
+    let raw: Vec<_> = nodes.iter().map(|k| (k, take(k))).collect();
+    let open = || match open_volume(store.clone(), "r", "v", "n5") {
+        Ok(_) => panic!("opened without the list of the deletion"),
+        Err(e) => e.to_string(),
+    };
+    let first = open();
+    assert!(first.contains("volume v: r/vol/v/") && first.contains(" is missing, block "));
+    assert_eq!(open(), first);
+    for (key, raw) in raw {
+        store.put_create(key, raw).unwrap();
+    }
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n5").unwrap();
+    while fs.snapshot_work().unwrap() {}
+    fs.commit().unwrap();
+    assert!(!fs.has_snapshot_work());
+    fs.check().unwrap();
 }

@@ -115,6 +115,27 @@ jobs:
             exit 1
           fi
 
+  connection-scale:
+    name: 10,000 connections that each sent and received 1 MiB
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Memory of a connection, a RENEW on each
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        run: |
+          # Both ends of each connection are in the process of the test.
+          ulimit -n "$(ulimit -Hn)"
+          cargo test --release -p churnfs-nfs --test conn_memory \
+            ten_thousand -- --ignored --nocapture 2>&1 | tee connection-scale.log
+          if ! grep -qE '^running [1-9][0-9]* tests?' connection-scale.log; then
+            echo "::error::the connection scale job ran 0 tests"
+            exit 1
+          fi
+
   ack-check:
     name: Acknowledgement check (random faults)
     runs-on: ubuntu-latest
@@ -232,6 +253,29 @@ jobs:
               exit 1
             fi
           done
+
+  replay:
+    name: Changes repeated from the local log (random orders)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. A failure prints its seed; to replay
+      # it, set CHURNFS_REPLAY_SEED.
+      - name: From every commit (10 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          CHURNFS_REPLAY_SECS: 600
+        run: |
+          cargo test --release -p churnfs-core --lib \
+            a_replay_from_every_commit_ends_the_same_nightly \
+            -- --ignored --nocapture 2>&1 | tee replay.log
+          if ! grep -qE 'replay model: [1-9][0-9]* records' replay.log; then
+            echo "::error::the replay model checked nothing"
+            exit 1
+          fi
 
   chaos:
     name: T7 chaos (1h SIGKILL loop)

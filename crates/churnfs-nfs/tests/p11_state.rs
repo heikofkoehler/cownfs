@@ -64,11 +64,15 @@ fn open_two_owners_two_stateids() {
         c.check_ok(b"close", ops);
     }
 
-    // Reopening with a recycled owner mints a fresh stateid.
-    let s3 = open_stateid(&open_file(&mut c, &srv.uuid, id, b"o1", 3, b"f"));
+    // Reopening with a recycled owner mints a fresh stateid, and its numbers
+    // go on.
+    let mut ops = Ops::new();
+    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.open_step(3, id, b"o1", 3, OPEN4_NOCREATE, 0, &[], 0, b"f");
+    let s3 = open_stateid(&c.check_ok(b"open", ops)[1]);
     assert_ne!(s1, s3);
     let mut ops = Ops::new();
-    ops.close(2, &s3);
+    ops.close(4, &s3);
     c.check_ok(b"close3", ops);
 }
 
@@ -101,12 +105,17 @@ fn close_replay_and_bad_seqid() {
     assert_eq!(overall, NFS4ERR_EXPIRED);
     assert!(matches!(res[0], Reply::Err(NFS4ERR_EXPIRED)));
 
-    // A skipped seqid is accepted until the server counts every step of an
-    // owner (item 4.5).
-    let s2 = open_stateid(&open_file(&mut c, &srv.uuid, id, b"o", 3, b"f"));
+    // That did not count, as no owner was found. A number that is further
+    // ahead is refused.
     let mut ops = Ops::new();
-    ops.close(7, &s2);
-    c.check_ok(b"close-ahead", ops);
+    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.open_step(3, id, b"o", 3, OPEN4_NOCREATE, 0, &[], 0, b"f");
+    let s2 = open_stateid(&c.check_ok(b"open", ops)[1]);
+    for (n, want) in [(5, NFS4ERR_BAD_SEQID), (4, NFS4_OK)] {
+        let mut ops = Ops::new();
+        ops.close(n, &s2);
+        assert_eq!(c.call(b"close-ahead", ops).0, want, "{n}");
+    }
 }
 
 #[test]
@@ -115,10 +124,9 @@ fn share_deny_conflict_between_clients() {
     let mut c = NfsClient::connect(&srv.addr);
     let ida = establish_client(&mut c, b"ca");
     let idb = establish_client(&mut c, b"cb");
-    common::create_file(&mut c, &srv.uuid, ida, ROOT_INO, b"f", 0o644);
+    common::make_file(&mut c, &srv.uuid, ida, b"f", 0o644);
 
-    // A opens read/write but denies writers. By the owner that made the file,
-    // which still has it open for writing.
+    // A opens read/write but denies writers.
     let deny_write = 3 | (2 << 4);
     let sa = open_stateid(&open_file(
         &mut c, &srv.uuid, ida, b"owner", deny_write, b"f",
@@ -138,8 +146,9 @@ fn share_deny_conflict_between_clients() {
     let mut ops = Ops::new();
     ops.close(2, &sa);
     c.check_ok(b"close-a", ops);
+    // Its second step that succeeded, but the third one.
     let mut ops = Ops::new();
-    ops.close(2, &sb);
+    ops.close(3, &sb);
     c.check_ok(b"close-b", ops);
 }
 
@@ -174,7 +183,7 @@ fn lock_conflict_and_unlock() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(ida, WRITE_LT, 0, 100, &sa, b"la");
+    ops.lock_new(2, ida, WRITE_LT, 0, 100, &sa, b"la");
     let res = c.check_ok(b"lock-a", ops);
     let sla = lock_stateid(&res[2]);
 
@@ -182,7 +191,7 @@ fn lock_conflict_and_unlock() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(idb, WRITE_LT, 50, 100, &sb, b"lb");
+    ops.lock_new(2, idb, WRITE_LT, 50, 100, &sb, b"lb");
     let (overall, res) = c.call(b"lock-conflict", ops);
     assert_eq!(overall, NFS4ERR_DENIED);
     assert!(matches!(res[2], Reply::LockDenied { .. }));
@@ -191,7 +200,7 @@ fn lock_conflict_and_unlock() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(idb, WRITE_LT, 200, 100, &sb, b"lb");
+    ops.lock_new(3, idb, WRITE_LT, 200, 100, &sb, b"lb");
     let res = c.check_ok(b"lock-b", ops);
     let slb = lock_stateid(&res[2]);
 
@@ -205,7 +214,7 @@ fn lock_conflict_and_unlock() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(idb, WRITE_LT, 0, 100, &sb, b"lb2");
+    ops.lock_new(4, idb, WRITE_LT, 0, 100, &sb, b"lb2");
     c.check_ok(b"relock", ops);
 }
 
@@ -222,14 +231,14 @@ fn read_locks_do_not_conflict() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(ida, READ_LT, 0, 100, &sa, b"la");
+    ops.lock_new(2, ida, READ_LT, 0, 100, &sa, b"la");
     let res = c.check_ok(b"read-lock-a", ops);
     let sla = lock_stateid(&res[2]);
 
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
-    ops.lock_new(idb, READ_LT, 50, 100, &sb, b"lb");
+    ops.lock_new(2, idb, READ_LT, 50, 100, &sb, b"lb");
     let res = c.check_ok(b"read-lock-b", ops);
     let slb = lock_stateid(&res[2]);
 
@@ -249,6 +258,9 @@ struct LockPair {
     idb: u64,
     sa: [u8; 16],
     sb: [u8; 16],
+    /// The steps of the open owners so far: the OPEN and each LOCK, which has
+    /// a new lock owner.
+    steps: [u32; 2],
 }
 
 impl LockPair {
@@ -267,6 +279,7 @@ impl LockPair {
             idb,
             sa,
             sb,
+            steps: [1; 2],
         }
     }
 
@@ -280,10 +293,12 @@ impl LockPair {
         offset: u64,
         length: u64,
     ) -> (u32, Reply) {
+        let step = &mut self.steps[(id == self.idb) as usize];
+        *step += 1;
         let mut ops = Ops::new();
         ops.putfh(&self.srv.uuid, ROOT_INO);
         ops.lookup(b"f");
-        ops.lock_new(id, locktype, offset, length, &sid, owner);
+        ops.lock_new(*step, id, locktype, offset, length, &sid, owner);
         let (overall, mut res) = self.c.call(b"lock", ops);
         (overall, res.remove(2))
     }
@@ -342,6 +357,44 @@ fn blocking_lock_types_conflict() {
         }
     }
     assert!(wrong.is_empty(), "wrong replies:\n{}", wrong.join("\n"));
+}
+
+/// A lock owner has several ranges, and others get exactly what is free: also
+/// after it has unlocked the middle of one, and with another type in a part.
+#[test]
+fn an_owner_has_several_ranges() {
+    let mut p = LockPair::new();
+    // What B can lock of the first 40 bytes: `w` to write, `r` to read.
+    let free = |p: &mut LockPair| -> String {
+        let mut free = String::new();
+        for at in 0..40 {
+            free.push('-');
+            for (kind, name) in [(READ_LT, 'r'), (WRITE_LT, 'w')] {
+                let (st, got) = p.lock_b(kind, at, 1);
+                if st == 0 {
+                    (free.pop(), free.push(name));
+                    p.unlock(&got, kind, at, 1);
+                } else {
+                    assert_eq!(st, NFS4ERR_DENIED);
+                }
+            }
+        }
+        free
+    };
+    let (_, first) = p.lock_a(WRITE_LT, 0, 10);
+    let (_, both) = p.lock_a(WRITE_LT, 20, 10);
+    let (first, both) = (lock_stateid(&first), lock_stateid(&both));
+    assert_eq!(free(&mut p), "----------wwwwwwwwww----------wwwwwwwwww");
+    // One state ID for the file, with a number that goes up.
+    assert_eq!((first[3], both[3], &first[4..]), (0, 1, &both[4..]));
+    let (_, read) = p.lock_a(READ_LT, 24, 2);
+    assert_eq!(free(&mut p), "----------wwwwwwwwww----rr----wwwwwwwwww");
+    p.unlock(&read, WRITE_LT, 5, 17);
+    assert_eq!(free(&mut p), "-----wwwwwwwwwwwwwwwww--rr----wwwwwwwwww");
+    let (_, last) = p.lock_a(WRITE_LT, 30, u64::MAX);
+    assert_eq!(free(&mut p), "-----wwwwwwwwwwwwwwwww--rr--------------");
+    p.unlock(&last, WRITE_LT, 0, u64::MAX);
+    assert_eq!(free(&mut p), "w".repeat(40));
 }
 
 /// How a client waits for a blocking lock: it repeats the LOCK until the

@@ -11,8 +11,48 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct ReferralTarget {
     pub server: String, // hostname or IP
-    pub port: u16,      // 0 = default (2049)
+    pub port: u16,      // 2049 if none is given
     pub path: String,   // absolute path on the target, e.g. "/data"
+}
+
+impl ReferralTarget {
+    /// The server as `fs_locations` names it, see [`location`].
+    pub fn location(&self) -> String {
+        location(&self.server, self.port)
+    }
+}
+
+/// Split `<host>[:port]`, where an IPv6 address with a port is in brackets.
+/// None if there is no host, or the port is none.
+pub fn host_port(s: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (host, port) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        match port {
+            "" => (host, None),
+            _ => (host, Some(port.strip_prefix(':')?)),
+        }
+    } else if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        (s, None)
+    } else {
+        match s.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (s, None),
+        }
+    };
+    let port = port.map_or(Some(2049), |p| p.parse().ok())?;
+    (!host.is_empty()).then(|| (host.to_string(), port))
+}
+
+/// A server as `fs_locations` names it. That has no place for a port
+/// (RFC 7530 §7), so the usual one is left out. Another one is for the
+/// project's own tests: do not count on a client to follow it.
+pub fn location(host: &str, port: u16) -> String {
+    match port {
+        2049 => host.to_string(),
+        _ if host.contains(':') => format!("[{host}]:{port}"),
+        _ => format!("{host}:{port}"),
+    }
 }
 
 /// Table of referrals: directory inode -> list of targets.
@@ -59,12 +99,12 @@ impl ReferralTable {
                     format!("line {}: bad inode", lineno + 1),
                 )
             })?;
-            let (server, port) = match parts[1].rsplit_once(':') {
-                Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                    (h.to_string(), p.parse().unwrap_or(2049))
-                }
-                _ => (parts[1].to_string(), 2049),
-            };
+            let (server, port) = host_port(parts[1]).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {}: bad server or port", lineno + 1),
+                )
+            })?;
             t.map.entry(ino).or_default().push(ReferralTarget {
                 server,
                 port,
@@ -89,6 +129,33 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn a_host_may_have_a_port() {
+        for (given, sent) in [
+            ("n1", Some("n1")),
+            ("n1:2049", Some("n1")),
+            ("n1:12049", Some("n1:12049")),
+            ("10.0.0.2:2049", Some("10.0.0.2")),
+            ("fd00::2", Some("fd00::2")),
+            ("fd00::2049", Some("fd00::2049")),
+            ("[fd00::2]", Some("fd00::2")),
+            ("[fd00::2]:2049", Some("fd00::2")),
+            ("[fd00::2]:12049", Some("[fd00::2]:12049")),
+            ("", None),
+            (":2049", None),
+            ("n1:", None),
+            ("n1:nfs", None),
+            ("n1:99999", None),
+            ("n1:1:2", None),
+            ("[n1]:2049", None),
+            ("[fd00::2", None),
+            ("[fd00::2]2049", None),
+        ] {
+            let got = host_port(given).map(|(host, port)| location(&host, port));
+            assert_eq!(got.as_deref(), sent, "{given}");
+        }
+    }
+
+    #[test]
     fn parse_referral_config() {
         let dir = std::env::temp_dir();
         let p = dir.join(format!("churnfs-referral-{}.conf", std::process::id()));
@@ -110,6 +177,10 @@ mod tests {
         assert_eq!(r1[0].port, 12049);
 
         assert!(t.lookup(999).is_none());
+
+        std::fs::write(&p, "100 a /data\n101 b:99999 /data\n").unwrap();
+        let e = ReferralTable::load(&p).err().expect("a wrong port");
+        assert_eq!(e.to_string(), "line 2: bad server or port");
         std::fs::remove_file(&p).ok();
     }
 }

@@ -4,12 +4,12 @@
 
 <h1 align="center">ChurnFS</h1>
 
-<p align="center"><strong>Millions of volumes, one namespace.</strong></p>
+<p align="center"><strong>Branch your filesystem like you branch your code</strong><br>
+Your data stays in your S3 bucket. Mount it with the NFS client you already have.</p>
 
 ChurnFS is being built to hold millions of NFS volumes, and one day billions, in
 a single directory tree, and to snapshot or branch any of them in under a
-second. The data sits in an S3 bucket, and you mount it with the NFS client you
-already have.
+second.
 
 Give everything its own volume: one per user, per project, per build. Each is a
 complete copy-on-write filesystem with its own snapshots, commits and owner, in
@@ -222,13 +222,6 @@ at `/NAME` in the shared root.
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
   period (about 2 s).
-- **Logs in etcd**: with `CHURNFS_ETCD=http://host:2379` the manifest,
-  namespace and controller logs live in etcd under `CHURNFS_ETCD_PREFIX`
-  (default `churnfs`). `CHURNFS_S3_CONDITIONAL=0` then writes segments
-  without conditional PUTs, for stores that lack `If-None-Match` or `If-Match`;
-  it needs `CHURNFS_ETCD`. Two processes with one node ID are then found less
-  reliably, and a node that restarts waits longer, also after a clean stop.
-  A volume made with its logs in etcd is not found without etcd.
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
@@ -241,6 +234,8 @@ at `/NAME` in the shared root.
   with status 3.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
+  So does every server if a value is wrong or missing, or if a flag other than
+  `--export` and `--quota` is given twice.
   Give every node the same `--export` rules and limits.
 
 ```sh
@@ -266,7 +261,10 @@ curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
 
 The store must support conditional create and replace, read-after-write listing
 and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
-also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes.
+also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes. `churnfs-mkfs` and
+every server that writes test the conditional calls when they start, and refuse a
+store that ignores them ([how](docs/architecture.md#the-check-of-the-store)). The
+credentials must allow to list, read, write and delete objects.
 
 Not implemented yet:
 
@@ -330,6 +328,17 @@ not use the replica until a later `send` has finished**: it may be damaged witho
 a sign. Read the [known faults](docs/scaleout.md#known-faults) before you rely on a
 replica.
 
+### Run it as a service
+
+[deploy/](deploy/README.md) has an image of the server to build, an example for Docker
+Compose with two servers and a RustFS, and a systemd unit. Its README says how to use
+them, what signals and exit codes mean, and where the credentials go.
+
+```sh
+docker build -f deploy/Dockerfile -t churnfs-deploy-server .   # not published anywhere
+docker run --rm churnfs-deploy-server --help
+```
+
 ---
 
 ## Testing
@@ -340,7 +349,7 @@ cargo test --workspace
 ```
 
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
-Tests that need an S3-compatible store or etcd are skipped when none is reachable;
+Tests that need an S3-compatible store are skipped when none is reachable;
 CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
 loom, kill -9, random faults), is in
 [e2e/README.md](e2e/README.md#tests-without-the-compose-suite).
@@ -355,8 +364,7 @@ Colima), with no host mount privileges needed.
 e2e/run.sh            # server on an image file + two kernel clients
 e2e/run.sh --object   # also a server on a RustFS bucket, and the store tests
 e2e/run.sh --cluster  # also three nodes on one volume: crash, partitions, move
-e2e/run.sh --namespace         # also a cluster namespace of two volumes
-e2e/run.sh --namespace --etcd  # the same with every log in etcd
+e2e/run.sh --namespace  # also a cluster namespace of two volumes
 e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 ```
 
@@ -401,9 +409,14 @@ churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.
 # Limits: 500 requests (COMPOUNDs) and 200 written MiB per second for each client
 # address, 100 written MiB per second and 8 writers for each file. 0 means no
 # limit and is the default. A client over a limit is told to try again later.
-# At most 4096 connections are served unless --max-connections says otherwise.
+# At most 20000 connections are served unless --max-connections says otherwise.
 # Each needs an open file, and 256 more are kept for the store: the server raises
-# its limit (ulimit -n) as far as it may, and serves fewer if that is not enough
+# its limit (ulimit -n) as far as it may, and serves fewer with a warning if that is
+# not enough (ulimit -Hn, LimitNOFILE in systemd). Each also needs a thread: see the
+# limit of processes of the container and TasksMax in systemd. Without a thread a
+# connection is closed. On Linux each thread takes four memory maps, and the server
+# would crash without them. So it serves no more than vm.max_map_count has room for:
+# 15358 with the usual 65530, and it warns. For 20000 set vm.max_map_count=262144
 churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
     --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
     /data/churn.img 0.0.0.0:2049
@@ -419,10 +432,10 @@ curl http://127.0.0.1:3049/healthz
 
 # Exit status 4: a storage error in the middle of a change. Nothing of that
 # change was committed; restart the server to reopen the last committed state.
-# If the error names a corrupt block, or status 4 repeats, restarting does not
-# help: clients resend the change and the server exits again. Keep the
-# supervisor from restarting it, run churnfs-fsck and restore from a backup;
-# until then, serve with --read-only
+# If the error names a corrupt block or a missing object, or status 4 repeats,
+# restarting does not help: clients resend the change and the server exits again.
+# Keep the supervisor from restarting it, as the unit in deploy/ does, run
+# churnfs-fsck and restore from a backup; until then, serve with --read-only
 
 # Offline full backup
 churnfs-backup create /data/churn.img /backups/churn.bak
@@ -487,6 +500,7 @@ crates/
   churnfs-mkfs/     program that creates an image or a volume
   churnfs-fsck/     program that checks one, and frees leaked space
   churnfs-bench/    benchmarks of the engine and over NFS
+deploy/             server image, example for Docker Compose, systemd unit
 e2e/                tests with kernel NFS clients in containers
 fuzz/               fuzz targets for the decoders (a workspace of its own)
 scripts/            perf-gate.sh: compares a benchmark run with docs/perf-baseline.txt
@@ -517,10 +531,11 @@ The tests of a crate are in its `tests/` directory.
 | `bucket`, `s3` | The operations a store must have, and S3 |
 | `uri`, `keys` | `s3://` addresses, and the names of all objects |
 | `volume`, `segment`, `manifest` | An object volume: open, commit, read; its segments and manifests |
-| `caslog`, `etcd` | Logs in which each entry is written once, in the bucket or in etcd |
+| `caslog` | Logs in the bucket in which each entry is written once |
 | `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
 | `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
+| `store_check` | Tests at the start whether the store honours conditional writes |
 | `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
 | `local_log` | A log on the node's own disk, so that many changes share one sync. Nothing uses it yet |
 | `metered` | Counts requests to the store for `/metrics` |

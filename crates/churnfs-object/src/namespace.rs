@@ -42,11 +42,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bucket::{copy_error, CreateError, ETag, Fetched, ReplaceError};
-use crate::caslog::{CasError, LogTail, Retention};
+use crate::caslog::{CasError, CasLog, LogTail, Retention};
 use crate::keys::{validate_id, ClusterKeys, VolumeKeys};
 use crate::liveness::{
     break_session, read_claim, read_session, Break, FoundSession, LivenessPolicy, SessionObject,
-    Version, Watch,
+    Watch,
 };
 use crate::manifest::ManifestLog;
 use crate::Bucket;
@@ -314,7 +314,7 @@ impl NamespaceLog {
         root: &str,
         keep: Retention,
     ) -> io::Result<Self> {
-        let log = crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ns_dir());
+        let log = CasLog::new(bucket, ClusterKeys::new(root)?.ns_dir());
         Ok(Self {
             log: LogTail::new(log, keep),
             last: Mutex::default(),
@@ -506,7 +506,7 @@ impl ControlLog {
         root: &str,
         keep: Retention,
     ) -> io::Result<Self> {
-        let log = crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ctl_dir());
+        let log = CasLog::new(bucket, ClusterKeys::new(root)?.ctl_dir());
         Ok(Self {
             log: LogTail::new(log, keep),
         })
@@ -640,8 +640,7 @@ struct Known {
     /// None: the object does not decode.
     table: Option<Arc<Members>>,
     bytes: Vec<u8>,
-    /// None: a store without ETags.
-    etag: Option<ETag>,
+    etag: ETag,
 }
 
 /// This process's copy of `cluster/members`, and the way to write it.
@@ -650,11 +649,6 @@ pub struct MembersTable {
     key: String,
     /// None: not read yet, or there is no such object.
     known: Mutex<Option<Known>>,
-}
-
-/// The store does not offer a call: use the plain one.
-fn is_unsupported(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::Unsupported
 }
 
 impl MembersTable {
@@ -669,22 +663,14 @@ impl MembersTable {
     /// Look for a newer table: one conditional GET. After an error the last
     /// table stays in use.
     pub fn refresh(&self) -> io::Result<()> {
-        let etag = self
-            .known
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|k| k.etag.clone());
-        let found = match self.bucket.get_if_changed(&self.key, etag.as_ref()) {
-            Ok(Fetched::Unchanged) => return Ok(()),
-            Ok(Fetched::Missing) => None,
-            Ok(Fetched::Object { data, etag }) => Some((data, Some(etag))),
-            Err(e) if is_unsupported(&e) => self.bucket.get(&self.key)?.map(|data| (data, None)),
-            Err(e) => return Err(e),
-        };
-        let Some((bytes, etag)) = found else {
-            *self.known.lock().unwrap() = None;
-            return Ok(());
+        let etag = self.known.lock().unwrap().as_ref().map(|k| k.etag.clone());
+        let (bytes, etag) = match self.bucket.get_if_changed(&self.key, etag.as_ref())? {
+            Fetched::Unchanged => return Ok(()),
+            Fetched::Missing => {
+                *self.known.lock().unwrap() = None;
+                return Ok(());
+            }
+            Fetched::Object { data, etag } => (data, etag),
         };
         let table = Members::decode(&bytes);
         let mut known = self.known.lock().unwrap();
@@ -708,40 +694,22 @@ impl MembersTable {
     /// it; refresh and look again. After an error it may have been written.
     pub fn publish(&self, want: &Members) -> io::Result<bool> {
         let bytes = want.encode();
-        // None: there was no object. Some(None): there was, without an ETag.
+        // None: there was no object.
         let seen = match &*self.known.lock().unwrap() {
             Some(k) if k.bytes == bytes => return Ok(true),
             k => k.as_ref().map(|k| k.etag.clone()),
         };
         let etag = match seen {
             None => match self.bucket.put_create_etag(&self.key, bytes.clone()) {
-                Ok(tag) => Some(tag),
+                Ok(tag) => tag,
                 Err(CreateError::Exists) => return Ok(false),
-                Err(CreateError::Io(e)) if is_unsupported(&e) => {
-                    match self.bucket.put_create(&self.key, bytes.clone()) {
-                        Ok(()) => None,
-                        Err(CreateError::Exists) => return Ok(false),
-                        Err(CreateError::Io(e)) => return Err(e),
-                    }
-                }
                 Err(CreateError::Io(e)) => return Err(e),
             },
-            Some(Some(tag)) => match self.bucket.put_if_match(&self.key, bytes.clone(), &tag) {
-                Ok(tag) => Some(tag),
+            Some(tag) => match self.bucket.put_if_match(&self.key, bytes.clone(), &tag) {
+                Ok(tag) => tag,
                 Err(ReplaceError::Stale) => return Ok(false),
-                // With ETags but without conditional replace.
-                Err(ReplaceError::Io(e)) if is_unsupported(&e) => {
-                    self.bucket.put(&self.key, bytes.clone())?;
-                    None
-                }
                 Err(ReplaceError::Io(e)) => return Err(e),
             },
-            // The next round of the controller repairs what a former one
-            // overwrites here.
-            Some(None) => {
-                self.bucket.put(&self.key, bytes.clone())?;
-                None
-            }
         };
         *self.known.lock().unwrap() = Some(Known {
             table: Some(Arc::new(want.clone())),
@@ -1103,29 +1071,17 @@ impl Controller {
         let keys = ClusterKeys::new(&self.root)?;
         let (bucket, root) = (self.bucket.as_ref(), self.root.as_str());
         let asked = Instant::now();
-        let listed: Vec<(SessionId, Option<Version>)> = match bucket
-            .list_meta(&keys.sessions_dir(), None)
-        {
-            Ok(l) => l
-                .into_iter()
-                .filter_map(|(k, m)| Some((keys.parse_session(&k)?, Some(Version::Tag(m.etag)))))
-                .collect(),
-            Err(e) if is_unsupported(&e) => bucket
-                .list_after(&keys.sessions_dir(), None)?
-                .iter()
-                .filter_map(|k| Some((keys.parse_session(k)?, None)))
-                .collect(),
-            Err(e) => return Err(e),
-        };
+        let listed: Vec<(SessionId, ETag)> = bucket
+            .list_meta(&keys.sessions_dir(), None)?
+            .into_iter()
+            .filter_map(|(k, m)| Some((keys.parse_session(&k)?, m.etag)))
+            .collect();
         let first = self.sessions.is_none();
         let mut last = self.sessions.take().unwrap_or_default();
         // One request per session that has changed: per live node.
         let changed: Vec<&SessionId> = listed
             .iter()
-            .filter(|(id, version)| {
-                let known = last.get(id).and_then(|s| s.watch.version());
-                version.is_none() || known != version.as_ref()
-            })
+            .filter(|(id, version)| last.get(id).and_then(|s| s.watch.version()) != Some(version))
             .map(|(id, _)| id)
             .collect();
         let reads = in_parallel(&changed, WIDTH, |(node, session)| {
@@ -1147,16 +1103,15 @@ impl Controller {
             let mut s = last
                 .remove(id)
                 .unwrap_or_else(|| Session::new(vouched(&id.0)));
-            match (reads.remove(id), version) {
-                (Some((asked, Ok(Some(found)))), _) => s.saw(found, asked, self.policy.interval),
-                (Some((_, Ok(None))), _) => continue,
-                (Some((_, Err(e))), _) => failed.push(format!("{}: {e}", id.0)),
+            match reads.remove(id) {
+                Some((asked, Ok(Some(found)))) => s.saw(found, asked, self.policy.interval),
+                Some((_, Ok(None))) => continue,
+                Some((_, Err(e))) => failed.push(format!("{}: {e}", id.0)),
                 // The same as before.
-                (None, Some(version)) => {
+                None => {
                     let found = (s.object.take(), version.clone());
                     s.saw(found, asked, self.policy.interval);
                 }
-                (None, None) => {}
             }
             seen.insert(id.clone(), s);
         }
@@ -1190,7 +1145,7 @@ impl Controller {
     /// Break every session that stood still for `W`. Its node counts as alive
     /// until that has succeeded.
     fn break_silent(&self, seen: &mut HashMap<SessionId, Session>, note: &mut dyn FnMut(String)) {
-        let silent: Vec<(SessionId, Version)> = seen
+        let silent: Vec<(SessionId, ETag)> = seen
             .iter()
             .filter(|(_, s)| s.ended.is_none() && s.watch.is_due(&self.policy))
             // Our own may beat again. If not, another node ends it.
@@ -1724,7 +1679,6 @@ mod tests {
         }
 
         fn with_policy(policy: LivenessPolicy) -> Self {
-            crate::set_log_backend(None);
             let faults = Arc::new(crate::FaultBucket::new(Arc::new(
                 crate::MemObjectStore::new(),
             )));
@@ -2224,48 +2178,6 @@ mod tests {
         assert!(["n1", "n2", "n3"].iter().all(|n| w.state(n, 7).is_some()));
     }
 
-    /// A store that cannot list ETags, as the smallest ones.
-    #[test]
-    fn sessions_are_found_without_listed_etags() {
-        struct Small(Arc<dyn Bucket>);
-        impl Bucket for Small {
-            fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-                self.0.put_create(key, data)
-            }
-            fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-                self.0.put(key, data)
-            }
-            fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-                self.0.get(key)
-            }
-            fn get_range(&self, key: &str, from: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-                self.0.get_range(key, from, len)
-            }
-            fn delete(&self, key: &str) -> io::Result<()> {
-                self.0.delete(key)
-            }
-            fn list_after(&self, prefix: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-                self.0.list_after(prefix, after)
-            }
-        }
-        let mut w = World::with_policy(quick());
-        w.bucket = Arc::new(Small(Arc::clone(&w.bucket)));
-        let ns = Namespace::default();
-        w.beat(&["n1", "n2"]);
-        let mut n1 = w.side("n1");
-        n1.round(&ns);
-        assert_eq!(n1.table(), ["n1", "n2"]);
-        let start = Instant::now();
-        while n1.table().len() == 2 {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-            w.beat(&["n1"]);
-            n1.round(&ns);
-        }
-        assert!(start.elapsed() >= WAIT);
-        assert_eq!(w.state("n2", 7), Some(SessionState::Broken));
-    }
-
     #[test]
     fn of_many_nodes_one_replaces_the_controller() {
         let w = World::new();
@@ -2294,7 +2206,7 @@ mod tests {
         let ctl = &scanned[0].ctl;
         assert_eq!(ctl.head().unwrap().unwrap().controller, scanned[0].c.me);
         // boss's claim and decision, one claim, one decision.
-        let ctl = crate::open_log(Arc::clone(&w.bucket), "r/cluster/ctl");
+        let ctl = CasLog::new(Arc::clone(&w.bucket), "r/cluster/ctl");
         assert_eq!(ctl.generations(0).unwrap(), [1, 2, 3, 4]);
     }
 

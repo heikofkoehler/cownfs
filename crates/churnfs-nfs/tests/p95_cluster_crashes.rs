@@ -448,15 +448,19 @@ fn grace_after_a_takeover(reclaims: bool) {
     let id = establish_client(&mut one, b"one");
     let ino = common::create_file(&mut one, &uuid, id, ROOT_INO, b"f", 0o644);
     one.check_ok(b"write", synced_write(&uuid, ino, 1));
-    let open =
-        |c: &mut NfsClient, id| at(c, &uuid, ROOT_INO, |o| o.open_nocreate(id, b"o", 3, b"f"));
-    let lock = |c: &mut NfsClient, id, open: &[u8; 16], reclaim| {
+    // Always with the number 1, as nothing of it succeeds but the last one.
+    let open = |c: &mut NfsClient, id| {
+        at(c, &uuid, ROOT_INO, |o| {
+            o.open_step(1, id, b"o", 3, nfs4::OPEN4_NOCREATE, 0, &[], 0, b"f")
+        })
+    };
+    let lock = |c: &mut NfsClient, n, id, open: &[u8; 16], reclaim| {
         at(c, &uuid, ino, |o| {
-            o.lock_new_reclaim(id, WRITE_LT, 0, 100, open, b"l", reclaim)
+            o.lock_new_reclaim(n, id, WRITE_LT, 0, 100, open, b"l", reclaim)
         })
     };
     let held = stateid(open(&mut one, id));
-    stateid(lock(&mut one, id, &held, false));
+    stateid(lock(&mut one, 2, id, &held, false));
     let mut others = Others::new(&rig, &[1, 2]);
 
     let (victim, epoch) = rig.owners()["va"].clone();
@@ -474,8 +478,8 @@ fn grace_after_a_takeover(reclaims: bool) {
     if reclaims {
         let held = stateid(at(&mut one, &uuid, ino, |o| o.open_reclaim(id, b"o", 3)));
         // Not even the client that had the lock gets it as a new one.
-        assert_eq!(lock(&mut one, id, &held, false).0, NFS4ERR_GRACE);
-        stateid(lock(&mut one, id, &held, true));
+        assert_eq!(lock(&mut one, 2, id, &held, false).0, NFS4ERR_GRACE);
+        stateid(lock(&mut one, 3, id, &held, true));
         mine = Some(held);
     }
     assert_eq!(open(&mut two, other).0, NFS4ERR_GRACE);
@@ -485,11 +489,11 @@ fn grace_after_a_takeover(reclaims: bool) {
     let owner = rig.owner("va");
     rig.node(&owner).shared.exit_grace_period();
     let theirs = stateid(open(&mut two, other));
-    let (status, _) = lock(&mut two, other, &theirs, false);
+    let (status, _) = lock(&mut two, 2, other, &theirs, false);
     if let Some(held) = mine {
         assert_eq!(status, NFS4ERR_DENIED);
         // The time to reclaim is over.
-        assert_eq!(lock(&mut one, id, &held, true).0, NFS4ERR_NO_GRACE);
+        assert_eq!(lock(&mut one, 4, id, &held, true).0, NFS4ERR_NO_GRACE);
     } else {
         assert_eq!(status, NFS4_OK);
         let late = at(&mut one, &uuid, ino, |o| o.open_reclaim(id, b"o", 3));

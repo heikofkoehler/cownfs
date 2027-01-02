@@ -1,0 +1,60 @@
+# A ChurnFS server. The name after the @ is the node ID. README.md beside this
+# file says how to install it, and what the exit codes mean.
+[Unit]
+Description=ChurnFS server %i
+Wants=network-online.target
+After=network-online.target nss-lookup.target
+# Never give up: after an outage of the store the node comes back by itself.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=churnfs
+Group=churnfs
+# Read by systemd as root: mode 0600, owner root. Credentials and CHURNFS_ARGS.
+EnvironmentFile=/etc/churnfs/%i.env
+ExecStart=/usr/local/bin/churnfs-server --node-id %i $CHURNFS_ARGS
+
+# 0: a clean stop, or the volume was moved away. 3: fenced. 1: no start, or the
+# last commit failed. All come back. Not 2, a wrong option, and not 4, a change
+# that failed halfway: one start by hand may repair that, but not start after start.
+Restart=always
+RestartPreventExitStatus=2 4
+RestartSec=2
+# 30 s for running requests, 30 s for the last commit, and a few requests more.
+TimeoutStopSec=90
+
+LimitNOFILE=524288
+# Each connection has a thread; --max-connections limits them.
+TasksMax=infinity
+
+# /var/lib/churnfs/<node ID>, the only place the server may write. Empty today.
+StateDirectory=churnfs/%i
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+# Read-only, not hidden. No ProcSubset=pid: it hides /proc/sys/kernel/random/boot_id.
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

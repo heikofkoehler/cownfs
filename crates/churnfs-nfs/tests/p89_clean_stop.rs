@@ -24,8 +24,8 @@ use churnfs_nfs::server::{serve_concurrent_until, ConnStats, ServerError, Shared
 use churnfs_nfs::xdr::Writer;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, FaultBucket, GcPolicy,
-    LivenessPolicy, Manifest, MemObjectStore, VolumeKeys,
+    create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, FaultBucket,
+    GcPolicy, LivenessPolicy, Manifest, MemObjectStore, VolumeKeys,
 };
 use common::{NfsClient, Ops};
 
@@ -608,30 +608,18 @@ struct Held {
 }
 
 impl Bucket for Held {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         if key.contains("/manifest/") {
             if let Some((held, go)) = self.hold.lock().unwrap().take() {
                 let _ = held.send(());
                 let _ = go.recv();
             }
         }
-        self.inner.put_create(key, data)
+        self.inner.put_create_etag(key, data)
     }
-    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
-        self.inner.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> std::io::Result<()> {
-        self.inner.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> std::io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+    );
 }
 
 /// A node stops while it takes a volume over, and the manifest that says so is

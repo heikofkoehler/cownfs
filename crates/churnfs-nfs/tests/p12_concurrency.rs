@@ -190,7 +190,7 @@ fn cross_connection_lock_conflict() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"lock.dat");
-    ops.lock_new(ida, WRITE_LT, 0, 100, &sa, b"la");
+    ops.lock_new(2, ida, WRITE_LT, 0, 100, &sa, b"la");
     let res = ca.check_ok(b"lock-a", ops);
     let sla = lock_stateid(&res[2]);
 
@@ -215,7 +215,7 @@ fn cross_connection_lock_conflict() {
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
             ops.lookup(b"lock.dat");
-            ops.lock_new(id, WRITE_LT, 50, 100, &sb, b"lb");
+            ops.lock_new(2, id, WRITE_LT, 50, 100, &sb, b"lb");
             let (overall, res) = c.call(b"lock-overlap", ops);
             assert_eq!(overall, NFS4ERR_DENIED, "thread {i}: expected DENIED");
             assert!(matches!(res[2], Reply::LockDenied { .. }));
@@ -223,7 +223,7 @@ fn cross_connection_lock_conflict() {
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
             ops.lookup(b"lock.dat");
-            ops.lock_new(id, WRITE_LT, 1000 + (i as u64) * 100, 100, &sb, b"lb2");
+            ops.lock_new(2, id, WRITE_LT, 1000 + (i as u64) * 100, 100, &sb, b"lb2");
             c.check_ok(b"lock-disjoint", ops);
         }));
     }
@@ -246,7 +246,7 @@ fn cross_connection_lock_conflict() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"lock.dat");
-    ops.lock_new(idb, WRITE_LT, 0, 100, &sc, b"lc");
+    ops.lock_new(2, idb, WRITE_LT, 0, 100, &sc, b"lc");
     cb.check_ok(b"relock", ops);
 }
 
@@ -256,10 +256,9 @@ fn cross_connection_share_deny() {
 
     let mut ca = NfsClient::connect(&srv.addr);
     let ida = establish_client(&mut ca, b"deny-a");
-    create_file(&mut ca, &srv.uuid, ida, ROOT_INO, b"deny.dat", 0o644);
+    common::make_file(&mut ca, &srv.uuid, ida, b"deny.dat", 0o644);
 
-    // A opens read/write and denies writers. By the owner that made the file,
-    // which still has it open for writing.
+    // A opens read/write and denies writers.
     let deny_write = 3 | (2 << 4);
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
