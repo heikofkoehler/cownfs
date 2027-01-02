@@ -688,8 +688,8 @@ fn fsid_of(uuid: &[u8; 16]) -> (u64, u64) {
 }
 
 /// The fileid of a junction in the root directory: stable, never 1
-/// (the root's own) or 0.
-fn junction_fileid(uuid: &[u8; 16]) -> u64 {
+/// (the root's own) or 0. The owner of the volume gives it as `mounted_on`.
+pub(super) fn junction_fileid(uuid: &[u8; 16]) -> u64 {
     (u64::from_be_bytes(uuid[..8].try_into().unwrap()) >> 1).max(2)
 }
 
@@ -1056,6 +1056,7 @@ impl Session {
             ftype: NF4DIR,
             size: 4096,
             fileid: ROOT_INO,
+            mounted_on: ROOT_INO,
             mode: 0o555,
             nlink: 2 + cl.table().len() as u32,
             fsid_major,
@@ -1085,6 +1086,7 @@ impl Session {
             ftype: NF4DIR,
             size: 4096,
             fileid: junction_fileid(&j.uuid.0),
+            mounted_on: junction_fileid(&j.uuid.0),
             mode: 0o755,
             nlink: 2,
             fsid_major,

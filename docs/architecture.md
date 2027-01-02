@@ -1000,6 +1000,10 @@ does not listen yet, the mount gives I/O errors for good. If nothing answers, th
 waits for that node, and hangs for good if the volume has gone back to the first node by
 the time it answers again.
 
+The root of a volume has the same numbers at every node: its `fsid`, and as
+`mounted_on_fileid` the number of its entry in the root directory. With another number
+Linux takes it for another directory and detaches the mount.
+
 #### What a move can do to a Linux client
 
 Every move, drain or restart that takes a volume to another node can **crash the

@@ -272,6 +272,14 @@ goes_on() {
 for c in $clients; do
   for k in $programs; do until_ok 900 rounds_are "$c" "$c-$k" 1; done
 done
+# Another number: the kernel has detached the mount, and made a new one.
+mounts() {
+  for n in n1 n2; do
+    client stat "/mnt/$n/vol1" >"$tmp/out"
+    client findmnt -n -o ID "/mnt/$n/vol1"
+  done
+}
+mounted=$(mounts)
 is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$p-$1-1")" = healthy ]; }
 # The node that took the volume last.
 owner() {
@@ -305,6 +313,7 @@ for c in $clients; do
   done
 done
 same "moves that the kernel gave up" "$(gave_up)" "$before"
+same "the mounts" "$(mounts)" "$mounted"
 
 begin "check the volumes"
 client umount /mnt/solo
