@@ -312,7 +312,7 @@ parts, a before b.
 | object/local_log/, nfs/local_log.rs | 3.35, 3.36, 3.37, 3.38, V2.9 |
 | server/{commit_loop,waiting}.rs | 4.5, V4.2, 3.37, 4.19, V2.7, V2.9 |
 | nfs/state/, server/ops_open.rs | 4.5, 4.6, 4.7, 4.9, 4.10, 4.8, 6.2, 6.4 |
-| nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.23, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
+| nfs/{cluster,slot,ns_exec}.rs | 4.5, 4.23, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
 | server/admin.rs | V3.4, 4.13, 4.21, 4.16, 4.22, V4.7, 6.1 |
 | server/conn.rs | 4.20, 3.40, 4.21, V4.7 |
 | object/segcache.rs | 3.40, 4.15 |
