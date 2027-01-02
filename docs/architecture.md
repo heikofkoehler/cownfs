@@ -361,7 +361,8 @@ Otherwise the reply waits for a commit, as at `s3`. So these wait for the bucket
 **A waiting client does not start a commit if the log will answer it.** Commits then
 follow the interval (`--txg-interval-ms`), many changes at a time. They also begin at most
 10 s apart while there are changes, however long the interval is: a client that has its
-reply may be quiet from then on, and a takeover must not lose more for that. If the log
+reply may be quiet from then on, and a takeover must not lose more for that. A commit
+with what a start has replayed from the log begins at once. If the log
 needs longer than 1 s, or refuses, the client asks for a commit as well.
 
 | What happens | Replies |

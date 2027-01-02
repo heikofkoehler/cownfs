@@ -79,7 +79,7 @@ node gets, it is in the log of the controller: `volume <uuid> at /<name>: not pl
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
 | `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
 | `churnfs_volume_serving` | gauge | 1 while requests are answered, 0 while clients are told to wait |
-| `churnfs_volume_unsaved_seconds`, `churnfs_volume_unsaved_bytes` | gauge | age of the oldest change that is in the local log and not in the bucket, and the size of all of them: what a takeover by another node would lose now. 0 if there is none. From 10 s on the log confirms nothing more |
+| `churnfs_volume_unsaved_seconds`, `churnfs_volume_unsaved_bytes` | gauge | age of the oldest change that is in the local log and not in the bucket, and the size of all of them: what a takeover by another node would lose now. 0 if there is none. What a start has replayed from the log is not counted; a commit with it begins at once. From 10 s on the log confirms nothing more |
 | `churnfs_gc_runs_total` | counter | housekeeping passes |
 | `churnfs_gc_errors_total` | counter | failed steps, by `step`: `orphans`, `trim`, `pins`, `compact`, `delete` (one for each round of up to 8,000 objects, also if many of them fail). Each is tried again, and printed at most once a minute |
 

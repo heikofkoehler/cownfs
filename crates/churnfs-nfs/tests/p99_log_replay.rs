@@ -26,7 +26,11 @@ use nodes::{Fate, Rig, RigOptions, ROOT};
 
 /// The last node is the controller, and is never hurt.
 fn rig(volumes: usize, nodes: usize) -> Rig {
-    Rig::new(RigOptions {
+    Rig::new(options(volumes, nodes))
+}
+
+fn options(volumes: usize, nodes: usize) -> RigOptions {
+    RigOptions {
         volumes,
         nodes,
         controller: nodes,
@@ -37,7 +41,7 @@ fn rig(volumes: usize, nodes: usize) -> Rig {
         },
         logs: true,
         ..RigOptions::default()
-    })
+    }
 }
 
 fn id(rig: &Rig, vol: usize) -> VolumeId {
@@ -156,6 +160,26 @@ fn a_node_that_was_killed_goes_on() {
         id(&rig, 0)
     )));
     assert_eq!(newest(&rig, 0).session, before.session);
+}
+
+/// What was replayed was confirmed before the crash, and only the log has it. So it goes to
+/// the bucket at once, also if nobody asks for a commit and commits are rare.
+#[test]
+fn what_was_replayed_does_not_wait_for_a_client() {
+    let mut rig = Rig::new(RigOptions {
+        on_demand: true,
+        ..options(1, 2)
+    });
+    confirm(&rig, 0, &["a"]);
+    kill(&mut rig, &["n1"]);
+    let before = newest(&rig, 0).log.expect("a mark");
+    rig.start("n1");
+    rig.until("the bucket has what was replayed", |rig| {
+        // Of a commit, and not of the takeover before it.
+        let m = newest(rig, 0);
+        m.epoch > before.epoch && m.log.is_none_or(|log| log.epoch == m.epoch)
+    });
+    has(&rig, 0, "n1", &["a"]);
 }
 
 /// The volume was moved while its node was away, and nobody uses it there.

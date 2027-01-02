@@ -130,9 +130,10 @@ object. What to know when running it:
 - **Commits** are made every `--txg-interval-ms` (default 100), and
   [as soon as a client waits](docs/architecture.md#storage-backends) for one. At the level
   `local` a client waits for the log instead, so a longer interval saves requests. But
-  once the log is in use, a change waits about 10 s at most, whatever the interval is, if
-  the store answers. At `s3` clients that sync, or change names or attributes, get a commit
-  each time, as often as the store can take one.
+  once a volume uses the log, which begins with the first change that a client waits for, a
+  change waits about 10 s at most, whatever the interval is, if the store answers. At `s3`
+  clients that sync, or change names or attributes, get a commit each time, as often as the
+  store can take one.
 - **Changes of names and attributes** are durable before the client gets its reply, as
   after an `fsync`. So a program that makes files one after the other waits for a sync of
   the log each time, or at `s3` for
