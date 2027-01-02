@@ -1,5 +1,6 @@
 //! `Fs::ticket_for_state` names the commit that has all that the `Fs` shows,
-//! and none if that is durable.
+//! and none if that is durable. `Fs::ticket_for_snapshots` does the same for the
+//! snapshots alone.
 
 use churnfs_core::engine::{FaultPoint, Fs, ROOT_INO};
 use churnfs_core::txg::Synced;
@@ -106,5 +107,67 @@ fn a_ticket_after_a_failed_commit() {
         fs.commit().unwrap();
         assert!(durable(&fs, id) && durable(&fs, again), "{point:?}");
         assert_eq!(fs.ticket_for_state(), None, "{point:?}");
+    }
+}
+
+/// What others write before, during and after the commit with a snapshot is not
+/// waited for.
+#[test]
+fn a_ticket_for_the_snapshots_alone() {
+    let (_img, mut fs) = Image::new("snapshots");
+    make(&mut fs, "a");
+    assert_eq!(fs.ticket_for_snapshots(), None, "a file is no snapshot");
+    assert!(!fs.txg().is_dirty(), "this asked for a commit");
+    let earlier = fs.prepare_sync().unwrap().unwrap();
+
+    // The commit under way does not have it.
+    let snap = fs.snapshot_create(b"s").unwrap();
+    let id = fs.ticket_for_snapshots().unwrap();
+    assert!(fs.txg().is_dirty(), "nobody asked for the commit");
+    fs.write_sync(&earlier).unwrap();
+    fs.finish_sync(earlier).unwrap();
+    assert!(!durable(&fs, id));
+    assert!(fs.ticket_for_snapshots().is_some());
+
+    let flying = fs.prepare_sync().unwrap().unwrap();
+    make(&mut fs, "b");
+    let again = fs.ticket_for_snapshots().unwrap();
+    assert!(!fs.txg().is_dirty(), "this asked for another commit");
+    assert!(!durable(&fs, id) && !durable(&fs, again));
+    fs.write_sync(&flying).unwrap();
+    fs.finish_sync(flying).unwrap();
+    assert!(durable(&fs, id) && durable(&fs, again));
+    assert_eq!(fs.ticket_for_snapshots(), None, "stored");
+    assert!(!fs.txg().is_dirty(), "this asked for another commit");
+    assert!(fs.ticket_for_state().is_some(), "b is not stored");
+
+    fs.snapshot_delete(snap).unwrap();
+    let id = fs.ticket_for_snapshots().unwrap();
+    assert!(!durable(&fs, id));
+    fs.commit().unwrap();
+    assert!(durable(&fs, id));
+    assert_eq!(fs.ticket_for_snapshots(), None, "deleted");
+}
+
+/// A commit that failed is not stored until a later try is, also if the change
+/// is long staged.
+#[test]
+fn a_ticket_for_the_snapshots_after_a_failed_commit() {
+    for point in [FaultPoint::AfterFlush, FaultPoint::AfterSlotWrite] {
+        let (_img, mut fs) = Image::new(&format!("snapshots-failed-{point:?}"));
+        fs.snapshot_create(b"s").unwrap();
+        let id = fs.ticket_for_snapshots().unwrap();
+        for _ in 0..2 {
+            fs.set_fault_point(point);
+            let e = fs.commit().unwrap_err();
+            // As the background thread does.
+            fs.txg().set_error(e.to_string());
+            let again = fs.ticket_for_snapshots().expect("nothing is durable");
+            assert!(!durable(&fs, id) && !durable(&fs, again), "{point:?}");
+            assert!(fs.txg().is_dirty(), "{point:?}: nobody tries again");
+        }
+        fs.commit().unwrap();
+        assert!(durable(&fs, id), "{point:?}");
+        assert_eq!(fs.ticket_for_snapshots(), None, "{point:?}");
     }
 }

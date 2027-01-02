@@ -11,7 +11,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::engine::{
-    ChangeLog, Fs, FsError, Record, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO,
+    ChangeLog, Fs, FsError, Made, MadeBy, Record, SetAttrs, SnapOrigin, FTYPE_DIR, FTYPE_FILE,
+    ROOT_INO,
 };
 use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
@@ -486,4 +487,104 @@ fn many_snapshots_need_few_fetches() {
     assert!((1..=3).contains(&fetches), "{fetches} fetches");
     // Each snapshot is found by its own records.
     assert_eq!(fs.snapshot_list().unwrap().len(), 301);
+}
+
+/// The calls for snapshots, with a tree of snapshots that is not in memory: each
+/// says beforehand all that it reads. If one block of that is lost, whichever it
+/// is, nothing was changed.
+#[test]
+fn calls_for_snapshots_read_before_their_first_step() {
+    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
+    let admin = |call: u16| {
+        let mut id = [1; 16];
+        id[..2].copy_from_slice(&call.to_le_bytes());
+        SnapOrigin {
+            by: MadeBy::Admin,
+            call: id,
+            ..Default::default()
+        }
+    };
+    for n in 0..400u16 {
+        let name = format!("s{n}");
+        fs.snapshot_make(name.as_bytes(), &admin(n)).unwrap();
+        if n % 50 == 49 {
+            fs.commit().unwrap();
+        }
+    }
+    sink.wait_gc();
+    drop((fs, sink));
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
+    sink.wait_gc();
+    sink.device().set_cache_segments(0);
+    type Call<'a> = &'a dyn Fn(&mut Fs) -> Result<String, FsError>;
+    let show = |m: Made| format!("{} {}", m.id, m.new);
+    let calls: [(Call, Result<&str, &str>); 7] = [
+        (
+            &|fs| fs.snapshot_make(b"new", &admin(999)).map(show),
+            Ok("465 true"),
+        ),
+        (
+            &|fs| fs.snapshot_make(b"s9", &admin(9)).map(show),
+            Ok("10 false"),
+        ),
+        (
+            &|fs| fs.snapshot_make(b"s9", &admin(8)).map(show),
+            Err("AlreadyExists"),
+        ),
+        (
+            &|fs| fs.set_snapshot_forks(200, 1).map(|()| "set".into()),
+            Ok("set"),
+        ),
+        (
+            &|fs| fs.snapshot_drop(200).map(|d| d.to_string()),
+            Err("NotEmpty"),
+        ),
+        (
+            &|fs| fs.snapshot_drop(300).map(|d| d.to_string()),
+            Ok("true"),
+        ),
+        (
+            &|fs| fs.snapshot_drop(300).map(|d| d.to_string()),
+            Ok("false"),
+        ),
+    ];
+    let mut lost = 0;
+    for (i, (call, want)) in calls.iter().enumerate() {
+        for nth in 1.. {
+            fs.set_node_cache_cap(1);
+            let state = |fs: &Fs| (fs.change_counter(), fs.free_block_count());
+            let (gets, before) = (net.calls(BucketOp::SegmentRead), state(&fs));
+            net.fail_nth(BucketOp::SegmentRead, "", nth, Fault::Missing);
+            let (got, fetches) = change(&mut fs, &net, |fs| call(fs), |_| ());
+            let hit = net.calls(BucketOp::SegmentRead) - gets >= nth as u64;
+            net.heal();
+            match got.expect("a fetch fails only if the store does not answer") {
+                Err(e @ FsError::Store(_)) => {
+                    assert!(hit && missing_object(&io::Error::other(e)).is_some());
+                    assert_eq!(state(&fs), before, "call {i}, block {nth}");
+                    lost += 1;
+                }
+                r => {
+                    assert!(!hit, "call {i} did without block {nth}: {r:?}");
+                    let r = r.map_err(|e| format!("{e:?}"));
+                    assert_eq!(r.as_deref().map_err(|e| &**e), *want, "call {i}");
+                    // The levels of the tree, and then the records.
+                    assert!(fetches <= 8, "call {i}: {fetches} fetches");
+                    break;
+                }
+            }
+        }
+    }
+    assert!(lost > 20, "{lost}");
+    // A page of a list asks for all its records at once.
+    fs.commit().unwrap();
+    sink.wait_gc();
+    fs.set_node_cache_cap(1);
+    let (page, fetches) = change(&mut fs, &net, |fs| fs.snapshot_page(0, 1000), |_| ());
+    let page = page.unwrap().unwrap();
+    assert_eq!(page.len(), 400);
+    assert!(page.iter().all(|e| e.forks == (e.id == 200) as u32));
+    assert!((1..=8).contains(&fetches), "{fetches} fetches");
+    fs.check().unwrap();
 }

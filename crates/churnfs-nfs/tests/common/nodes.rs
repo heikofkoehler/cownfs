@@ -13,11 +13,12 @@
 
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
@@ -26,9 +27,11 @@ use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConf
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
 use churnfs_object::keys::test_id;
+use churnfs_object::local_log::sim::SimDisk;
+use churnfs_object::local_log::{LogDir, LogNotify, LogOptions, Outcome};
 use churnfs_object::namespace::{ControlLog, MembersTable, NamespaceLog};
 use churnfs_object::{
-    create_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched, GcPolicy,
+    create_volume, open_volume_read_only, AcceptLoss, Bucket, CreateError, ETag, Fetched, GcPolicy,
     LivenessPolicy, Manifest, ManifestLog, MemObjectStore, ObjectMeta, ReplaceError, VolumeId,
     VolumeKeys,
 };
@@ -47,6 +50,13 @@ pub fn policy() -> LivenessPolicy {
         stale_after: Duration::from_millis(400),
         margin: Duration::from_millis(200),
     }
+}
+
+/// Nobody waits for the log.
+struct Silent;
+
+impl LogNotify for Silent {
+    fn logged(&self, _: [u8; 16], _: u64, _: Outcome) {}
 }
 
 pub struct Node {
@@ -90,12 +100,20 @@ impl Node {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_listener_until(listener, &shared, &stop);
         };
-        Node::launch(cfg, setup, serve).0
+        Node::launch(cfg, None, AcceptLoss::default(), setup, serve).0
     }
 
-    /// Also returns the thread that runs `serve`.
+    /// The operator gives up changes that are only in a log that is gone.
+    pub fn accepting(cfg: ClusterConfig, accept: AcceptLoss) -> Node {
+        Node::launch(cfg, None, accept, |_| {}, |_, _, _| {}).0
+    }
+
+    /// Also returns the thread that runs `serve`. With `log` the changes of each
+    /// volume go there, but no client gets an answer from it.
     fn launch(
         cfg: ClusterConfig,
+        log: Option<&SimDisk>,
+        accept: AcceptLoss,
         setup: impl FnOnce(&mut Shared),
         serve: impl FnOnce(TcpListener, Shared, Arc<AtomicBool>) + Send + 'static,
     ) -> (Node, JoinHandle<()>) {
@@ -105,7 +123,19 @@ impl Node {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
         let report = move |e| ev.lock().unwrap().push((Instant::now(), e));
-        let agent = ClusterAgent::new(cfg, &mut shared, report).expect("start node");
+        let agent = match log {
+            None => ClusterAgent::accepting(cfg, accept, &mut shared, report),
+            Some(disk) => {
+                let options = LogOptions {
+                    size: 64 << 20,
+                    may_vanish: false,
+                };
+                let dir = LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
+                let notify = Arc::new(Silent);
+                ClusterAgent::with_log_for_tests(cfg, dir, notify, accept, &mut shared, report)
+            }
+        };
+        let agent = agent.expect("start node");
         let listener = common::bind_free();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -294,6 +324,39 @@ pub enum Fate {
     Stored,
 }
 
+/// What all nodes have created, in the order of the store.
+#[derive(Default)]
+pub struct Creates {
+    /// Every manifest: the log itself is trimmed.
+    pub stored: Vec<Stored>,
+    /// A hash of each object that was ever created, also if it is deleted. Not of
+    /// sessions and claims, which are replaced, nor of manifests: that of a former
+    /// owner may come when its number was trimmed, and [`Self::stored`] has both.
+    made: BTreeMap<String, u64>,
+    /// Keys that were used again for something else. That must never happen: a
+    /// cache or a reader may still have the first object.
+    pub remade: Vec<String>,
+}
+
+pub fn hash(of: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
+/// Is this an object that a node replaces in the background?
+fn is_of_session(key: &str) -> bool {
+    key.contains("/session/") || key.contains("/nodes/")
+}
+
+/// See [`Line::cut_after`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    No,
+    After(u64, Fate),
+    Ended,
+}
+
 /// See [`Line::hold`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Hold {
@@ -311,22 +374,66 @@ pub struct Line {
     store: Arc<MemObjectStore>,
     /// Requests hold it for reading while they run.
     cut: RwLock<bool>,
+    ends: Mutex<Ends>,
     spoiled: Arc<Spoiled>,
     hold: Mutex<Hold>,
     moved: Condvar,
     /// Requests that reached the store.
     passed: AtomicUsize,
-    /// Every manifest that was stored, by all nodes: the log itself is trimmed.
-    stored: Arc<Mutex<Vec<Stored>>>,
+    /// By all nodes.
+    creates: Arc<Mutex<Creates>>,
+    /// The thread that is in [`Self::aside`].
+    aside: Mutex<Option<ThreadId>>,
 }
 
 impl Line {
+    pub fn new(
+        node: &str,
+        store: Arc<MemObjectStore>,
+        spoiled: Arc<Spoiled>,
+        creates: Arc<Mutex<Creates>>,
+    ) -> Line {
+        Line {
+            node: node.to_string(),
+            store,
+            cut: RwLock::new(false),
+            ends: Mutex::new(Ends::No),
+            spoiled,
+            hold: Mutex::new(Hold::No),
+            moved: Condvar::new(),
+            passed: AtomicUsize::new(0),
+            creates,
+            aside: Mutex::new(None),
+        }
+    }
+
+    /// What the test itself reads in `run` is not of the node: it passes also when
+    /// the line is cut, and is not counted.
+    pub fn aside<T>(&self, run: impl FnOnce() -> T) -> T {
+        *self.aside.lock().unwrap() = Some(std::thread::current().id());
+        let done = run();
+        *self.aside.lock().unwrap() = None;
+        done
+    }
+
     /// From the return on, no request of the node reaches the store.
     pub fn cut(&self) {
         *self.cut.write().unwrap() = true;
     }
 
+    /// So many more requests pass, `fate` is that of the one after them, and then
+    /// the line is cut, until [`Self::heal`]. Requests for sessions are not counted,
+    /// because they depend on the time; they end with the others.
+    pub fn cut_after(&self, requests: u64, fate: Fate) {
+        *self.ends.lock().unwrap() = Ends::After(requests, fate);
+    }
+
+    pub fn is_cut(&self) -> bool {
+        *self.cut.read().unwrap() || *self.ends.lock().unwrap() == Ends::Ended
+    }
+
     pub fn heal(&self) {
+        *self.ends.lock().unwrap() = Ends::No;
         *self.cut.write().unwrap() = false;
     }
 
@@ -335,30 +442,43 @@ impl Line {
         self.passed.load(SeqCst)
     }
 
-    /// Stop the next create of an object in `dir`, until [`Self::let_go`].
+    /// Stop the next create of an object in `dir`, until [`Self::let_go`]. If one
+    /// is held already, that is the one: nobody could let it go otherwise.
     pub fn hold(&self, dir: &str) {
-        *self.hold.lock().unwrap() = Hold::Armed(dir.to_string());
+        let hold = self.hold.lock().unwrap();
+        let goes = |h: &mut Hold| matches!(h, Hold::LetGo(_));
+        let mut hold = self.moved.wait_while(hold, goes).unwrap();
+        if *hold != Hold::Held {
+            *hold = Hold::Armed(dir.to_string());
+        }
     }
 
-    /// Let requests pass again, if none was held.
-    pub fn hold_none(&self) {
+    /// Let requests pass again. An error if one is held.
+    pub fn hold_none(&self) -> Result<(), String> {
         let mut hold = self.hold.lock().unwrap();
-        assert_ne!(*hold, Hold::Held);
+        if *hold == Hold::Held {
+            return Err("a request is held".into());
+        }
         *hold = Hold::No;
+        Ok(())
     }
 
     pub fn is_held(&self) -> bool {
         *self.hold.lock().unwrap() == Hold::Held
     }
 
-    /// Also if the line was cut meanwhile.
+    /// Also if the line was cut meanwhile. Returns once the request has arrived, or is
+    /// lost.
     pub fn let_go(&self, fate: Fate) {
         let mut hold = self.hold.lock().unwrap();
         assert_eq!(*hold, Hold::Held);
         *hold = Hold::LetGo(fate);
         self.moved.notify_all();
+        let goes = |h: &mut Hold| *h == Hold::LetGo(fate);
+        drop(self.moved.wait_while(hold, goes).unwrap());
     }
 
+    /// Some: the caller does that, and says [`Self::gone`] then.
     fn wait_if_held(&self, key: &str) -> Option<Fate> {
         let mut hold = self.hold.lock().unwrap();
         match &*hold {
@@ -368,45 +488,76 @@ impl Line {
         loop {
             hold = self.moved.wait(hold).unwrap();
             if let Hold::LetGo(fate) = *hold {
-                *hold = Hold::No;
                 return Some(fate);
             }
         }
     }
 
-    /// Begin a request. It is under way as long as the guard lives.
-    fn begin(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
-        let cut = self.cut.read().unwrap();
-        if *cut {
-            return Err(failed("the line is cut"));
+    fn gone(&self) {
+        *self.hold.lock().unwrap() = Hold::No;
+        self.moved.notify_all();
+    }
+
+    /// Send a request for `key`, which `run` does. It gets the rule that spoils
+    /// the object.
+    fn request<T, E: From<io::Error>>(
+        &self,
+        key: &str,
+        run: impl FnOnce(Option<Spoil>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if *self.aside.lock().unwrap() == Some(std::thread::current().id()) {
+            return run(None);
+        }
+        // Under way as long as this lives.
+        let line = self.cut.read().unwrap();
+        let fate = self.fate(key);
+        if *line || fate == Some(Fate::Lost) {
+            return Err(failed("the line is cut").into());
         }
         self.passed.fetch_add(1, SeqCst);
-        Ok(cut)
-    }
-
-    /// Begin a request that reads `key`.
-    fn read(&self, key: &str) -> io::Result<(RwLockReadGuard<'_, bool>, Option<Spoil>)> {
-        let line = self.begin()?;
         let rule = self.spoiled.rule(key);
-        if rule.is_some() {
+        if rule == Some(Spoil::Error) {
             self.spoiled.hit(&self.node);
+            return Err(failed("the object is spoiled").into());
         }
-        match rule {
-            Some(Spoil::Error) => Err(failed("the object is spoiled")),
-            rule => Ok((line, rule)),
+        let done = run(rule)?;
+        match fate {
+            Some(_) => Err(failed("the answer is lost").into()),
+            None => Ok(done),
         }
     }
 
-    /// Begin a request that writes `key`.
-    fn write(&self, key: &str) -> io::Result<RwLockReadGuard<'_, bool>> {
-        let line = self.begin()?;
-        match self.spoiled.rule(key) {
-            Some(Spoil::Error) => {
-                self.spoiled.hit(&self.node);
-                Err(failed("the object is spoiled"))
+    /// Of a request that begins now. None: it gets its answer.
+    fn fate(&self, key: &str) -> Option<Fate> {
+        let mut ends = self.ends.lock().unwrap();
+        match &mut *ends {
+            Ends::No => None,
+            Ends::Ended => Some(Fate::Lost),
+            Ends::After(..) if is_of_session(key) => None,
+            Ends::After(0, fate) => {
+                let fate = *fate;
+                *ends = Ends::Ended;
+                Some(fate)
             }
-            _ => Ok(line),
+            Ends::After(n, _) => {
+                *n -= 1;
+                None
+            }
         }
+    }
+
+    /// One that reads `key`.
+    fn read<T>(
+        &self,
+        key: &str,
+        run: impl FnOnce(Option<Spoil>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.request(key, |rule| {
+            if rule.is_some() {
+                self.spoiled.hit(&self.node);
+            }
+            run(rule)
+        })
     }
 
     fn create<T>(
@@ -417,11 +568,18 @@ impl Line {
     ) -> Result<T, CreateError> {
         let put = |data: Vec<u8>| {
             let manifest = key.contains("/manifest/").then(|| data.clone());
+            let content = (manifest.is_none() && !is_of_session(key)).then(|| hash(&data));
             // Held, so that the list has the order of the store.
-            let mut stored = self.stored.lock().unwrap();
+            let mut creates = self.creates.lock().unwrap();
             let done = put(&self.store, data)?;
+            if let Some(content) = content {
+                let before = creates.made.insert(key.to_string(), content);
+                if before.is_some_and(|b| b != content) {
+                    creates.remade.push(key.to_string());
+                }
+            }
             if let Some(m) = manifest.and_then(|raw| Manifest::decode(&raw).ok()) {
-                stored.push(Stored {
+                creates.stored.push(Stored {
                     vol: m.volume(),
                     generation: m.generation,
                     epoch: m.epoch,
@@ -432,15 +590,17 @@ impl Line {
             Ok(done)
         };
         match self.wait_if_held(key) {
-            Some(Fate::Lost) => Err(failed("lost").into()),
+            Some(Fate::Lost) => {
+                self.gone();
+                Err(failed("lost").into())
+            }
             Some(Fate::Stored) => {
-                put(data)?;
+                let done = put(data);
+                self.gone();
+                done?;
                 Err(failed("the answer is lost").into())
             }
-            None => {
-                let _line = self.write(key)?;
-                put(data)
-            }
+            None => self.request(key, |_| put(data)),
         }
     }
 }
@@ -478,69 +638,70 @@ impl Bucket for Line {
     }
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let (_line, rule) = self.read(key)?;
-        let found = self.store.get(key)?;
-        Ok(match rule {
-            Some(Spoil::Missing) => None,
-            Some(_) => found.map(|_| JUNK.to_vec()),
-            None => found,
+        self.read(key, |rule| {
+            let found = self.store.get(key)?;
+            Ok(match rule {
+                Some(Spoil::Missing) => None,
+                Some(_) => found.map(|_| JUNK.to_vec()),
+                None => found,
+            })
         })
     }
 
     fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        let (_line, rule) = self.read(key)?;
-        let found = self.store.get_range(key, start, len)?;
-        Ok(match rule {
-            Some(Spoil::Missing) => None,
-            Some(_) => found.map(|d| vec![0xff; d.len()]),
-            None => found,
+        self.read(key, |rule| {
+            let found = self.store.get_range(key, start, len)?;
+            Ok(match rule {
+                Some(Spoil::Missing) => None,
+                Some(_) => found.map(|d| vec![0xff; d.len()]),
+                None => found,
+            })
         })
     }
 
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
-        let (_line, rule) = self.read(key)?;
-        let found = self.store.get_if_changed(key, known)?;
-        Ok(match (rule, found) {
-            (Some(Spoil::Missing), _) => Fetched::Missing,
-            (Some(_), Fetched::Object { etag, .. }) => Fetched::Object {
-                data: JUNK.to_vec(),
-                etag,
-            },
-            (_, found) => found,
+        self.read(key, |rule| {
+            let found = self.store.get_if_changed(key, known)?;
+            Ok(match (rule, found) {
+                (Some(Spoil::Missing), _) => Fetched::Missing,
+                (Some(_), Fetched::Object { etag, .. }) => Fetched::Object {
+                    data: JUNK.to_vec(),
+                    etag,
+                },
+                (_, found) => found,
+            })
         })
     }
 
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
-        let (_line, rule) = self.read(key)?;
-        match rule {
+        self.read(key, |rule| match rule {
             Some(Spoil::Missing) => Ok(None),
             _ => self.store.head(key),
-        }
+        })
     }
 
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        let _line = self.write(dir)?;
-        listed(self, dir, self.store.list_after(dir, after)?, |k| k)
+        self.request(dir, |_| {
+            listed(self, dir, self.store.list_after(dir, after)?, |k| k)
+        })
     }
 
     fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
-        let _line = self.write(dir)?;
-        listed(self, dir, self.store.list_meta(dir, after)?, |(k, _)| k)
+        self.request(dir, |_| {
+            listed(self, dir, self.store.list_meta(dir, after)?, |(k, _)| k)
+        })
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        let _line = self.write(key)?;
-        self.store.delete(key)
+        self.request(key, |_| self.store.delete(key))
     }
 
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        let _line = self.write(key)?;
-        self.store.put(key, data)
+        self.request(key, |_| self.store.put(key, data))
     }
 
     fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
-        let _line = self.write(key)?;
-        self.store.put_etag(key, data)
+        self.request(key, |_| self.store.put_etag(key, data))
     }
 
     fn put_if_match(
@@ -549,8 +710,7 @@ impl Bucket for Line {
         data: Vec<u8>,
         expected: &ETag,
     ) -> Result<ETag, ReplaceError> {
-        let _line = self.write(key)?;
-        self.store.put_if_match(key, data, expected)
+        self.request(key, |_| self.store.put_if_match(key, data, expected))
     }
 }
 
@@ -578,6 +738,10 @@ pub struct RigOptions {
     pub gc: GcPolicy,
     /// 1 until item 4.13.
     pub volumes_per_node: usize,
+    /// What a confirmation promises. The nodes do not read it.
+    pub level: Level,
+    /// Each node has a log of its own.
+    pub logs: bool,
 }
 
 impl Default for RigOptions {
@@ -594,6 +758,8 @@ impl Default for RigOptions {
             },
             gc: GcPolicy::eager(),
             volumes_per_node: 1,
+            level: Level::S3,
+            logs: false,
         }
     }
 }
@@ -630,8 +796,10 @@ pub struct Rig {
     /// Earlier processes of nodes that were started again.
     former: Vec<Member>,
     opts: RigOptions,
+    /// By node: the disk with its log.
+    pub disks: BTreeMap<String, SimDisk>,
     directory: Directory,
-    stored: Arc<Mutex<Vec<Stored>>>,
+    creates: Arc<Mutex<Creates>>,
 }
 
 impl Rig {
@@ -647,8 +815,9 @@ impl Rig {
             nodes: BTreeMap::new(),
             former: Vec::new(),
             opts,
+            disks: BTreeMap::new(),
             directory: Arc::default(),
-            stored: Arc::default(),
+            creates: Arc::default(),
         };
         let first = format!("n{first}");
         rig.start(&first);
@@ -752,9 +921,8 @@ impl Rig {
 
     /// Every manifest of `vol` that a node has stored, in order.
     pub fn stored(&self, vol: &str) -> Vec<Stored> {
-        let stored = self.stored.lock().unwrap();
-        stored
-            .iter()
+        let creates = self.creates.lock().unwrap();
+        (creates.stored.iter())
             .filter(|s| s.vol == test_id(vol))
             .cloned()
             .collect()
@@ -826,16 +994,17 @@ impl Rig {
             assert!(m.hurt, "{name} runs");
             self.former.push(m);
         }
-        let line = Arc::new(Line {
-            node: name.to_string(),
-            store: Arc::clone(&self.store),
-            cut: RwLock::new(false),
-            spoiled: Arc::clone(&self.spoiled),
-            hold: Mutex::new(Hold::No),
-            moved: Condvar::new(),
-            passed: AtomicUsize::new(0),
-            stored: Arc::clone(&self.stored),
-        });
+        if self.opts.logs {
+            // What is left of the process before does not get at this one.
+            let disk = SimDisk::new(1);
+            if let Some(before) = self.disks.get(name) {
+                disk.put_back(&before.copy());
+            }
+            self.disks.insert(name.to_string(), disk);
+        }
+        let (store, creates) = (Arc::clone(&self.store), Arc::clone(&self.creates));
+        let line = Line::new(name, store, Arc::clone(&self.spoiled), creates);
+        let line = Arc::new(line);
         let bucket = Arc::clone(&line) as Arc<dyn Bucket>;
         let cfg = ClusterConfig {
             liveness: self.opts.liveness.clone(),
@@ -851,7 +1020,13 @@ impl Rig {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_concurrent_until(listener, shared, stop);
         };
-        let (node, server) = Node::launch(cfg, setup, serve);
+        let (node, server) = Node::launch(
+            cfg,
+            self.disks.get(name),
+            AcceptLoss::default(),
+            setup,
+            serve,
+        );
         let rounds = node.agent.spawn();
         let mut directory = self.directory.lock().unwrap();
         directory.insert(name.to_string(), node.addr);
@@ -944,6 +1119,8 @@ impl Rig {
                     at: None,
                     ino: None,
                     sure: false,
+                    era: Era::default(),
+                    may_lose: self.opts.level == Level::Local { taken: true },
                     opens: 0,
                 };
                 threads.push(std::thread::spawn(move || writer.run()));
@@ -1026,13 +1203,53 @@ pub fn content(file: &str, offset: u64, seed: u64) -> Vec<u8> {
 /// Volume, file and offset.
 pub type Place = (usize, String, u64);
 
-/// One block.
+/// What a confirmation promises.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Level {
+    /// The change is in the bucket.
+    #[default]
+    S3,
+    /// It is on the disk of the node. `taken`: a volume went to a node that did not
+    /// have the log of its owner, which may take back the last changes.
+    Local { taken: bool },
+}
+
+/// The most that such a takeover may lose, back from the last confirmation.
+pub const UNSAVED: Duration = Duration::from_secs(10);
+
+/// The process that answered: its write verifier.
+pub type Era = [u8; 8];
+
+/// A write that was sent, and when for the first time.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    seed: u64,
+    tick: u64,
+    at: Instant,
+}
+
+/// One that was confirmed.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    sent: Sent,
+    tick: u64,
+    at: Instant,
+    era: Era,
+}
+
+/// One block. Both in the order of the writes.
 #[derive(Default)]
 struct Writes {
-    /// The last one that was confirmed.
-    confirmed: Option<u64>,
-    /// Those sent since. Each may be there or not.
-    open: Vec<u64>,
+    confirmed: Vec<Kept>,
+    /// Never confirmed. Each may be there or not.
+    open: Vec<Sent>,
+}
+
+/// Orders what the clients of all ledgers see: of two events that do not overlap
+/// the later one has the larger tick.
+fn tick() -> u64 {
+    static TICKS: AtomicU64 = AtomicU64::new(1);
+    TICKS.fetch_add(1, SeqCst)
 }
 
 /// What clients sent and what was confirmed to them.
@@ -1048,17 +1265,38 @@ pub struct Ledger {
 impl Ledger {
     /// The write `seed` is about to be sent.
     pub fn sends(&self, place: &Place, seed: u64) {
+        self.sends_at(place, seed, Instant::now());
+    }
+
+    pub fn sends_at(&self, place: &Place, seed: u64, at: Instant) {
         let mut blocks = self.blocks.lock().unwrap();
-        blocks.entry(place.clone()).or_default().open.push(seed);
+        let tick = tick();
+        let sent = Sent { seed, tick, at };
+        blocks.entry(place.clone()).or_default().open.push(sent);
     }
 
     /// The last write to `place` was confirmed: a crash must not take it back.
     pub fn confirm(&self, place: &Place) {
+        self.confirm_by(place, [0; 8]);
+    }
+
+    /// The same, and which process said so.
+    pub fn confirm_by(&self, place: &Place, era: Era) {
+        self.confirm_at(place, era, Instant::now());
+    }
+
+    pub fn confirm_at(&self, place: &Place, era: Era, at: Instant) {
         let mut blocks = self.blocks.lock().unwrap();
         let w = blocks.get_mut(place).expect("sent before");
-        w.confirmed = w.open.last().copied();
-        w.open.clear();
-        self.times.lock().unwrap().push((place.0, Instant::now()));
+        let sent = w.open.pop().expect("sent before");
+        let tick = tick();
+        w.confirmed.push(Kept {
+            sent,
+            tick,
+            at,
+            era,
+        });
+        self.times.lock().unwrap().push((place.0, at));
     }
 
     fn wrong(&self, what: String) {
@@ -1071,32 +1309,109 @@ impl Ledger {
         let Some(w) = blocks.get(place) else {
             return Ok(());
         };
-        let Some(confirmed) = w.confirmed else {
+        let Some(last) = w.confirmed.last() else {
             return Ok(());
         };
-        let (_, file, offset) = place;
-        let is = |seed: &u64| data == content(file, *offset, *seed);
-        if is(&confirmed) || w.open.iter().any(is) {
-            return Ok(());
-        }
-        let found = match data.get(..8) {
-            None => "nothing".to_string(),
-            Some(b) => match u64::from_be_bytes(b.try_into().unwrap()) {
-                seed if is(&seed) => format!("write {seed}"),
-                _ => "something else".to_string(),
-            },
+        let open = w.open.iter().filter(|s| s.tick > last.tick);
+        let (open, confirmed): (Vec<u64>, _) = (open.map(|s| s.seed).collect(), last.sent.seed);
+        let found = match write_in(place, data) {
+            Some(seed) if seed == confirmed || open.contains(&seed) => return Ok(()),
+            Some(seed) => format!("write {seed}"),
+            None if data.len() < 8 => "nothing".to_string(),
+            None => "something else".to_string(),
         };
-        let open = &w.open;
         Err(format!(
             "{place:?}: write {confirmed} was confirmed, {open:?} sent since; found {found}"
         ))
+    }
+
+    /// May the volumes hold `found`, in which a block without data is missing? If
+    /// `tail` is none, as [`Self::judge`] says of each block. Else a process that
+    /// confirmed writes may have lost the last of them, but only so that an earlier
+    /// state is there, and only what it confirmed in the last `tail`:
+    ///
+    /// - nothing is there that was sent after a lost write was confirmed,
+    /// - and no lost write was confirmed more than `tail` before the last
+    ///   confirmed one was sent.
+    ///
+    /// Processes are not compared with each other: the one after a loss goes on
+    /// from the earlier state. Nobody knows in which order writes that overlap were
+    /// done.
+    pub fn judge_all(
+        ledgers: &[Ledger],
+        found: &BTreeMap<Place, Vec<u8>>,
+        tail: Option<Duration>,
+    ) -> Vec<String> {
+        #[derive(Default)]
+        struct OfEra {
+            lost: Vec<(Place, Kept)>,
+            there: Vec<(Place, Kept)>,
+            last: Option<Instant>,
+        }
+        let mut wrong = Vec::new();
+        let mut eras: BTreeMap<Era, OfEra> = BTreeMap::new();
+        for l in ledgers {
+            let places: Vec<Place> = l.blocks.lock().unwrap().keys().cloned().collect();
+            for place in places {
+                let data = found.get(&place).map_or(&[][..], |d| d);
+                let Some(_) = tail else {
+                    wrong.extend(l.judge(&place, data).err());
+                    continue;
+                };
+                let blocks = l.blocks.lock().unwrap();
+                let w = &blocks[&place];
+                let sent = w.confirmed.iter().map(|k| &k.sent).chain(&w.open);
+                let there = match write_in(&place, data) {
+                    Some(seed) => sent.clone().find(|s| s.seed == seed).map(|s| s.tick),
+                    // Ticks begin with 1.
+                    None => data.iter().all(|b| *b == 0).then_some(0),
+                };
+                let Some(there) = there else {
+                    let sent: Vec<u64> = sent.map(|s| s.seed).collect();
+                    wrong.push(format!(
+                        "{place:?}: something else than the writes {sent:?}"
+                    ));
+                    continue;
+                };
+                for k in &w.confirmed {
+                    let era = eras.entry(k.era).or_default();
+                    era.last = era.last.max(Some(k.sent.at));
+                    if k.sent.tick > there {
+                        era.lost.push((place.clone(), *k));
+                    } else if k.sent.tick == there {
+                        era.there.push((place.clone(), *k));
+                    }
+                }
+            }
+        }
+        for OfEra { lost, there, last } in eras.into_values() {
+            for (place, l) in lost {
+                let after = there.iter().find(|(_, i)| i.sent.tick > l.tick);
+                if let Some((other, i)) = after {
+                    wrong.push(format!(
+                        "{place:?}: write {} is lost, but write {} to {other:?} is there, which \
+                         was sent after that was confirmed",
+                        l.sent.seed, i.sent.seed
+                    ));
+                }
+                let late = last.map_or(Duration::ZERO, |t| t.saturating_duration_since(l.at));
+                if tail.is_some_and(|tail| late > tail) {
+                    wrong.push(format!(
+                        "{place:?}: write {} is lost, and was confirmed {late:.1?} before the \
+                         last one",
+                        l.sent.seed
+                    ));
+                }
+            }
+        }
+        wrong
     }
 
     /// The blocks with something confirmed, by file.
     fn files(&self, vol: usize) -> BTreeMap<String, Vec<u64>> {
         let mut files: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for ((_, file, offset), _) in (self.blocks.lock().unwrap().iter())
-            .filter(|((v, ..), w)| *v == vol && w.confirmed.is_some())
+            .filter(|((v, ..), w)| *v == vol && !w.confirmed.is_empty())
         {
             files.entry(file.clone()).or_default().push(*offset);
         }
@@ -1106,47 +1421,68 @@ impl Ledger {
     /// Compare everything with the volumes of `rig`: first as a client sees
     /// them, then, after all nodes have died, as they are in the store. The
     /// second look finds what a server had only in memory. Call it for each
-    /// ledger of a test at once.
+    /// ledger of a test at once. What may be missing depends on
+    /// [`RigOptions::level`]: at `Local` the store alone lacks the end of the logs,
+    /// and a client misses something only if a volume went to another node.
     pub fn check(ledgers: &[Ledger], rig: Rig) {
         let mut wrong: Vec<String> = Vec::new();
         for l in ledgers {
             wrong.append(&mut l.wrong.lock().unwrap());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        let (over_nfs, in_the_store) = match rig.opts.level {
+            Level::S3 => (None, None),
+            Level::Local { taken } => (taken.then_some(UNSAVED), Some(UNSAVED)),
+        };
         rig.until_served();
+        let mut found = BTreeMap::new();
         for (vol, v) in rig.vols.iter().enumerate() {
             let mut c = rig.connect(vol);
-            for l in ledgers {
-                for (file, offsets) in l.files(vol) {
-                    let ino = match c.lookup_fh(&v.uuid, ROOT_INO, file.as_bytes()) {
-                        Ok(fh) => fh.inode,
-                        Err(status) => {
-                            wrong.push(format!("over NFS: {} {file}: status {status}", v.id));
-                            continue;
-                        }
-                    };
-                    for offset in offsets {
-                        let data = read_block(&mut c, &v.uuid, ino, offset);
-                        let judged = l.judge(&(vol, file.clone(), offset), &data);
-                        wrong.extend(judged.err().map(|e| format!("over NFS: {e}")));
+            for (file, offsets) in ledgers.iter().flat_map(|l| l.files(vol)) {
+                let ino = match c.lookup_fh(&v.uuid, ROOT_INO, file.as_bytes()) {
+                    Ok(fh) => fh.inode,
+                    Err(nfs4::NFS4ERR_NOENT) => continue,
+                    Err(status) => {
+                        wrong.push(format!("over NFS: {} {file}: status {status}", v.id));
+                        continue;
                     }
+                };
+                for offset in offsets {
+                    let data = read_block(&mut c, &v.uuid, ino, offset);
+                    found.insert((vol, file.clone(), offset), data);
                 }
             }
         }
+        let judged = Ledger::judge_all(ledgers, &found, over_nfs);
+        wrong.extend(judged.iter().map(|e| format!("over NFS: {e}")));
         rig.assert_unhurt();
+        let remade = rig.creates.lock().unwrap().remade.clone();
+        assert!(
+            remade.is_empty(),
+            "made twice with different content: {remade:?}"
+        );
         let (store, vols) = (Arc::clone(&rig.store), &rig.vols);
         rig.check_epochs();
         let vols: Vec<String> = vols.iter().map(|v| v.id.clone()).collect();
         drop(rig);
+        found.clear();
         for (vol, id) in vols.iter().enumerate() {
             let (fs, _) =
                 open_volume_read_only(Arc::clone(&store) as _, ROOT, test_id(id), None).unwrap();
             fs.check()
                 .unwrap_or_else(|e| panic!("{id} is damaged: {e}"));
-            for l in ledgers {
-                wrong.extend(l.compare(vol, &fs).into_iter());
+            for (file, offsets) in ledgers.iter().flat_map(|l| l.files(vol)) {
+                let Some((ino, _)) = fs.lookup(ROOT_INO, file.as_bytes()).unwrap() else {
+                    continue;
+                };
+                for offset in offsets {
+                    let data = fs.read(ino, offset, BLOCK).unwrap();
+                    found.insert((vol, file.clone(), offset), data);
+                }
             }
         }
+        let judged = Ledger::judge_all(ledgers, &found, in_the_store);
+        wrong.extend(judged.iter().map(|e| format!("in the store: {e}")));
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -1166,6 +1502,12 @@ impl Ledger {
         }
         wrong
     }
+}
+
+/// The write that `data`, found at `place`, is from. None: from none.
+fn write_in((_, file, offset): &Place, data: &[u8]) -> Option<u64> {
+    let seed = u64::from_be_bytes(data.get(..8)?.try_into().unwrap());
+    (data == content(file, *offset, seed)).then_some(seed)
 }
 
 fn read_block(c: &mut NfsClient, uuid: &[u8; 16], ino: u64, offset: u64) -> Vec<u8> {
@@ -1261,6 +1603,11 @@ struct Writer {
     ino: Option<u64>,
     /// A write into the file was confirmed, so the file must exist.
     sure: bool,
+    /// The process that confirmed the last write.
+    era: Era,
+    /// The volume may go to a node that lacks the last changes, so that the file
+    /// is gone all the same.
+    may_lose: bool,
     /// Every OPEN has another owner, so that none is a repeated one.
     opens: usize,
 }
@@ -1284,7 +1631,8 @@ impl Writer {
                 std::thread::sleep(Duration::from_millis(20));
             }
             self.sure = true;
-            places.iter().for_each(|p| self.ledger.confirm(p));
+            let era = self.era;
+            places.iter().for_each(|p| self.ledger.confirm_by(p, era));
             if self.stop.load(SeqCst) {
                 return;
             }
@@ -1333,6 +1681,7 @@ impl Writer {
                 return None;
             }
         }
+        self.era = self.verifier()?;
         Some(())
     }
 
@@ -1375,14 +1724,18 @@ impl Writer {
         if answer.is_none() {
             self.conns.remove(&at);
         }
+        let gone = [nfs4::NFS4ERR_STALE, nfs4::NFS4ERR_NOENT];
+        let gone = (answer.as_ref()).is_some_and(|(status, _)| gone.contains(status));
+        if gone && self.may_lose {
+            self.sure = false;
+        }
         if !self.sure {
             // It may be gone with the node that made it, and its inode number
             // may belong to another file now.
             self.ino = None;
         }
         if let Some((status, _)) = answer {
-            let gone = [nfs4::NFS4ERR_STALE, nfs4::NFS4ERR_NOENT];
-            if !may_wait(status) && (self.sure || !gone.contains(&status)) {
+            if !may_wait(status) && (self.sure || !gone) {
                 let (file, vol) = (&self.file, self.vol);
                 self.ledger
                     .wrong(format!("a client of {file} in volume {vol} got {status}"));

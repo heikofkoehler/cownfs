@@ -7,7 +7,7 @@
 //! it. What decides about that is the real code: [`MarkState`],
 //! [`MarkFate::of`], [`Manifest::take`], `validate` and `check_follows`.
 //!
-//! The replay is not here yet (3.36b).
+//! The replay is in `replay_model.rs`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
@@ -15,8 +15,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::keys::VolumeId;
+use crate::liveness::Free;
 use crate::manifest::{Manifest, MarkFate, Numbers, TakeOver};
-use crate::node_log::{wrong, MarkState, Wrong, WRONG};
+use crate::node_log::{wrong, Holds, MarkState, Wrong, WRONG};
 
 const NODES: [&str; 2] = ["n1", "n2"];
 /// How many changes each epoch makes at most, and how many epochs there are.
@@ -249,7 +250,7 @@ impl World {
         }
         let head = &self.newest.0;
         for (i, node) in NODES.iter().enumerate() {
-            let Ok(mark) = MarkFate::of(head, node) else {
+            let Some(mark) = MarkFate::of(head, Free::Broken, node, |_| Holds::No) else {
                 seen.refused = true;
                 continue;
             };

@@ -9,7 +9,7 @@ use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
 use churnfs_core::health::StoreHealth;
-use churnfs_object::{gc, VolumeId, VolumeStats};
+use churnfs_object::{gc, NodeLease, VolumeId, VolumeStats};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -221,6 +221,40 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
     let help = "Reads and commits that failed because an object of a volume is not in the store";
     head(out, name, "counter", help);
     out.push_str(&format!("{name} {}\n", health.missing_reads()));
+}
+
+/// The log of this node, and what it could not save. Sums of all volumes.
+pub fn render_log(lease: &NodeLease, out: &mut String) {
+    let (dropped, unknown) = lease.old_records();
+    for (name, help, n) in [
+        (
+            "churnfs_volume_losses_total",
+            "Volumes taken over although the last changes of the owner before may be lost",
+            lease.losses(),
+        ),
+        (
+            "churnfs_log_replays_refused_total",
+            "Volumes not opened because their last changes are in a log that cannot be used",
+            lease.refused_total(),
+        ),
+        (
+            "churnfs_log_replayed_records_total",
+            "Changes repeated from the log of this node",
+            lease.replayed(),
+        ),
+        (
+            "churnfs_log_records_dropped_total",
+            "Changes dropped from the log of this node because nobody can use them",
+            dropped,
+        ),
+    ] {
+        head(out, name, "counter", help);
+        out.push_str(&format!("{name} {n}\n"));
+    }
+    let name = "churnfs_log_volumes_unknown";
+    let help = "Volumes with changes in the log of this node that are not in the bucket";
+    head(out, name, "gauge", help);
+    out.push_str(&format!("{name} {unknown}\n"));
 }
 
 /// The compaction of all volumes, which share a few threads.
