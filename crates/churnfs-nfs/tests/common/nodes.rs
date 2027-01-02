@@ -361,7 +361,8 @@ enum Ends {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Hold {
     No,
-    Armed(String),
+    /// For a create in one of these directories.
+    Armed(Vec<String>),
     Held,
     LetGo(Fate),
 }
@@ -455,11 +456,16 @@ impl Line {
     /// Stop the next create of an object in `dir`, until [`Self::let_go`]. If one
     /// is held already, that is the one: nobody could let it go otherwise.
     pub fn hold(&self, dir: &str) {
+        self.hold_in(&[dir.to_string()]);
+    }
+
+    /// The same for several directories: the first create in any of them.
+    pub fn hold_in(&self, dirs: &[String]) {
         let hold = self.hold.lock().unwrap();
         let goes = |h: &mut Hold| matches!(h, Hold::LetGo(_));
         let mut hold = self.moved.wait_while(hold, goes).unwrap();
         if *hold != Hold::Held {
-            *hold = Hold::Armed(dir.to_string());
+            *hold = Hold::Armed(dirs.to_vec());
         }
     }
 
@@ -492,7 +498,7 @@ impl Line {
     fn wait_if_held(&self, key: &str) -> Option<Fate> {
         let mut hold = self.hold.lock().unwrap();
         match &*hold {
-            Hold::Armed(dir) if under(key, dir) => *hold = Hold::Held,
+            Hold::Armed(dirs) if dirs.iter().any(|d| under(key, d)) => *hold = Hold::Held,
             _ => return None,
         }
         loop {

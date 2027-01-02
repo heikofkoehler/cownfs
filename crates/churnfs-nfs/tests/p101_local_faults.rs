@@ -156,7 +156,8 @@ fn each_rule_is_found_when_it_is_off() {
     }
 }
 
-/// Where the bit falls is random: it has to be missed by some seeds.
+/// The seed says where the bit falls. Most places do no harm, or only in the file
+/// `id`, so this goes on until the rule is missed. None of the first 28 seeds does it.
 #[test]
 fn a_damaged_log_needs_a_new_id() {
     let pass = Act::Pass(SECOND);
@@ -170,17 +171,17 @@ fn a_damaged_log_needs_a_new_id() {
         Act::Flip,
         START,
     ];
-    let mut found = 0;
-    for seed in 1..=12 {
+    for seed in 25..=300 {
         with(seed, None, None, &steps).0.unwrap();
         if let Err(e) = with(seed, Some(Rule::NewId), None, &steps).0 {
-            let silent = e.contains("is lost without a word");
+            if e.contains("is lost without a word") {
+                return;
+            }
             // Without the file `id` the log does not know its ID, and that is said.
-            assert!(silent || e.contains("the volume cannot be opened"), "{e}");
-            found += u32::from(silent);
+            assert!(e.contains("the volume cannot be opened"), "{e}");
         }
     }
-    assert!(found > 0, "never missed");
+    panic!("never missed");
 }
 
 // -- test A: one earlier state -----------------------------------------------
@@ -303,6 +304,70 @@ fn a_barrier_with_records_behind_it() {
     order(1, &all(&[&begin, &again])).unwrap();
     order(1, &all(&[&begin, &[WRITE, CRASH, START]])).unwrap();
     order(1, &all(&[&begin, &[WRITE, CRASH, Act::TakeOver]])).unwrap();
+}
+
+/// A process that goes on after a slow commit, with changes at each moment of it.
+/// Random orders have these too rarely.
+#[test]
+fn a_slow_commit() {
+    let wait = Act::Pass(4 * SECOND);
+    let begin = [Act::Create, WRITE];
+    let soon = |hold| [Act::Commit, WRITE, hold, Act::CommitSoon];
+    let (manifest, data) = (soon(Act::Hold), soon(Act::HoldData));
+    let crash = [CRASH, START];
+    let later = [wait, WRITE, wait, WRITE];
+    let orders: [(&str, &[&[Act]]); 8] = [
+        (
+            "one frame has records that nobody waits for",
+            &[&[WRITE, UNSTABLE, UNSTABLE, WRITE], &crash],
+        ),
+        (
+            "a change while the manifest is under way",
+            &[&[Act::Hold, Act::CommitSoon, WRITE, ARRIVES, WRITE], &crash],
+        ),
+        (
+            "a commit that takes more than 10 s, and is lost",
+            &[
+                &manifest,
+                &later,
+                &[wait, WRITE, CRASH, LOST, Act::TakeOver],
+            ],
+        ),
+        (
+            "the changes since a commit are as old as they are",
+            &[
+                &manifest,
+                &later,
+                &[ARRIVES],
+                &later,
+                &[CRASH, Act::TakeOver],
+            ],
+        ),
+        (
+            "a change before the manifest is built",
+            &[&data, &[WRITE, ARRIVES, WRITE], &crash],
+        ),
+        (
+            "and then the mark is to be cleared",
+            &[&data, &[WRITE, Act::Unmark, ARRIVES], &crash],
+        ),
+        (
+            "the same with a takeover",
+            &[&data, &[WRITE, Act::Unmark, ARRIVES, CRASH, Act::TakeOver]],
+        ),
+        (
+            "old records are needed until their replay is stored",
+            &[
+                &[WRITE, CRASH, Act::Hold, START, Act::Pass(SECOND), WRITE],
+                &[CRASH, LOST, START],
+            ],
+        ),
+    ];
+    for (what, parts) in orders {
+        let (done, by_log) = with(1, None, None, &all(&[&begin, &all(parts)]));
+        done.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(by_log > 0, "{what}: the log has confirmed nothing");
+    }
 }
 
 #[test]

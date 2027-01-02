@@ -14,9 +14,11 @@
 //!
 //! # What a seed repeats
 //!
-//! Without a log of a node the same seed gives the same trace. With one the acts
-//! are the same, but the log writes in a thread of its own: which of its calls is
-//! the last one before a crash ([`At::Disk`]) is almost always the same.
+//! Without a log of a node the same seed gives the same trace. With one the log
+//! writes in a thread of its own. Which of its calls is the last one before a crash
+//! ([`At::Disk`]), or the one that fails ([`Act::DiskFails`]), and what of it was
+//! done by then, is almost always the same. If not, the steps after it may be others.
+//! IDs and times are others in each run: no step may depend on them.
 //!
 //! # What is not in here
 //!
@@ -167,6 +169,9 @@ pub enum Act {
     /// If nobody has the volume, it is the first one of the next owner. Does nothing
     /// if one is under way.
     Hold,
+    /// The same for the next upload of data or pages. A commit has chosen its changes
+    /// then, and its manifest is not built yet.
+    HoldData,
     /// That of a dead process first, then that of the owner, then that of a former
     /// one.
     LetGo(Fate),
@@ -706,6 +711,10 @@ impl Proc {
             until("end of the server", || s.thread.is_finished());
             s.thread.join().expect("the server");
             s.shared.slots.remove(&s.slot.uuid());
+            if clean.is_some() {
+                // The server does not wait for it, see `last_commit_limit`.
+                until("the last commit", || Arc::strong_count(&s.slot) == 1);
+            }
             Arc::downgrade(&s.volume)
         });
         if let Some(start) = clean {
@@ -760,8 +769,8 @@ pub struct Sim {
     fails: Option<(u64, Trouble)>,
     /// Something did not end, and may still run.
     hung: bool,
-    /// Hold the first manifest after the next opening.
-    hold_next: bool,
+    /// [`Act::Hold`] or [`Act::HoldData`] for the next owner.
+    hold_next: Option<Act>,
     /// The last crash happened in the operation, and not after it.
     fired: bool,
     held: Option<Held>,
@@ -810,7 +819,7 @@ impl Sim {
             counts: false,
             fails: None,
             hung: false,
-            hold_next: false,
+            hold_next: None,
             fired: false,
             held: None,
             step: 0,
@@ -890,7 +899,7 @@ impl Sim {
                 let mut procs = self.machines.iter().filter_map(|m| m.proc.as_ref());
                 self.held.is_some() || procs.any(held)
             }
-            Act::Hold | Act::Copy | Act::Pass(_) | Act::Heal | Act::GoOn => true,
+            Act::Hold | Act::HoldData | Act::Copy | Act::Pass(_) | Act::Heal | Act::GoOn => true,
             Act::Crash { .. } => p.is_some(),
             Act::Cut => p.is_some_and(|p| !p.is_cut()),
             Act::Move | Act::Stop | Act::Commit | Act::Snapshot | Act::DropSnapshot => {
@@ -906,6 +915,7 @@ impl Sim {
         let detail = self.trace.len();
         self.trace.push(format!("{} {act:?}", self.step));
         let done = self.take_arrived().and_then(|()| self.do_it(act));
+        let done = done.and_then(|()| self.wait_for_commits());
         if let Err(e) = done.and_then(|()| self.judge_store()) {
             self.trace[detail].push_str(" FAILED");
             return Err(format!("{e}\n  {}", self.last_steps()));
@@ -917,6 +927,24 @@ impl Sim {
         let from = self.trace.len().saturating_sub(30);
         let last = self.trace[from..].join("\n  ");
         format!("seed {}, step {}:\n  {last}", self.options.seed, self.step)
+    }
+
+    /// What a step has left to the threads of the servers is part of it, or the next
+    /// one would depend on their speed: a request that is repeated, and a commit that
+    /// a client has asked for although the log could answer it.
+    fn wait_for_commits(&self) -> Done {
+        for p in self.machines.iter().filter_map(|m| m.proc.as_ref()) {
+            let Some(s) = p.serving.as_ref() else {
+                continue;
+            };
+            let fs = s.slot.fs.read();
+            let coord = fs.map_err(|_| "a request crashed in a change")?.txg();
+            until("end of the commits", || {
+                let stays = p.line.is_held() || p.is_cut() || !s.volume.serving();
+                coord.rests() || stays || s.slot.commits_fail()
+            });
+        }
+        Ok(())
     }
 
     /// What may wait for the store, on a thread of its own. An error if it does not
@@ -1052,20 +1080,21 @@ impl Sim {
             Act::Flip => {
                 assert!(self.is_dead(), "it runs");
                 let m = &mut self.machines[self.owner];
-                let files = m.disk.names();
-                let written = |f: &String| {
-                    let content = m.disk.content(f).unwrap_or_default();
-                    let used = content.iter().enumerate().filter(|(_, b)| **b != 0);
-                    used.map(|(i, _)| i).collect::<Vec<_>>()
+                // The place must not depend on what was written: IDs and times are
+                // others in each run.
+                let written = |f: String| {
+                    let content = m.disk.content(&f)?;
+                    let used = content.iter().rposition(|b| *b != 0)? + 1;
+                    Some((f, used.next_multiple_of(4096).min(content.len())))
                 };
-                let mut files: Vec<_> = files.iter().map(|f| (f, written(f))).collect();
-                files.retain(|(_, used)| !used.is_empty());
+                let files: Vec<_> = m.disk.names().into_iter().filter_map(written).collect();
                 if !files.is_empty() {
                     let (file, used) = &files[self.rng.below(files.len() as u64) as usize];
-                    let at = used[self.rng.below(used.len() as u64) as usize];
+                    let at = self.rng.below(*used as u64) as usize;
                     m.disk.flip(file, at, 1 << self.rng.below(8));
                     m.damaged = true;
                     m.spoiled += 1;
+                    self.note(&format!("{file}: {at}"));
                 }
                 Ok(())
             }
@@ -1075,12 +1104,12 @@ impl Sim {
                 (m.boots, m.rebooted) = (m.boots + 1, true);
                 Ok(())
             }
-            Act::Hold if self.is_dead() => {
-                self.hold_next = true;
+            Act::Hold | Act::HoldData if self.is_dead() => {
+                self.hold_next = Some(act);
                 Ok(())
             }
-            Act::Hold => {
-                self.hold(self.owner);
+            Act::Hold | Act::HoldData => {
+                self.hold(self.owner, act);
                 Ok(())
             }
             Act::LetGo(fate) => self.let_go(fate),
@@ -1089,11 +1118,14 @@ impl Sim {
         }
     }
 
-    /// The next manifest of the process on machine `i` waits.
-    fn hold(&self, i: usize) {
+    /// The next manifest of the process on machine `i` waits, or its next data.
+    fn hold(&self, i: usize, what: Act) {
         let keys = VolumeKeys::new(ROOT, test_id(VOLUME)).unwrap();
         let p = self.machines[i].proc.as_ref().expect("it runs");
-        p.line.hold(&keys.manifest_dir());
+        match what {
+            Act::HoldData => p.line.hold_in(&keys.data_dirs()),
+            _ => p.line.hold(&keys.manifest_dir()),
+        }
     }
 
     /// Can a process that starts where the last one died prove that it is dead?
@@ -1275,8 +1307,8 @@ impl Sim {
         // A crash does not wait for anything, and a clean stop commits before.
         shared.drain_limit = Duration::from_millis(10);
         shared.last_commit_limit = Duration::ZERO;
-        if std::mem::take(&mut self.hold_next) {
-            self.hold(i);
+        if let Some(what) = self.hold_next.take() {
+            self.hold(i, what);
         }
         let p = self.machines[i].proc.as_mut().expect("it runs");
         self.start.prepare(&mut shared, &p.started);
@@ -1346,7 +1378,7 @@ impl Sim {
 
     /// Nobody has seen the volume, but it may have a new owner.
     fn dies_while_it_opens(&mut self, i: usize, power: bool, from: &From) -> Done {
-        (self.armed, self.fired, self.hold_next) = (None, true, false);
+        (self.armed, self.fired, self.hold_next) = (None, true, None);
         self.counts = false;
         self.note("(here)");
         self.kill(i, power);
@@ -1442,12 +1474,12 @@ impl Sim {
         else {
             return self.proc().line.hold_none();
         };
-        let line = &self.machines[i].proc.as_ref().expect("just seen").line;
-        line.let_go(fate);
-        match line.is_cut() {
-            true => Ok(()),
-            false => self.late_reply(i),
+        let p = self.machines[i].proc.as_ref().expect("just seen");
+        p.line.let_go(fate);
+        if p.is_cut() {
+            return Ok(());
         }
+        self.late_reply(i)
     }
 
     /// A confirmation that came since the last step is judged by the time and the
@@ -1486,6 +1518,8 @@ impl Sim {
         let Some(asked) = asked.filter(|_| !p.hangs()) else {
             return Ok(());
         };
+        let fs = p.serving().slot.fs.read();
+        let coord = fs.map_err(|_| "a request crashed in a change")?.txg();
         let (end, mut looks) = (Instant::now() + LIMIT, 0);
         let (client, reply) = loop {
             match asked.answer.recv_timeout(Duration::from_millis(1)) {
@@ -1493,6 +1527,8 @@ impl Sim {
                 Err(_) if p.line.is_held() => return Ok(()),
                 Err(_) if Instant::now() > end => return Err("no reply after the trouble".into()),
                 Err(_) if self.options.level == Level::S3 || p.is_cut() => {}
+                // A commit will answer.
+                Err(_) if !coord.rests() => looks = 0,
                 Err(_) if p.log_rests() && p.log_answers() == Some(false) => looks += 1,
                 Err(_) => {}
             }
@@ -1995,15 +2031,17 @@ impl Sim {
             return self.choose_request();
         }
         if asked || held {
-            return match self.rng.below(5) {
+            let time = Act::Pass(SECOND * (1 + self.rng.below(9) as u32));
+            return match self.rng.below(7) {
                 0 => Act::Crash {
                     power: self.rng.one_in(2),
                     at: At::Now,
                 },
                 1 if cut => Act::TakeOver,
                 1 => Act::Cut,
+                2 if held || hangs => time,
+                3 if held && proves && !asked => Act::Unmark,
                 _ if held => Act::LetGo(fate),
-                2 if hangs => Act::Pass(SECOND * (1 + self.rng.below(9) as u32)),
                 _ if hangs => Act::GoOn,
                 _ => Act::Heal,
             };
@@ -2031,7 +2069,8 @@ impl Sim {
             },
             7..=14 => self.choose_crash(fate),
             15..=17 => Act::Cut,
-            18..=20 => Act::Hold,
+            18..=19 => Act::Hold,
+            20 => Act::HoldData,
             21..=22 => Act::Move,
             23 => Act::Stop,
             24..=28 => Act::Commit,
