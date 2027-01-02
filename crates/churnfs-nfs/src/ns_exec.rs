@@ -46,8 +46,20 @@ pub struct ClusterView {
     change: AtomicU64,
     started_secs: u64,
     /// Client IDs of an earlier start that were told to look where their
-    /// volumes are, and whether they have asked for a place since then.
-    told: Mutex<HashMap<u64, bool>>,
+    /// volumes are.
+    told: Mutex<HashMap<u64, Told>>,
+}
+
+/// What a client ID of an earlier start has heard here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// To look for its volumes. It has asked for no place since then.
+    Look,
+    /// The same, and it has asked.
+    Asked,
+    /// That it is not known here. Linux asks a second time before it registers,
+    /// so the answer must stay the same.
+    Unknown,
 }
 
 /// Client IDs in [`ClusterView::told`]. If there are more, all are told again.
@@ -541,21 +553,21 @@ impl ClusterView {
     /// again until it has asked for no place since the last time.
     pub(super) fn sends_away(&self, clientid: u64) -> bool {
         let mut told = self.told.lock().unwrap();
-        if told.get(&clientid) == Some(&false) {
-            told.remove(&clientid);
+        if let Some(t) = told.get_mut(&clientid).filter(|t| **t != Told::Asked) {
+            *t = Told::Unknown;
             return false;
         }
         if told.len() >= MAX_TOLD {
             told.clear();
         }
-        told.insert(clientid, false);
+        told.insert(clientid, Told::Look);
         true
     }
 
     /// An unknown client got the place of a volume.
     pub(super) fn has_asked(&self, clientid: u64) {
-        if let Some(asked) = self.told.lock().unwrap().get_mut(&clientid) {
-            *asked = true;
+        if let Some(t) = self.told.lock().unwrap().get_mut(&clientid) {
+            *t = Told::Asked;
         }
     }
 }

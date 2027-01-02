@@ -225,7 +225,11 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     // There may be another volume. When it has asked for none, it hears that
     // it is not known here.
     assert_eq!(renew(&mut c, id), NFS4ERR_LEASE_MOVED);
-    assert_eq!(renew(&mut c, id), NFS4ERR_STALE_CLIENTID);
+    // Linux asks again at once before it registers, and for LEASE_MOVED there
+    // it would begin from the start every 5 s.
+    for _ in 0..3 {
+        assert_eq!(renew(&mut c, id), NFS4ERR_STALE_CLIENTID);
+    }
     let known = establish_client(&mut c, b"c");
     assert_eq!(renew(&mut c, known), NFS4_OK);
 
