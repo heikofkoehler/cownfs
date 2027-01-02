@@ -442,7 +442,7 @@ Two models try every order of the steps. object/liveness/model.rs has the sessio
 
 | Item | What | It says |
 |---|---|---|
-| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server. Call `judge_records(bucket)` after it, also there: without `only` it waits for the first `set_names` |
+| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server, and there `AcceptLoss::of_one` puts its uuid in the place of its name. Call `judge_records(bucket)` after it, also there |
 | 3.37 | `NodeLog::ready()` | The log, once it may confirm. Until then, or for ever, None: serve at `s3`. It can come after a volume was opened: attach the log then, as `attach_log_if_ready` in nfs/cluster.rs does |
 | 3.37 | `ObjectVolume::attach_log(fs, log)` | From now on each change gets a record, and the next commit that has one sets the mark. Also later, under the write lock |
 | 3.37 | `mark_holds()` | Each manifest that may be the newest has our mark. It says nothing about the lease: ask `serving()` too |
