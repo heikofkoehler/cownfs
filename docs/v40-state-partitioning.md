@@ -167,7 +167,9 @@ shards — the same answer as the data path.
   starts at a random number too. The server id comes from `--server-id`, else from a
   hash of `--node-id`, else it is random, as always with `--cluster`.
 - A process that gets state from another one (the log of §4.3, the WAL of §4.4, a
-  planned move) keeps the IDs in it and issues new ones of its own.
+  planned move) keeps the IDs in it and issues new ones of its own. After a move it
+  keeps the generations of state IDs **per volume**, the newest 16 of them: those of an
+  older one get `STALE_STATEID` or, from a client it knows, `EXPIRED`.
 
 An ID from a dead primary fails clean with `STALE_CLIENTID` or `STALE_STATEID`
 instead of aliasing a new holder's state. What a client sees is in
@@ -233,7 +235,11 @@ exists). Make it survivable:
 - **Bounded grace window** (RFC 7530 §8.4, built): after a start the server
   accepts reclaims of OPEN and LOCK for `--grace-period-secs` (default 90). New
   opens and locks get `NFS4ERR_GRACE` until then, and a reclaim after it gets
-  `NFS4ERR_NO_GRACE`.
+  `NFS4ERR_NO_GRACE`. Each volume has a period of its own, and only while it runs
+  ([state/grace.rs](../crates/churnfs-nfs/src/state/grace.rs)). The period is looked at
+  again under the lock of the file, so no reclaim can come after a new lock. What
+  follows from a move is in
+  [architecture.md](architecture.md#when-a-volume-changes-its-owner).
 - **Server-side shedding, not collapsing** (not built): when the reclaim queue
   exceeds a threshold, return `DELAY` rather than melting. Clients already back
   off on `DELAY`.
@@ -310,7 +316,7 @@ promotion of §4.3, and the drain in the third is not built.
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.8 to 4.10).
+[plan](plan.md) (items 4.8 and 4.9).
 
 ## 8. Open questions
 

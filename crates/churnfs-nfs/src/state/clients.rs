@@ -22,8 +22,14 @@ pub struct ClientRecord {
     pub(super) held: Held,
 }
 
-/// How long a client counts as alive. Records that share one live and end
-/// together. Nothing else is locked while this is.
+/// How long a client counts as alive. Nothing else is locked while this is.
+///
+/// Records that share one live and end together. A host has another client ID at
+/// each server, so after a move it may have two here: the one that came along
+/// with what it has open, and its own one of this server, which is the one that
+/// it renews. They share a lease if their verifier is the same, which a client
+/// makes up at each of its starts, and if one of them came by a move: two that
+/// registered here stay two.
 #[derive(Debug)]
 pub(super) struct Lease(Mutex<Instant>);
 
@@ -371,9 +377,37 @@ pub(super) struct Names {
     pub(super) by_name: HashMap<Vec<u8>, Known>,
     /// Client ID of each pending record -> name.
     pub(super) pending: HashMap<u64, Vec<u8>>,
+    /// The confirmed clients by verifier, whether they came by a move, and ID.
+    by_start: BTreeSet<([u8; 8], bool, u64)>,
 }
 
 impl Names {
+    /// Enters a confirmed client. Not with a verifier that says nothing: all
+    /// bits the same.
+    pub(super) fn add_start(&mut self, verifier: &[u8; 8], moved: bool, clientid: u64) {
+        self.by_start.remove(&(*verifier, !moved, clientid));
+        if ![[0; 8], [0xff; 8]].contains(verifier) {
+            self.by_start.insert((*verifier, moved, clientid));
+        }
+    }
+
+    /// A client with this verifier that came by a move, or that did not.
+    pub(super) fn same_start(&self, verifier: &[u8; 8], moved: bool) -> Option<u64> {
+        let of = |id| (*verifier, moved, id);
+        let mut found = self.by_start.range(of(0)..=of(u64::MAX));
+        found.next().map(|(.., id)| *id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_start(&self, verifier: &[u8; 8], moved: bool, clientid: u64) -> bool {
+        self.by_start.contains(&(*verifier, moved, clientid))
+    }
+
+    #[cfg(test)]
+    pub(super) fn starts(&self) -> usize {
+        self.by_start.len()
+    }
+
     /// Replaces the pending record of `name`.
     pub(super) fn set_pending(&mut self, name: Vec<u8>, new: Pending) {
         let known = self.by_name.entry(name.clone()).or_default();
@@ -399,7 +433,10 @@ impl Names {
 
     /// A confirmed client is gone. A pending record with its ID goes along:
     /// confirmed later, it would bring back an ID that was EXPIRED.
-    pub(super) fn remove_client(&mut self, clientid: u64, name: &[u8]) {
+    pub(super) fn remove_client(&mut self, clientid: u64, name: &[u8], verifier: [u8; 8]) {
+        for moved in [false, true] {
+            self.by_start.remove(&(verifier, moved, clientid));
+        }
         if let Some(known) = self.by_name.get_mut(name) {
             known.clients.retain(|id| *id != clientid);
         }
@@ -456,7 +493,7 @@ impl StateManager {
         let Some(c) = b.clients.remove(&clientid) else {
             return Held::default();
         };
-        names.remove_client(clientid, &c.name);
+        names.remove_client(clientid, &c.name, c.verifier);
         c.held
     }
 
@@ -490,6 +527,17 @@ impl StateManager {
     pub(super) fn has_state(b: &Bucket, clientid: u64) -> bool {
         let some = |c: &ClientRecord| !c.held.opens.is_empty() || !c.held.locks.is_empty();
         b.clients.get(&clientid).is_some_and(some)
+    }
+
+    /// The lease of a confirmed client. Called without a bucket locked.
+    pub(super) fn lease_of(&self, clientid: u64) -> Option<Arc<Lease>> {
+        let b = self.bucket(clientid);
+        b.clients.get(&clientid).map(|c| Arc::clone(&c.lease))
+    }
+
+    /// Whether this is a confirmed client here.
+    pub fn knows(&self, clientid: u64) -> bool {
+        self.bucket(clientid).clients.contains_key(&clientid)
     }
 
     pub(super) fn bucket(&self, clientid: u64) -> MutexGuard<'_, Bucket> {
@@ -693,6 +741,10 @@ impl StateManager {
             let known = names.by_name.entry(name.clone()).or_default();
             known.clients.insert(0, clientid);
         }
+        // What it has open may have come here before itself.
+        let other = names.same_start(&verifier, true);
+        let other = other.and_then(|id| self.lease_of(id));
+        names.add_start(&verifier, false, clientid);
         let mut b = self.bucket(clientid);
         // The same start of the client keeps what it holds.
         let (lease, held) = match b.clients.remove(&clientid) {
@@ -700,7 +752,11 @@ impl StateManager {
                 known.lease.renew(self.lease());
                 (known.lease, known.held)
             }
-            None => (Lease::new(self.lease()), Held::default()),
+            None => {
+                let lease = other.unwrap_or_else(|| Lease::new(self.lease()));
+                lease.renew(self.lease());
+                (lease, Held::default())
+            }
         };
         let client = ClientRecord {
             verifier,

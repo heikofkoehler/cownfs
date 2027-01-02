@@ -8,8 +8,9 @@ use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     base_lock_type, AttrMask, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
     FATTR4_TIME_ACCESS, FATTR4_TIME_MODIFY, GUARDED4, NFS4ERR_ACCESS, NFS4ERR_DENIED,
-    NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP, NFS4ERR_ROFS,
-    NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
+    NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP,
+    NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE_STATEID, OPEN4_CREATE, OP_CLOSE, OP_LOCK,
+    OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
 };
 use crate::perm;
 use crate::slot::FileKey;
@@ -91,7 +92,8 @@ impl Session {
             _ => NFS4ERR_SERVERFAULT,
         };
         let state = Arc::clone(&self.shared.state);
-        let may_open = || state.check_open(clientid, false).map_err(status);
+        let volume = self.slot().uuid();
+        let may_open = || state.check_open(clientid, &volume, false).map_err(status);
         if let Err(st) = may_open() {
             return OpResult::err(OP_OPEN, st);
         }
@@ -394,7 +396,7 @@ impl Session {
         };
         let state = Arc::clone(&self.shared.state);
         let opened = state
-            .check_open(clientid, true)
+            .check_open(clientid, &args.file.volume, true)
             .and_then(|()| state.reserve(step.as_ref(), args))
             .and_then(|open| open.confirm(step, answer.clone()));
         match opened {
@@ -402,6 +404,26 @@ impl Session {
             Err(NfsError::Status(s)) => OpResult::err(OP_OPEN, s),
             Err(_) => OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         }
+    }
+
+    /// The status for a state ID that an operation refused with `status`.
+    ///
+    /// STALE_STATEID tells a client that the server started again. What it does
+    /// then is for all volumes of the server, and at the end its ID of this
+    /// server is found to be good: so one that is known here is only told that
+    /// this open or lock is gone. In a cluster, where a volume can come from a
+    /// node that crashed, that happens without any start.
+    fn state_error(&self, status: u32, named: &StateId) -> u32 {
+        if status != NFS4ERR_STALE_STATEID {
+            return status;
+        }
+        let state = &self.shared.state;
+        let known = || self.client.is_some_and(|client| state.knows(client));
+        if self.shared.cluster.is_some() && known() {
+            return NFS4ERR_EXPIRED;
+        }
+        let volume = self.slot.as_ref().map(|slot| slot.uuid());
+        state.missing_state(volume.as_ref(), named)
     }
 
     pub(super) fn op_close(&mut self, begun: Begun<'_>, stateid: &StateId) -> OpResult {
@@ -417,7 +439,7 @@ impl Session {
                 w.opaque_fixed(&[0u8; 12]); // other = zeroes
                 OpResult::ok(OP_CLOSE, w.into_bytes())
             }
-            Err(NfsError::Status(s)) => OpResult::err(OP_CLOSE, s),
+            Err(NfsError::Status(s)) => OpResult::err(OP_CLOSE, self.state_error(s, stateid)),
             Err(_) => OpResult::err(OP_CLOSE, NFS4ERR_SERVERFAULT),
         }
     }
@@ -441,7 +463,9 @@ impl Session {
                 new_stateid.encode(&mut w);
                 OpResult::ok(OP_OPEN_DOWNGRADE, w.into_bytes())
             }
-            Err(NfsError::Status(s)) => OpResult::err(OP_OPEN_DOWNGRADE, s),
+            Err(NfsError::Status(s)) => {
+                OpResult::err(OP_OPEN_DOWNGRADE, self.state_error(s, stateid))
+            }
             Err(_) => OpResult::err(OP_OPEN_DOWNGRADE, NFS4ERR_SERVERFAULT),
         }
     }
@@ -500,7 +524,14 @@ impl Session {
                     body: w.into_bytes(),
                 }
             }
-            Err(NfsError::Status(s)) => OpResult::err(OP_LOCK, s),
+            Err(NfsError::Status(s)) => {
+                let named = if new_lock_owner {
+                    open_stateid
+                } else {
+                    lock_stateid
+                };
+                OpResult::err(OP_LOCK, self.state_error(s, named))
+            }
             Err(_) => OpResult::err(OP_LOCK, NFS4ERR_SERVERFAULT),
         }
     }
@@ -529,7 +560,7 @@ impl Session {
                 sid.encode(&mut w);
                 OpResult::ok(OP_LOCKU, w.into_bytes())
             }
-            Err(NfsError::Status(s)) => OpResult::err(OP_LOCKU, s),
+            Err(NfsError::Status(s)) => OpResult::err(OP_LOCKU, self.state_error(s, stateid)),
             Err(_) => OpResult::err(OP_LOCKU, NFS4ERR_SERVERFAULT),
         }
     }

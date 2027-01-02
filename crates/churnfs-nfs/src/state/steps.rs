@@ -367,7 +367,7 @@ impl StateManager {
                 Err(Answer::Open(o)) => o.0.id,
                 Err(answer) => panic!("{answer:?} for an OPEN"),
                 Ok(step) => {
-                    self.check_open(client, reclaim)?;
+                    self.check_open(client, &file.volume, reclaim)?;
                     let args = OpenArgs {
                         client,
                         owner: &owner,

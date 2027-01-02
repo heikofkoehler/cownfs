@@ -182,6 +182,13 @@ impl Opens {
         (open.told != Modes(0)).then_some((file, open.owner, open.seqid, open.told))
     }
 
+    /// The opens of a volume: client, number of the owner, and state ID.
+    pub(super) fn held_in(&self, volume: &[u8; 16]) -> Vec<(u64, u32, Other)> {
+        let files = self.files.part(volume);
+        let opens = of_volume(&files, volume);
+        opens.map(|(k, o)| (o.client, o.owner, k.other)).collect()
+    }
+
     /// Takes a state ID and its open, if it has one, out of both tables.
     /// Called with the bucket of its client locked.
     pub(super) fn forget(&self, other: &Other) {
@@ -252,20 +259,22 @@ pub struct Reserved<'a> {
 }
 
 impl StateManager {
-    /// Whether an OPEN of this client can succeed now: the client is known
-    /// and, for all but a reclaim, the grace period is over. The server asks
-    /// before it creates or truncates a file for an OPEN.
-    pub fn check_open(&self, clientid: u64, reclaim: bool) -> Result<(), NfsError> {
+    /// Whether an OPEN of this client in this volume can succeed now: the
+    /// client is known and, for all but a reclaim, the grace period is over. The
+    /// server asks before it creates or truncates a file for an OPEN.
+    pub fn check_open(
+        &self,
+        clientid: u64,
+        volume: &[u8; 16],
+        reclaim: bool,
+    ) -> Result<(), NfsError> {
         self.check_client(clientid)?;
-        self.check_grace(reclaim)
-    }
-
-    pub(super) fn check_grace(&self, reclaim: bool) -> Result<(), NfsError> {
-        match (reclaim, self.in_grace()) {
-            (true, false) => Err(NfsError::Status(NFS4ERR_NO_GRACE)),
-            (false, true) => Err(NfsError::Status(NFS4ERR_GRACE)),
-            _ => Ok(()),
-        }
+        let asks = if reclaim {
+            Asks::ReclaimOpen
+        } else {
+            Asks::New
+        };
+        self.check_grace(volume, asks)
     }
 
     /// Looks through the opens of a file: the one of this owner, and one that
@@ -319,9 +328,14 @@ impl StateManager {
             claim,
             ..
         } = args;
-        if claim != Claim::Created {
-            self.check_grace(claim == Claim::Previous)?;
-        }
+        let check_grace = || match claim {
+            Claim::Name => self.check_grace(&file.volume, Asks::New),
+            Claim::Previous => self.check_grace(&file.volume, Asks::ReclaimOpen),
+            Claim::Created => Ok(()),
+        };
+        check_grace()?;
+        #[cfg(test)]
+        self.graces.pause();
         let modes = Modes::of(args.access, args.deny);
         loop {
             let mut b = self.bucket(clientid);
@@ -330,6 +344,9 @@ impl StateManager {
                 return Err(NfsError::Status(NFS4ERR_EXPIRED));
             }
             let mut files = self.opens.files.part(&file.volume);
+            // Again: with the file locked, no reclaim comes after the first new
+            // open.
+            check_grace()?;
             let no = client.held.find(Kind::Open, args.owner);
             let (own, rival) = Self::meet(&files, file, clientid, no, modes);
             if let (Some(rival), true) = (rival, claim != Claim::Previous) {
@@ -418,7 +435,7 @@ impl StateManager {
         step: Option<&Step>,
         stateid: &StateId,
     ) -> Result<(MutexGuard<'_, Bucket>, MutexGuard<'_, Files>, Key), NfsError> {
-        let missing = || NfsError::Status(self.missing_state(stateid));
+        let missing = || NfsError::Status(self.missing_state(None, stateid));
         let other = stateid.other;
         let clientid = self.opens.client_of(&other).ok_or_else(missing)?;
         let b = self.bucket(clientid);
@@ -569,6 +586,45 @@ impl StateManager {
         };
         let files = self.opens.files.part(&file.volume);
         Some(f(client, files, Key::new(file, *other)))
+    }
+
+    /// The volume of an open is gone from here, and with it the open and its
+    /// locks. Its owner may go on in other volumes, with any number: it makes
+    /// the steps in this one elsewhere.
+    pub(super) fn drop_open_of(&self, clientid: u64, other: &Other) {
+        let drop_it = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key: Key| {
+            let Some(open) = files.remove(&key) else {
+                return;
+            };
+            let held = &mut client.held;
+            let owner = held.owner_mut(open.owner);
+            owner.loose = true;
+            let of_it = match &owner.last {
+                Last::Downgrade(id, ..) => id.other == key.other,
+                last => last.opened(&key.other),
+            };
+            if of_it {
+                owner.last = Last::Failed;
+            }
+            let _ = self.log_append(StateLogRecord::Close {
+                stateid: StateId {
+                    seqid: open.seqid,
+                    other: key.other,
+                },
+                seqid: owner.seqid,
+            });
+            self.drop_open(held, key.other, open, false);
+            drop(files);
+            self.free_locks_of(held, clientid, key.file(), key.other);
+        };
+        if self.with_open(other, drop_it).is_none() {
+            // Of a client that is gone, see `sweep`.
+            let b = self.bucket(clientid);
+            let client = b.clients.get(&clientid);
+            if client.is_none_or(|c| self.opens.named_in(&c.held, other).is_none()) {
+                self.opens.forget(other);
+            }
+        }
     }
 
     /// Find an open by stateid.

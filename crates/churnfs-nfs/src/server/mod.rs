@@ -34,7 +34,7 @@ use crate::nfs4::{
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
 use crate::slot::{FileKey, Slots, VolumeSlot};
-use crate::state::StateManager;
+use crate::state::{Ended, StateManager};
 use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
@@ -400,19 +400,45 @@ impl Shared {
         }
     }
 
-    /// Leave the grace period immediately (tests).
+    /// End the grace period of every volume served now (tests).
     pub fn exit_grace_period(&self) {
-        self.state.exit_grace_period();
+        for slot in self.slots.all() {
+            self.state.end_grace(&slot.uuid());
+        }
     }
 
-    /// Enter a grace period of custom length (tests).
+    /// Begin a grace period of this length for every volume served now.
     pub fn enter_grace_period_for(&self, d: std::time::Duration) {
-        self.state.enter_grace_period_for(d);
+        for slot in self.slots.all() {
+            self.state.begin_grace(&slot.uuid(), d, false, None);
+        }
     }
 
-    /// Enter the default (lease-length) grace period.
+    /// The same with the length of a lease.
     pub fn enter_grace_period(&self) {
-        self.state.enter_grace_period();
+        self.enter_grace_period_for(self.state.lease());
+    }
+
+    /// Begin the grace period of an object volume, before it is served.
+    /// `refuse_locks`: its takeover may have lost changes and no grace period is
+    /// complete since. Then locks are not given back, and the end of this one is
+    /// recorded in the volume.
+    pub fn begin_grace_of(
+        &self,
+        sink: &Arc<ObjectVolume>,
+        length: std::time::Duration,
+        refuse_locks: bool,
+    ) {
+        let weak = Arc::downgrade(sink);
+        let ended: Option<Ended> = refuse_locks.then(|| {
+            Box::new(move || {
+                if let Some(sink) = weak.upgrade() {
+                    sink.end_loss();
+                }
+            }) as Ended
+        });
+        let volume = sink.vol_id().0;
+        self.state.begin_grace(&volume, length, refuse_locks, ended);
     }
 
     /// Set the txg sync interval (milliseconds): the longest wait of a
@@ -582,6 +608,9 @@ struct Session {
     kept_out: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
+    /// The client that last registered, renewed its lease or opened a file on
+    /// this connection.
+    client: Option<u64>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
     /// Bytes that READ, READDIR and READLINK may still put into the reply to
@@ -650,6 +679,7 @@ impl Session {
             unsettled: None,
             kept_out: false,
             used: Vec::new(),
+            client: None,
             claim: None,
             room: Cell::new(usize::MAX),
         }

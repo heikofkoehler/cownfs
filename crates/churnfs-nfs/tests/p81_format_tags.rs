@@ -216,7 +216,15 @@ fn name_tags() {
 
 #[test]
 fn nfs_state_tags() {
-    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x06");
+    let moved = churnfs_nfs::state::VolumeState {
+        grace_due: true,
+        generations: vec![0x0102030405060708],
+        records: Vec::new(),
+    };
+    assert_eq!(
+        churnfs_nfs::cluster::encode_state(&moved),
+        b"CWST\x06\x01\x01\x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0"
+    );
     let wal = tmp("tags.wal");
     let (mut w, _) = churnfs_nfs::state_wal::StateWal::open(&wal).unwrap();
     w.write_header(1, 1).unwrap();

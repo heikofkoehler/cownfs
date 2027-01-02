@@ -228,7 +228,7 @@ a server alone under another root.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, where `<v>` is a name in the shared root or a uuid, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
-  period (about 2 s).
+  period (about 2 s), unless the one of the old owner was not over.
 - **Split**: `churnfs-mkfs --cluster s3://BUCKET/ROOT/NEW --split-from VOL --path DIR`
   copies `DIR` of the volume at `/VOL` into a new volume at `/NEW`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written

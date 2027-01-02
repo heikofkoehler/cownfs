@@ -1,9 +1,19 @@
 use super::*;
+use crate::nfs4::NFS4_OK;
+use std::time::Duration;
+
+mod volumes;
+
+/// The volume of [`key`].
+const VOL: [u8; 16] = [9; 16];
 
 fn key(ino: u64) -> FileKey {
-    FileKey::live([9; 16], ino)
+    FileKey::live(VOL, ino)
 }
-use std::time::Duration;
+
+fn begin_grace(sm: &StateManager, length: Duration) {
+    sm.begin_grace(&VOL, length, false, None);
+}
 
 /// Takes back an OPEN that made this open.
 fn forget(sm: &StateManager, id: &StateId) -> bool {
@@ -792,17 +802,22 @@ fn agrees_with_itself(sm: &StateManager) {
     let names = sm.names.lock().unwrap();
     let mut clients = 0;
     let (mut opens, mut closed, mut locks) = (0, 0, 0);
+    let mut by_start = 0;
     for (idx, bucket) in sm.buckets.iter().enumerate() {
         let b = bucket.lock().unwrap();
         for (id, c) in &b.clients {
             assert_eq!(StateManager::bucket_idx(*id), idx);
             assert!(names.by_name[&c.name].clients.contains(id));
+            let entered = [false, true].map(|moved| names.has_start(&c.verifier, moved, *id));
+            by_start += entered.iter().filter(|entered| **entered).count();
+            assert!(c.confirm.is_none() || !entered[1]);
             locks += c.held.locks.len();
             let (o, c) = sm.check_held(*id, &c.held);
             (opens, closed) = (opens + o, closed + c);
         }
         clients += b.clients.len();
     }
+    assert_eq!(names.starts(), by_start, "a verifier of nobody");
     assert_eq!(sm.opens.count(), (opens, opens + closed), "opens of nobody");
     assert_eq!(sm.locks.count(), (locks, locks), "locks of nobody");
     let (mut named, mut pending) = (0, 0);
@@ -1007,8 +1022,8 @@ fn confirmed_client(sm: &StateManager, name: &[u8]) -> u64 {
 #[test]
 fn grace_reclaim_open_accepted() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
-    assert!(sm.in_grace());
+    begin_grace(&sm, LEASE_DURATION);
+    assert!(sm.in_grace(&VOL));
     let cid = confirmed_client(&sm, b"c1");
     // Reclaim during grace: granted.
     let rec = sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, true).unwrap();
@@ -1019,7 +1034,7 @@ fn grace_reclaim_open_accepted() {
 #[test]
 fn grace_new_open_rejected() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid = confirmed_client(&sm, b"c1");
     let err = sm
         .open(1, cid, b"o".to_vec(), key(7), 3, 0, false)
@@ -1030,7 +1045,7 @@ fn grace_new_open_rejected() {
 #[test]
 fn no_grace_reclaim_open_rejected() {
     let sm = StateManager::new();
-    assert!(!sm.in_grace());
+    assert!(!sm.in_grace(&VOL));
     let cid = confirmed_client(&sm, b"c1");
     let err = sm
         .open(1, cid, b"o".to_vec(), key(7), 3, 0, true)
@@ -1041,11 +1056,11 @@ fn no_grace_reclaim_open_rejected() {
 #[test]
 fn grace_expiry_resumes_normal_opens() {
     let sm = StateManager::new();
-    sm.enter_grace_period_for(Duration::from_millis(50));
+    begin_grace(&sm, Duration::from_millis(50));
     let cid = confirmed_client(&sm, b"c1");
     assert!(sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).is_err());
     std::thread::sleep(Duration::from_millis(80));
-    assert!(!sm.in_grace());
+    assert!(!sm.in_grace(&VOL));
     // Grace over: normal open works, reclaim is rejected.
     sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).unwrap();
     let err = sm
@@ -1059,7 +1074,7 @@ fn grace_reclaim_skips_share_conflicts() {
     // Post-restart there is nothing to conflict with: two clients
     // reclaiming mutually conflicting opens both succeed.
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid1 = confirmed_client(&sm, b"c1");
     let cid2 = confirmed_client(&sm, b"c2");
     sm.open(1, cid1, b"o1".to_vec(), key(7), 2, 2, true)
@@ -1071,7 +1086,7 @@ fn grace_reclaim_skips_share_conflicts() {
 #[test]
 fn grace_lock_reclaim_rules() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid = confirmed_client(&sm, b"c1");
     let reclaim = |n, locker: Locker, offset| {
         let args = range(locker, key(7), 2, offset, 9);
@@ -1098,7 +1113,7 @@ fn grace_lock_reclaim_rules() {
     assert_eq!(more(7, 40), status(NFS4ERR_GRACE));
     let new = range(new_owner(&open, b"l2", 1), key(7), 2, 60, 9);
     assert_eq!(sm.lock_step(3, new), status(NFS4ERR_GRACE));
-    sm.exit_grace_period();
+    assert!(sm.end_grace(&VOL));
     let late = new_owner(&open, b"l3", 1);
     assert_eq!(reclaim(3, late, 80), status(NFS4ERR_NO_GRACE));
     let late = reclaim(7, Locker::Existing(&id), 80);
@@ -1420,13 +1435,13 @@ fn taking_an_open_back_does_not_search() {
     };
     let empty = cost(&sm);
     // Without the check for conflicts, which is not what this is about.
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     for i in 0..100_000u64 {
         let cid = clients[i as usize % clients.len()];
         let owner = i.to_be_bytes().to_vec();
         sm.open(1, cid, owner, key(i), 3, 0, true).unwrap();
     }
-    sm.exit_grace_period();
+    assert!(sm.end_grace(&VOL));
     let full = cost(&sm);
     let most = empty * 20 + Duration::from_micros(20);
     assert!(full <= most, "{empty:?} without others, {full:?} with");
@@ -3009,7 +3024,7 @@ fn a_lock_needs_the_open_mode() {
             let sm = StateManager::new();
             let cid = client(&sm, [1; 8], b"x".to_vec());
             if reclaim {
-                sm.enter_grace_period();
+                begin_grace(&sm, LEASE_DURATION);
             }
             let open = sm.open(1, cid, b"o".to_vec(), key(1), access, 0, reclaim);
             let open = open.unwrap().stateid;
@@ -3106,7 +3121,7 @@ fn a_lock_names_its_open() {
     assert!(sm.locks_of(&key(1).volume).is_empty());
     let gone = status(NFS4ERR_EXPIRED);
     assert_eq!(lock(5, cid, key(1), &open, false), gone);
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     assert_eq!(lock(5, cid, key(1), &open, true), gone);
     agrees_with_itself(&sm);
 }
@@ -3167,12 +3182,12 @@ fn a_repeated_lock_runs_again_elsewhere() {
     // it was refused in it.
     for n in [3, 4] {
         let next = replayed(&sm);
-        next.enter_grace_period();
+        begin_grace(&next, LEASE_DURATION);
         for _ in 0..3 {
             let refused = more(&next, 3, &b);
             assert_eq!(refused, status(NFS4ERR_GRACE));
         }
-        next.exit_grace_period();
+        assert!(next.end_grace(&VOL));
         assert_eq!(more(&next, n, &b).unwrap().seqid, c.seqid + 1);
         assert_eq!(more(&next, n + 1, &b), status(NFS4ERR_OLD_STATEID));
     }

@@ -486,9 +486,10 @@ fn main() {
         // One that handed the volume off is done, whether the request or a
         // retry in the background made the last commit.
         let fenced_slot = shared.slot();
-        let watched = owned.clone();
+        let (watched, state) = (owned.clone(), shared.state.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            state.end_grace_periods();
             if let Some((sink, lease)) = &watched {
                 if sink.handed_off() {
                     eprintln!("the volume was handed off; exiting");
@@ -579,10 +580,17 @@ fn main() {
     }
     // RFC 7530 §8.4: every (re)start enters the grace period so clients can
     // reclaim pre-restart state. 0 disables it (tests/development).
-    if grace_period_secs == 0 {
+    let grace = std::time::Duration::from_secs(grace_period_secs);
+    match &owned {
+        Some((sink, _)) => {
+            let loss = sink.loss().is_some_and(|l| l.open);
+            shared.begin_grace_of(sink, grace, loss);
+        }
+        None => shared.enter_grace_period_for(grace),
+    }
+    if grace.is_zero() {
         eprintln!("grace period disabled");
     } else {
-        shared.enter_grace_period_for(std::time::Duration::from_secs(grace_period_secs));
         eprintln!("grace period {grace_period_secs}s");
     }
     let shared = match ds_addr {

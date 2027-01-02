@@ -100,6 +100,14 @@ impl LayoutTable {
         before - self.layouts.len()
     }
 
+    /// The volume is not served here any more: its layouts go. Returns how many
+    /// there were.
+    pub fn drop_volume(&mut self, volume: &[u8; 16]) -> usize {
+        let before = self.layouts.len();
+        self.layouts.retain(|l| l.file.volume != *volume);
+        before - self.layouts.len()
+    }
+
     /// Recall all layouts for a file (e.g., before deletion/truncation).
     /// Returns the number recalled. The backchannel CB_LAYOUTRECALL
     /// delivery is future work; recalled layouts reject commits.

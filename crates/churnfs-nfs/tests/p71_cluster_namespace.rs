@@ -531,7 +531,13 @@ fn clients_reclaim_after_a_takeover() {
         status(&mut c, &|o| o.renew(old)),
         nfs4::NFS4ERR_STALE_CLIENTID
     );
-    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023); // STALE_STATEID
+    // STALE_STATEID says that the server started again. Node n2 did not, for a
+    // client that is known there: EXPIRED, and its other files go on.
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10011);
+    // Who registered on another connection is not known on this one.
+    drop(c);
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023);
     let new = establish_client(&mut c, b"c");
     assert_eq!(
         status(&mut c, &|o| o.open_reclaim(new, b"o", 3)),

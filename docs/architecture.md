@@ -118,7 +118,8 @@ does not run twice: a repeated RENAME would fail although the first one worked.
 
 An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NFS
 server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
-is new for each start of the server and each time it takes a volume over. A client
+is new for each start of the server and each time it takes a volume over, for each volume
+its own. A client
 that sees another number sends its uncommitted writes again.
 
 **Clients after a restart.** The server hands out client IDs and state IDs for
@@ -130,9 +131,11 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
+| is a state ID that this node does not know, from a client that it does know (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
-earlier one and they stay valid.
+earlier one and they stay valid. After a move that holds for the volume that
+moved: IDs of the same server in another volume are unknown.
 
 A client registers in two steps, SETCLIENTID and SETCLIENTID_CONFIRM. The first
 changes nothing for a client that is already registered: its opens and locks go only
@@ -880,6 +883,32 @@ logs an error again only if it is another one.
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
+### When a volume changes its owner
+
+Opens and locks belong to one volume, and so does its **grace period**, the time in
+which clients may reclaim them and nobody gets new ones. Other volumes of the node
+do not notice it. An open volume that is not in its grace period costs nothing for it.
+
+| How the volume came | What the new owner knows | Grace period |
+|---|---|---|
+| Planned move, the grace period was over | Every open and lock, with its IDs | None |
+| Planned move inside the grace period | What was there or reclaimed so far | A full one: others may not have reclaimed yet |
+| Planned move, but the state is missing, damaged or of another version | Nothing | A full one |
+| Crash, or a clean stop of the node | Nothing | A full one |
+
+- **After a takeover that may have lost changes**, opens are given back and locks are
+  refused with `NFS4ERR_RECLAIM_BAD`, until one grace period has passed completely. The
+  next commit then says so in the manifest. A move or a stop before that leaves it to
+  the next owner. [Why](local-log-design.md#5-failover).
+- **The old owner forgets the volume**: its opens, locks and layouts, not its clients,
+  which may use other volumes there.
+- **A client has another ID at each node.** One that the new owner already knows keeps
+  that one and the one that came with the volume. They share one lease, so either of them keeps
+  the state of both alive. The node takes two IDs for one client only if both
+  were registered with the same verifier, which stands for one start of the client, and
+  at least one came with a move.
+- If the store does not answer while it runs, the grace period gets longer, as leases do.
+
 ### Timing
 
 | What | Default | Flag |
@@ -956,6 +985,8 @@ objects or only after some time: it runs once, at the start.
   one host that change places can hang that host, and how long the state that
   was handed over lives is open ([what is left](plan-items.md#what-411a-changes)).
   A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
+- A client that the new owner knows, but that had a file open in a volume of a node that
+  crashed, cannot reclaim that file: its state ID is `EXPIRED` ([item 4.13](plan-items.md#413-volume-slots-2-of-2-serve-several-m)).
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes

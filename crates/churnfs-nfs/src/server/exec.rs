@@ -356,10 +356,7 @@ impl Session {
         match verdict {
             Verdict::Send(None) => {}
             Verdict::Send(Some(status)) => what.cut(status, out),
-            Verdict::Delay => {
-                what.refuse();
-                self.refused = true;
-            }
+            Verdict::Delay => self.refused = true,
             _ => self.close = true,
         }
     }
@@ -607,7 +604,7 @@ impl Session {
                 if !self.writable() && writes {
                     return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
                 }
-                self.op_open(
+                let res = self.op_open(
                     begun,
                     *clientid,
                     owner,
@@ -619,7 +616,11 @@ impl Session {
                     createverf,
                     *claim_type,
                     filename,
-                )
+                );
+                if res.status == NFS4_OK {
+                    self.client = Some(*clientid);
+                }
+                res
             }
             Op::Create {
                 ftype,
@@ -906,14 +907,20 @@ impl Session {
     fn op_setclientid_confirm(&mut self, clientid: u64, verifier: [u8; 8]) -> OpResult {
         let state = &self.shared.state;
         match state.confirm(clientid, verifier, self.cred.uid) {
-            Ok(()) => OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new()),
+            Ok(()) => {
+                self.client = Some(clientid);
+                OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new())
+            }
             Err(status) => OpResult::err(OP_SETCLIENTID_CONFIRM, status),
         }
     }
 
     fn op_renew(&mut self, clientid: u64) -> OpResult {
         match self.shared.state.renew(clientid) {
-            Ok(()) => OpResult::ok(OP_RENEW, Vec::new()),
+            Ok(()) => {
+                self.client = Some(clientid);
+                OpResult::ok(OP_RENEW, Vec::new())
+            }
             Err(status) => OpResult::err(OP_RENEW, status),
         }
     }

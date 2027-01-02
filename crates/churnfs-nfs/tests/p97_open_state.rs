@@ -416,9 +416,9 @@ fn after_an_error_both_numbers_are_good() {
             },
         ),
         ("OPEN in the grace period", NFS4ERR_GRACE, |r, o, n, _| {
-            r.srv.shared.state.enter_grace_period();
+            r.srv.shared.enter_grace_period();
             let status = plain(r, o, n, "b");
-            r.srv.shared.state.exit_grace_period();
+            r.srv.shared.exit_grace_period();
             status
         }),
         ("CLOSE of an old ID", NFS4ERR_OLD_STATEID, |r, _, n, s| {
@@ -647,7 +647,7 @@ fn reclaimed_ranges_count_after_the_grace_period() {
     let (id, uuid) = (r.ida, r.srv.uuid);
     let other = establish_client(&mut r.c, b"other");
     let state = std::sync::Arc::clone(&r.srv.shared.state);
-    state.enter_grace_period_for(std::time::Duration::from_secs(3600));
+    (r.srv.shared).enter_grace_period_for(std::time::Duration::from_secs(3600));
     let (_, reply) = r.call(|o| {
         o.putrootfh();
         o.lookup(b"a");
@@ -668,7 +668,7 @@ fn reclaimed_ranges_count_after_the_grace_period() {
     }));
     let second = second.unwrap();
     assert_eq!(r.lock_more(2, &second, WRITE_LT, 40), Err(NFS4ERR_GRACE));
-    state.exit_grace_period();
+    r.srv.shared.exit_grace_period();
     let theirs = r.open(other, "o", 1, BOTH, "a").unwrap();
     for (n, at, free) in [(2, 9, false), (3, 12, true), (4, 29, false), (5, 30, true)] {
         let got = r.lock_new(n, other, "a", &theirs, WRITE_LT, at, "l");

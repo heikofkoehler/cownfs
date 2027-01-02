@@ -8,11 +8,13 @@
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
 //! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
-//! what is inside the `Fs`. Nobody locks the `fs` of two slots.
+//! what is inside the `Fs`. Nobody locks the `fs` of two slots. A planned move
+//! waits for [`VolumeSlot::settling`] with `fs` locked, and takes that for a
+//! moment only.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
@@ -62,6 +64,8 @@ pub struct VolumeSlot {
     commit: Mutex<CommitTry>,
     /// See [`Self::large_change`].
     pub(crate) large: Mutex<()>,
+    /// See [`Self::settling`].
+    settling: RwLock<()>,
 }
 
 /// A commit that takes longer than this is taken for an outage, although no
@@ -100,6 +104,7 @@ impl VolumeSlot {
             txg_interval_ms,
             commit: Mutex::default(),
             large: Mutex::default(),
+            settling: RwLock::default(),
         }
     }
 
@@ -107,6 +112,24 @@ impl VolumeSlot {
     /// volume has them in memory. Never ask for this with the lock of `fs`.
     pub(crate) fn large_change(&self) -> MutexGuard<'_, ()> {
         self.large.lock().unwrap()
+    }
+
+    /// Hold this from the moment when it is known whether the commit of an OPEN
+    /// has failed until its open is taken back. Whoever holds it waits neither
+    /// for `fs` nor for a commit.
+    pub(crate) fn settling(&self) -> RwLockReadGuard<'_, ()> {
+        self.settling.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settling(&self) -> bool {
+        self.settling.try_write().is_err()
+    }
+
+    /// Returns once no open is about to be taken back. From then on none will
+    /// be, if all commits are made and the lock on `fs` keeps others out.
+    pub(crate) fn wait_settled(&self) {
+        drop(self.settling.write());
     }
 
     pub fn uuid(&self) -> [u8; 16] {

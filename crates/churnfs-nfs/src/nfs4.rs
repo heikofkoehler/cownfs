@@ -51,6 +51,7 @@ pub const NFS4ERR_STALE_CLIENTID: u32 = 10022;
 pub const NFS4ERR_STALE_STATEID: u32 = 10023;
 pub const NFS4ERR_GRACE: u32 = 10013;
 pub const NFS4ERR_NO_GRACE: u32 = 10033;
+pub const NFS4ERR_RECLAIM_BAD: u32 = 10034;
 pub const NFS4ERR_OP_ILLEGAL: u32 = 10044;
 // NFSv4.1 session errors (RFC 5661 §18).
 pub const NFS4ERR_BADSESSION: u32 = 10052;
