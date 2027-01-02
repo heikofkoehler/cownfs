@@ -3,7 +3,8 @@
 //! reachable block against the active bitmap area (exit 1 on any error, 2 on
 //! a wrong argument).
 //!
-//! Given `s3://bucket/[root/]volume`, checks an object volume instead:
+//! Given `s3://bucket/[root/]volume`, checks an object volume instead (by its
+//! name or its uuid; with `--cluster` the name is that of a junction):
 //! the newest manifest (or `--generation N`), its trees, and its table of
 //! live blocks. It takes no ownership and writes nothing. Exit 3 means that
 //! the volume changed too fast to be checked.
@@ -17,12 +18,13 @@ use std::time::Duration;
 
 use churnfs_core::block::FileDevice;
 use churnfs_core::superblock;
+use churnfs_object::{names, Bucket, VolumeId, VolumeKeys, VolumeUri};
 
 fn hex_uuid(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-const USAGE: &str = "usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] [--orphans | --delete-orphans [--delay-secs 60]] s3://BUCKET/[ROOT/]VOLUME";
+const USAGE: &str = "usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] [--orphans | --delete-orphans [--delay-secs 60]] [--cluster] s3://BUCKET/[ROOT/]VOLUME";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -31,6 +33,7 @@ fn main() {
         return;
     }
     let mut reclaim = false;
+    let mut cluster = false;
     let mut image = None;
     let mut generation = None;
     let mut orphans = Orphans::Count;
@@ -39,6 +42,8 @@ fn main() {
     while let Some(a) = it.next() {
         if a == "--reclaim" {
             reclaim = true;
+        } else if a == "--cluster" {
+            cluster = true;
         } else if a == "--generation" {
             generation = it.next().and_then(|g| g.parse::<u64>().ok());
             if generation.is_none() {
@@ -77,16 +82,20 @@ fn main() {
         eprintln!("--delete-orphans works on the newest generation only");
         std::process::exit(2);
     }
-    if churnfs_object::VolumeUri::is_volume_uri(&image) {
+    if VolumeUri::is_volume_uri(&image) {
         if reclaim {
             eprintln!("--reclaim is not supported for object volumes");
             std::process::exit(2);
         }
         let delay = Duration::from_secs(delay_secs.unwrap_or(60));
-        std::process::exit(check_volume(&image, generation, orphans, delay));
+        std::process::exit(check_volume(&image, cluster, generation, orphans, delay));
     }
     if orphans != Orphans::Count {
         eprintln!("--orphans and --delete-orphans are for object volumes; see --reclaim");
+        std::process::exit(2);
+    }
+    if cluster {
+        eprintln!("--cluster needs an s3:// volume");
         std::process::exit(2);
     }
     let path = PathBuf::from(&image);
@@ -195,8 +204,14 @@ const STARTS_OVER: usize = 3;
 const OVERTAKEN: i32 = 3;
 
 /// Check an object volume; returns the exit code.
-fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Duration) -> i32 {
-    let parsed = match churnfs_object::VolumeUri::parse(uri) {
+fn check_volume(
+    uri: &str,
+    cluster: bool,
+    generation: Option<u64>,
+    orphans: Orphans,
+    delay: Duration,
+) -> i32 {
+    let parsed = match VolumeUri::parse(uri) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("{e}");
@@ -210,22 +225,39 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
             return 1;
         }
     };
-    check_in_bucket(bucket, &parsed, generation, orphans, delay)
+    let volume = match find(&bucket, &parsed, cluster) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("OPEN FAILED: {e}");
+            return 1;
+        }
+    };
+    println!("volume: {parsed} is {volume}");
+    let keys = VolumeKeys::new(&parsed.root, volume).expect("parsed");
+    check_in_bucket(bucket, &parsed.root, &keys, generation, orphans, delay)
+}
+
+/// The volume that the caller means.
+fn find(bucket: &Arc<dyn Bucket>, uri: &VolumeUri, cluster: bool) -> std::io::Result<VolumeId> {
+    match cluster {
+        true => names::resolve_junction(bucket, &uri.root, &uri.volume),
+        false => names::resolve(bucket.as_ref(), &uri.root, &uri.volume),
+    }
 }
 
 fn check_in_bucket(
-    bucket: Arc<dyn churnfs_object::Bucket>,
-    parsed: &churnfs_object::VolumeUri,
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    keys: &VolumeKeys,
     generation: Option<u64>,
     orphans: Orphans,
     delay: Duration,
 ) -> i32 {
-    let keys = churnfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
-    let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), &keys);
+    let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
     let mut healthy = false;
     for turn in 0..=STARTS_OVER {
         let mut out = Vec::new();
-        let checked = check_generation(&bucket, parsed, &keys, generation, orphans, &mut out);
+        let checked = check_generation(&bucket, root, keys, generation, orphans, &mut out);
         healthy = checked.is_ok();
         let overtaken = || match checked {
             Ok(()) | Err(None) => false,
@@ -259,7 +291,7 @@ fn check_in_bucket(
             return 1;
         }
         let report = |key: &str| println!("deleting {key}");
-        match churnfs_object::gc::delete_orphans(&bucket, &log, &keys, delay, report) {
+        match churnfs_object::gc::delete_orphans(&bucket, &log, keys, delay, report) {
             Ok(n) => println!("deleted {n} orphans"),
             Err(e) => {
                 println!("DELETING ORPHANS FAILED: {e}");
@@ -273,25 +305,21 @@ fn check_in_bucket(
 /// Check one generation of a volume. `out` gets the report. An error names
 /// the generation, if it could be read.
 fn check_generation(
-    bucket: &Arc<dyn churnfs_object::Bucket>,
-    parsed: &churnfs_object::VolumeUri,
-    keys: &churnfs_object::VolumeKeys,
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    keys: &VolumeKeys,
     generation: Option<u64>,
     orphans: Orphans,
     out: &mut Vec<String>,
 ) -> Result<(), Option<u64>> {
-    let (fs, m) = match churnfs_object::open_volume_read_only(
-        bucket.clone(),
-        &parsed.root,
-        &parsed.volume,
-        generation,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            out.push(format!("OPEN FAILED: {e}"));
-            return Err(None);
-        }
-    };
+    let (fs, m) =
+        match churnfs_object::open_volume_read_only(bucket.clone(), root, keys.id(), generation) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push(format!("OPEN FAILED: {e}"));
+                return Err(None);
+            }
+        };
     let sums = m.table.segment_sums();
     out.push(format!(
         "manifest: generation={} epoch={} owner={} uuid={} next_block={} blocks_in_use={} logical_size={} segments_live={}",
@@ -374,10 +402,7 @@ fn check_generation(
 }
 
 /// Walk the retained manifests of a volume.
-fn check_log(
-    bucket: &Arc<dyn churnfs_object::Bucket>,
-    keys: &churnfs_object::VolumeKeys,
-) -> Result<String, String> {
+fn check_log(bucket: &Arc<dyn Bucket>, keys: &VolumeKeys) -> Result<String, String> {
     let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
     let gens = log.generations(0).map_err(|e| e.to_string())?;
     let (Some(&first), Some(&last)) = (gens.first(), gens.last()) else {
@@ -418,15 +443,14 @@ fn check_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use churnfs_object::keys::test_id;
     use std::io;
     use std::sync::Mutex;
 
     use churnfs_core::engine::{Fs, ROOT_INO};
     use churnfs_object::manifest::{LogMark, Loss, Manifest};
     use churnfs_object::segtable::{Change, Entry, Live, Location, TableRoot};
-    use churnfs_object::{
-        create_volume, Bucket, ManifestLog, MemObjectStore, VolumeKeys, VolumeUri,
-    };
+    use churnfs_object::{create_volume, ManifestLog, MemObjectStore};
 
     /// The store of a volume whose owner commits whenever somebody lists the
     /// segments. The first `failures` of these listings fail.
@@ -460,14 +484,14 @@ mod tests {
 
     fn check(busy: bool, failures: usize, orphans: Orphans) -> i32 {
         let store = Arc::new(MemObjectStore::new());
-        let (fs, _sink) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (fs, _sink) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         let bucket = Arc::new(Busy {
             store,
             owner: Mutex::new(busy.then_some(fs)),
             failures: Mutex::new(failures),
         });
-        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
-        check_in_bucket(bucket, &uri, None, orphans, Duration::ZERO)
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+        check_in_bucket(bucket, "r", &keys, None, orphans, Duration::ZERO)
     }
 
     #[test]
@@ -484,13 +508,12 @@ mod tests {
     #[test]
     fn the_log_and_a_loss_are_shown() {
         let store = Arc::new(MemObjectStore::new());
-        drop(create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap());
-        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+        drop(create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap());
         let bucket: Arc<dyn Bucket> = store.clone();
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let report = || {
             let mut out = Vec::new();
-            let r = check_generation(&bucket, &uri, &keys, None, Orphans::Count, &mut out);
+            let r = check_generation(&bucket, "r", &keys, None, Orphans::Count, &mut out);
             (r, out.join("\n"))
         };
         let log = ManifestLog::in_bucket(bucket.clone(), &keys);
@@ -566,19 +589,18 @@ mod tests {
     #[test]
     fn packs_are_checked() {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         for name in [b"a", b"b"] {
             let f = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
             fs.write(f, 0, &[1; 4096]).unwrap();
             fs.debug_close_segment();
         }
         fs.commit().unwrap();
-        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
         let bucket: Arc<dyn Bucket> = store.clone();
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let report = || {
             let mut out = Vec::new();
-            let r = check_generation(&bucket, &uri, &keys, None, Orphans::Count, &mut out);
+            let r = check_generation(&bucket, "r", &keys, None, Orphans::Count, &mut out);
             (r, out.join("\n"))
         };
         let (r, out) = report();
@@ -623,5 +645,84 @@ mod tests {
         assert_eq!(r, Err(Some(next.generation)), "{out}");
         let wrong = "WRONG PACK: packs 0 and 1 are the same object";
         assert!(out.contains(wrong), "{out}");
+    }
+
+    /// One commit that makes files and deletes them leaves segments in the table
+    /// that were never stored.
+    #[test]
+    fn files_that_one_commit_made_and_deleted_are_no_damage() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, _sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
+        let name = |i| format!("f{i}");
+        for i in 0..5000 {
+            let f = fs.create(ROOT_INO, name(i).as_bytes(), 0o644, 0, 0);
+            fs.write(f.unwrap(), 0, &[1; 4096]).unwrap();
+        }
+        (0..5000).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
+        fs.commit().unwrap();
+        drop(fs);
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+        let status = check_in_bucket(store, "r", &keys, None, Orphans::Count, Duration::ZERO);
+        assert_eq!(status, 0);
+    }
+
+    /// A name, a junction and the uuid lead to the same volume, and none of
+    /// them is looked for in the place of another.
+    #[test]
+    fn a_volume_is_found_by_all_that_lead_to_it() {
+        let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (a, b) = (test_id("va"), test_id("vb"));
+        for id in [a, b] {
+            create_volume(bucket.clone(), "r", id, "n", 1 << 20).unwrap();
+        }
+        names::claim(bucket.as_ref(), "r", "one", a).unwrap();
+        let ns = churnfs_object::namespace::NamespaceLog::new(bucket.clone(), "r").unwrap();
+        ns.add(&bucket, "r", "two", b).unwrap();
+        let find = |volume: &str, cluster| {
+            let uri = VolumeUri::parse(&format!("s3://b/r/{volume}")).unwrap();
+            super::find(&bucket, &uri, cluster).map_err(|e| e.to_string())
+        };
+        assert_eq!(find("one", false), Ok(a));
+        assert_eq!(find("two", true), Ok(b));
+        for cluster in [false, true] {
+            assert_eq!(find(&a.to_string(), cluster), Ok(a));
+        }
+        let e = find("two", false).unwrap_err();
+        assert!(e.contains("give --cluster or its uuid"), "{e}");
+        let e = find("one", true).unwrap_err();
+        assert!(e.contains("no junction /one"), "{e}");
+    }
+
+    /// The newest manifest is fine, an older one is a copy of that of another
+    /// volume.
+    #[test]
+    fn a_manifest_of_another_volume_is_damage() {
+        let store = Arc::new(MemObjectStore::new());
+        let bucket: Arc<dyn Bucket> = store.clone();
+        let logs = ["v", "w"].map(|v| {
+            let (mut fs, sink) =
+                create_volume(store.clone(), "r", test_id(v), "n", 1 << 20).unwrap();
+            fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+            fs.commit().unwrap();
+            let newest = sink.last_manifest().generation;
+            let keys = VolumeKeys::new("r", test_id(v)).unwrap();
+            (keys, newest - 1)
+        });
+        let (keys, gen) = &logs[0];
+        let check = || {
+            let mut out = Vec::new();
+            let r = check_generation(&bucket, "r", keys, None, Orphans::Count, &mut out);
+            (r.is_ok(), out.join("\n"))
+        };
+        assert!(check().0);
+        let other = store.get(&logs[1].0.manifest(logs[1].1)).unwrap().unwrap();
+        store.put(&keys.manifest(*gen), other).unwrap();
+        let (healthy, out) = check();
+        assert!(!healthy && out.contains("MANIFEST LOG BROKEN"), "{out}");
+        assert!(
+            out.contains(&format!("is of volume {}", test_id("w"))),
+            "{out}"
+        );
     }
 }

@@ -224,7 +224,7 @@ fn render_losses(shared: &Shared, out: &mut String) {
     if let Some(why) = lease.log_not_used() {
         out.push_str(&format!("log_not_used {why}\n"));
     }
-    let holders = lease.holders();
+    let holders: Vec<String> = lease.holders().iter().map(|v| v.to_string()).collect();
     if !holders.is_empty() {
         out.push_str(&format!("log_oldest_segment {}\n", holders.join(" ")));
     }

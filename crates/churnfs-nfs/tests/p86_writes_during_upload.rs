@@ -22,6 +22,7 @@ use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_nfs::snapshot_sched::SnapshotPolicy;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, GcPolicy,
@@ -34,11 +35,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const SEGMENT: &str = "/seg/";
 const MANIFEST: &str = "/manifest/";
 
+/// Is `key` of this kind? Segments are also in packs.
+fn is_of(key: &str, part: &str) -> bool {
+    key.contains(part) || (part == SEGMENT && key.contains("/pack/"))
+}
+
 // -- a store with a gate ----------------------------------------------------
 
 #[derive(Default)]
 struct Gate {
-    /// Creates whose key contains this wait.
+    /// Creates of this kind wait, see [`is_of`].
     closed: Option<&'static str>,
     /// Waiting creates that may still go, and whether they succeed.
     passes: Vec<bool>,
@@ -86,7 +92,7 @@ impl GatedStore {
 
     fn creates(&self, part: &str) -> Vec<(String, Vec<u8>)> {
         let g = self.gate.lock().unwrap();
-        let hits = g.creates.iter().filter(|(k, _)| k.contains(part));
+        let hits = g.creates.iter().filter(|(k, _)| is_of(k, part));
         hits.cloned().collect()
     }
 }
@@ -110,13 +116,13 @@ impl Bucket for GatedStore {
         std::thread::sleep(Duration::from_millis(self.delay.load(SeqCst)));
         let mut g = self.gate.lock().unwrap();
         let mut ok = true;
-        if g.closed.is_some_and(|part| key.contains(part)) {
+        if g.closed.is_some_and(|part| is_of(key, part)) {
             g.waiting += 1;
             self.changed.notify_all();
             g = self
                 .changed
                 .wait_while(g, |g| {
-                    g.closed.is_some_and(|part| key.contains(part)) && g.passes.is_empty()
+                    g.closed.is_some_and(|part| is_of(key, part)) && g.passes.is_empty()
                 })
                 .unwrap();
             ok = g.passes.pop().unwrap_or(true);
@@ -150,7 +156,7 @@ impl Rig {
     fn new(n: usize) -> Rig {
         let store = Arc::new(GatedStore::default());
         let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-        let (mut fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 18).unwrap();
         // No commits but those the test causes, and no compaction: its
         // copies would stand at the gate for segments.
         sink.set_gc_policy(GcPolicy {
@@ -192,7 +198,7 @@ impl Rig {
     /// The volume at `gen` (None: the newest), as a crash would leave it.
     fn stored(&self, gen: Option<u64>) -> Fs {
         let bucket = Arc::clone(&self.store) as Arc<dyn Bucket>;
-        let (fs, _) = open_volume_read_only(bucket, "r", "v", gen).unwrap();
+        let (fs, _) = open_volume_read_only(bucket, "r", test_id("v"), gen).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -594,9 +600,9 @@ fn fenced_during_an_upload(part: &'static str) {
         copy.put(&k, r.store.inner.get(&k).unwrap().unwrap())
             .unwrap();
     }
-    let (other, sink) = open_volume(Arc::new(copy), "r", "v", "n2").unwrap();
+    let (other, sink) = open_volume(Arc::new(copy), "r", test_id("v"), "n2").unwrap();
     let taken = sink.last_manifest();
-    let key = format!("r/vol/v/manifest/{:020}", taken.generation);
+    let key = format!("r/vol/{}/manifest/{:020}", test_id("v"), taken.generation);
     r.store.inner.put_create(&key, taken.encode()).unwrap();
     drop(other);
 
@@ -688,7 +694,13 @@ fn direct_commit_during_an_upload() {
 /// Write file after file and COMMIT each one until `stop`, or until the
 /// server says no. It closes the connection for an OPEN that comes too late to
 /// move with the volume. Returns the acknowledged ones.
-fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) -> Vec<String> {
+fn write_until(
+    addr: SocketAddr,
+    uuid: [u8; 16],
+    who: usize,
+    stop: &AtomicBool,
+    written: &AtomicU64,
+) -> Vec<String> {
     let mut c = NfsClient::connect(&addr);
     let clientid = common::establish_client(&mut c, format!("w{who}").as_bytes());
     let mut acknowledged = Vec::new();
@@ -713,6 +725,7 @@ fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) 
             break;
         }
         acknowledged.push(name);
+        written.fetch_add(1, SeqCst);
         if i % 3 == 2 {
             let old = acknowledged.remove(random(acknowledged.len() as u64) as usize);
             let mut ops = Ops::new();
@@ -772,7 +785,7 @@ fn uploads_race_with_direct_commits_and_snapshots() {
         let writers: Vec<_> = (0..WRITERS)
             .map(|w| {
                 let (addr, uuid, stop) = (r.srv.addr, r.srv.uuid, &stop);
-                s.spawn(move || write_until(addr, uuid, w, stop))
+                s.spawn(move || write_until(addr, uuid, w, stop, &AtomicU64::new(0)))
             })
             .collect();
         let slot = r.srv.shared.slot();
@@ -809,11 +822,12 @@ fn planned_move_during_uploads_loses_nothing() {
         let store = Arc::new(GatedStore::default());
         store.jitter.store(5000, SeqCst);
         let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-        let (fs, _) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 1 << 18).unwrap();
+        let (fs, _) =
+            create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 1 << 18).unwrap();
         let uuid = fs.uuid();
         drop(fs);
         let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
-        ns.add(&bucket, "c", "a", "va").unwrap();
+        ns.add(&bucket, "c", "a", test_id("va")).unwrap();
         let node = |name: &str| {
             let mut shared = Shared::new(placeholder_fs());
             let cfg = ClusterConfig {
@@ -849,19 +863,22 @@ fn planned_move_during_uploads_loses_nothing() {
         let (n2, shared2) = node("n2");
         n2.round().unwrap();
 
+        let written = &AtomicU64::new(0);
         let acknowledged: Vec<String> = std::thread::scope(|s| {
             let writers: Vec<_> = (0..3)
                 .map(|w| {
                     let stop = &stop;
-                    s.spawn(move || write_until(addr, uuid, w, stop))
+                    s.spawn(move || write_until(addr, uuid, w, stop, written))
                 })
                 .collect();
+            // A slow machine has written nothing after any fixed time.
+            wait_until("a file is written", || written.load(SeqCst) > 0);
             std::thread::sleep(Duration::from_millis(30 + random(30)));
-            n1.request_move("va", "n2").unwrap();
+            n1.request_move("a", "n2").unwrap();
             wait_until("the volume moves to n2", || {
                 let _ = n1.round();
                 n2.round().unwrap();
-                n2.owned_volume().as_deref() == Some("va")
+                n2.owned_volume() == Some(test_id("va"))
             });
             writers
                 .into_iter()
@@ -871,7 +888,7 @@ fn planned_move_during_uploads_loses_nothing() {
         stop.store(true, SeqCst);
         assert!(!acknowledged.is_empty(), "round {round}: nothing written");
         settle(&shared2, shared2.slot().volume().unwrap());
-        let (fs, _) = open_volume_read_only(Arc::clone(&bucket), "c", "va", None).unwrap();
+        let (fs, _) = open_volume_read_only(Arc::clone(&bucket), "c", test_id("va"), None).unwrap();
         assert_all_there(&fs, &acknowledged);
         let _ = (n1.lease().stop(), n2.lease().stop());
     }

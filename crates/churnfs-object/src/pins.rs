@@ -147,6 +147,7 @@ impl Drop for PinGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::MemObjectStore;
 
     #[test]
@@ -161,7 +162,7 @@ mod tests {
         assert!(Pin::decode(b"nope r1 7 9").is_err());
 
         let b: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let k = VolumeKeys::new("r", "v").unwrap();
+        let k = VolumeKeys::new("r", test_id("v")).unwrap();
         assert_eq!(min_pin(b.as_ref(), &k).unwrap(), None);
         let g = PinGuard::new(b.clone(), k.clone(), "r1");
         g.set(12, Duration::from_secs(60)).unwrap();

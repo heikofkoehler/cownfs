@@ -496,9 +496,10 @@ fn main() {
         // One that handed the volume off is done, whether the request or a
         // retry in the background made the last commit.
         let fenced_slot = shared.slot();
-        let watched = owned.clone();
+        let (watched, state) = (owned.clone(), shared.state.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            state.end_grace_periods();
             if let Some((sink, lease)) = &watched {
                 if sink.handed_off() {
                     eprintln!("the volume was handed off; exiting");
@@ -569,30 +570,39 @@ fn main() {
         shared.set_overflow_addr(addr.clone());
         eprintln!("admission control overflow -> {addr}");
     }
+    // Changes that clients had been told of may be gone, and since then no
+    // grace period is complete.
+    let loss = (owned.as_ref()).is_some_and(|(sink, _)| sink.loss().is_some_and(|l| l.open));
     // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
-    // IDs stay valid beside those this process issues. Otherwise write a
-    // fresh header.
+    // IDs stay valid beside those this process issues. Otherwise, and after a
+    // loss, begin it.
     if let Some((path, mut wal, existing)) = state_wal {
-        let ready = match existing {
-            Some(_) => wal.replay(&shared.state).map(|got| {
+        let existing = existing.is_some();
+        let replayed = wal.begin(&shared.state, existing, loss);
+        match replayed.unwrap_or_else(|e| state_wal_error(&path, &e)) {
+            Some(got) => {
                 eprintln!("state WAL replayed: {} records", got.records);
                 if got.torn > 0 {
                     eprintln!("state WAL: {} bytes at its end were torn", got.torn);
                 }
-            }),
-            None => wal
-                .write_header(shared.state.server_id(), shared.state.boot_gen())
-                .map(|()| eprintln!("state WAL initialized at {path}")),
-        };
-        ready.unwrap_or_else(|e| state_wal_error(&path, &e));
+            }
+            None if existing => {
+                eprintln!("state WAL emptied, since changes may be lost: clients reclaim")
+            }
+            None => eprintln!("state WAL initialized at {path}"),
+        }
         shared.state.set_wal(wal);
     }
     // RFC 7530 §8.4: every (re)start enters the grace period so clients can
     // reclaim pre-restart state. 0 disables it (tests/development).
-    if grace_period_secs == 0 {
+    let grace = std::time::Duration::from_secs(grace_period_secs);
+    match &owned {
+        Some((sink, _)) => shared.begin_grace_of(sink, grace, loss),
+        None => shared.enter_grace_period_for(grace),
+    }
+    if grace.is_zero() {
         eprintln!("grace period disabled");
     } else {
-        shared.enter_grace_period_for(std::time::Duration::from_secs(grace_period_secs));
         eprintln!("grace period {grace_period_secs}s");
     }
     let shared = match ds_addr {
@@ -762,11 +772,24 @@ fn open_object_volume(
         std::process::exit(1);
     });
     let node = node_id.map(str::to_string).unwrap_or_else(default_node);
+    // Only once: what the name leads to later is another volume.
+    let find = || {
+        churnfs_object::names::resolve(bucket.as_ref(), &uri.root, &uri.volume).unwrap_or_else(
+            |e| {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            },
+        )
+    };
     if read_only {
+        let volume = find();
         // A read replica: pins what it serves, follows the log.
-        return match churnfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+        return match churnfs_object::open_replica(bucket.clone(), &uri.root, volume, &node) {
             Ok((fs, r)) => {
-                eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
+                eprintln!(
+                    "replica '{node}' of {uri} (volume {volume}) at generation {}",
+                    r.generation()
+                );
                 (fs, Some(r), None)
             }
             Err(e) => {
@@ -777,37 +800,37 @@ fn open_object_volume(
     }
     // Begin a session, then wait until the volume is free: the session of its
     // owner has ended, or it names us.
-    let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
+    let (lease, volume) = churnfs_object::uri::connect_with(uri, &liveness.limits())
         .and_then(|b| {
             check_store(b.as_ref(), uri, liveness);
-            let (policy, only) = (liveness.clone(), Some(uri.volume.as_str()));
-            churnfs_object::NodeLease::start_without_log(
+            let volume = find();
+            let (policy, only) = (liveness.clone(), Some(volume));
+            let lease = churnfs_object::NodeLease::start_without_log(
                 b,
                 &uri.root,
                 &node,
                 policy,
                 only,
-                accept_loss,
-            )
+                accept_loss.of_one(&uri.volume.to_string(), volume),
+            )?;
+            Ok((lease, volume))
         })
         .unwrap_or_else(|e| {
             eprintln!("error: session of '{node}' in {uri}: {e}");
             std::process::exit(1);
         });
     let acquired = if force_takeover {
-        churnfs_object::force_volume(&bucket, &uri.root, &uri.volume, &lease, false)
+        churnfs_object::force_volume(&bucket, &uri.root, volume, &lease, false)
             .map(|(fs, sink)| (fs, sink, "forced"))
     } else {
-        churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
-            eprintln!("{m}")
-        })
-        .map(|(fs, sink, why)| (fs, sink, why.reason()))
+        churnfs_object::acquire_volume(&bucket, &uri.root, volume, &lease, |m| eprintln!("{m}"))
+            .map(|(fs, sink, why)| (fs, sink, why.reason()))
     };
     match acquired {
         Ok((fs, sink, why)) => {
             let m = sink.last_manifest();
             eprintln!(
-                "took over {uri} as '{node}' ({why}): generation {} epoch {}",
+                "took over {uri} as '{node}' ({why}): generation {} epoch {} (volume {volume})",
                 m.generation, m.epoch
             );
             if let Some(secs) = gc_delay_secs {

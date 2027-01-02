@@ -424,8 +424,14 @@ fn lock_arguments_are_validated() {
         assert_eq!(st, 22, "type {locktype}, offset {offset}, length {length}");
     }
     // Length u64::MAX means to end of file, from any offset.
-    let (st, _) = p.lock_a(WRITE_LT, 5, u64::MAX);
+    let (st, locked) = p.lock_a(WRITE_LT, 5, u64::MAX);
     assert_eq!(st, 0);
+    for (offset, length) in [(5, 0), (u64::MAX - 10, 20)] {
+        let mut ops = Ops::new();
+        ops.locku(WRITE_LT, 1, &lock_stateid(&locked), offset, length);
+        let (st, _) = p.c.call(b"locku", ops);
+        assert_eq!(st, 22, "LOCKU, offset {offset}, length {length}");
+    }
     let (st, r) = p.lock_b(READ_LT, 1 << 40, 1);
     assert_eq!(st, 10010);
     assert!(

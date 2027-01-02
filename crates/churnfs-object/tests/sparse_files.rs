@@ -7,16 +7,19 @@ mod sparse;
 mod common;
 
 use churnfs_core::engine::Fs;
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume, Bucket};
 use sparse::Reopen;
 use std::sync::Arc;
 
 fn volume(bucket: Arc<dyn Bucket>, root: &str) -> (Fs, Reopen) {
-    let (fs, _) = create_volume(bucket.clone(), root, "v", "n1", 1 << 20).unwrap();
+    let (fs, _) = create_volume(bucket.clone(), root, test_id("v"), "n1", 1 << 20).unwrap();
     let root = root.to_string();
     let reopen = move |fs| {
         drop(fs);
-        open_volume(bucket.clone(), &root, "v", "n1").unwrap().0
+        open_volume(bucket.clone(), &root, test_id("v"), "n1")
+            .unwrap()
+            .0
     };
     (fs, Box::new(reopen))
 }

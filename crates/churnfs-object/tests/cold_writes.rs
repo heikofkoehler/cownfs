@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume, BucketOp, FaultBucket, MemObjectStore};
 
 const BLOCK: u64 = 4096;
@@ -12,7 +13,7 @@ const BLOCK: u64 = 4096;
 /// nothing in memory and no segment cache.
 fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     for i in 0..n {
         fs.write(ino, 2 * i * BLOCK, &[1; BLOCK as usize]).unwrap();
@@ -21,7 +22,7 @@ fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
     sink.wait_gc();
     drop((fs, sink));
     let net = Arc::new(FaultBucket::new(store));
-    let (fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     (fs, net, ino)
@@ -32,9 +33,9 @@ fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
 #[test]
 fn a_write_loads_no_neighbours() {
     let (mut fs, net, ino) = cold(6000);
-    let before = net.calls(BucketOp::Get);
+    let before = net.calls(BucketOp::SegmentRead);
     fs.write(ino, 6000 * BLOCK, &[2; BLOCK as usize]).unwrap();
-    let gets = net.calls(BucketOp::Get) - before;
+    let gets = net.calls(BucketOp::SegmentRead) - before;
     assert!((3..=8).contains(&gets), "{gets} requests");
     fs.check().unwrap();
 }
@@ -45,9 +46,9 @@ fn a_write_of_whole_blocks_reads_no_data() {
     // The tree nodes stay in memory from here on.
     fs.write(ino, 1 << 20, &[3; BLOCK as usize]).unwrap();
     let gets = |fs: &mut Fs, offset: u64, len: usize| {
-        let before = net.calls(BucketOp::Get);
+        let before = net.calls(BucketOp::SegmentRead);
         fs.write(ino, offset, &vec![2; len]).unwrap();
-        net.calls(BucketOp::Get) - before
+        net.calls(BucketOp::SegmentRead) - before
     };
     assert_eq!(gets(&mut fs, 0, 8 * BLOCK as usize), 0);
     // The first and the last block in part, and there is data in both.

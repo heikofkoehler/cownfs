@@ -23,8 +23,11 @@ use std::time::{Duration, Instant};
 
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::server::{Shared, PARKED};
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
-use churnfs_object::{create_volume, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeKeys};
+use churnfs_object::{
+    create_volume, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeId, VolumeKeys,
+};
 use scale_common::{Cluster, CountingBucket, Kind, Op, Tally};
 
 const ROOT: &str = "c";
@@ -174,9 +177,10 @@ impl Sim {
     fn add_volume(&self, v: usize) {
         let store = self.cluster.store();
         let vol = format!("v{v:02}");
-        create_volume(Arc::clone(&store), ROOT, &vol, "mkfs", 4096).unwrap();
+        create_volume(Arc::clone(&store), ROOT, test_id(&vol), "mkfs", 4096).unwrap();
         let ns = NamespaceLog::new(Arc::clone(&store), ROOT).unwrap();
-        ns.add(&store, ROOT, &format!("j{v:02}"), &vol).unwrap();
+        ns.add(&store, ROOT, &format!("j{v:02}"), test_id(&vol))
+            .unwrap();
     }
 
     /// Add junctions of volumes that do not exist. They sort after the real
@@ -186,8 +190,7 @@ impl Sim {
         ns.update(|js| {
             js.extend((0..n).map(|i| Junction {
                 name: format!("z{i:06}"),
-                volume: format!("z{i:06}"),
-                uuid: (i as u128 + 1).to_be_bytes(),
+                uuid: VolumeId((i as u128 + 1).to_be_bytes()),
                 number: 0,
             }));
             Ok(())
@@ -310,14 +313,14 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     assert_eq!(all.requests, want.cluster, "{what}: cluster\n{table}");
 
     // Per volume: nothing.
-    let owned: Vec<String> = sim
+    let owned: Vec<VolumeId> = sim
         .nodes
         .iter()
         .filter_map(|n| n.agent.owned_volume())
         .collect();
     assert_eq!(owned.len(), nodes.min(volumes));
     for i in 0..volumes {
-        let vol = format!("v{i:02}");
+        let vol = test_id(&format!("v{i:02}")).to_string();
         let of_volume = |k: &scale_common::Key| k.volume.as_ref() == Some(&vol);
         assert_eq!(
             counts.total(of_volume).requests,
@@ -446,7 +449,7 @@ fn the_counter_counts() {
     assert!(counts.snapshot().is_empty(), "the store itself counts");
 
     let (a, b) = (cluster.node("a"), cluster.node("b"));
-    let vol = VolumeKeys::new(ROOT, "x").unwrap();
+    let vol = VolumeKeys::new(ROOT, test_id("x")).unwrap();
     let seg = vol.segment(1, 2);
     a.put_create(&seg, vec![0; 100]).unwrap();
     a.put_create(&seg, vec![0; 7]).unwrap_err();
@@ -490,7 +493,8 @@ fn the_counter_counts() {
     let row = |node: &str, op, kind, vol: Option<&str>, sums: (u64, u64, u64)| {
         (node.to_string(), op, kind, vol.map(str::to_string), sums)
     };
-    let x = Some("x");
+    let x = test_id("x").to_string();
+    let x = Some(x.as_str());
     let want = vec![
         row("a", Op::PutCreate, Kind::Segment, x, (2, 107, 0)),
         row("a", Op::Put, Kind::CtlLog, None, (1, 9, 0)),
@@ -608,7 +612,7 @@ fn failover_touches_only_the_lost_volume() {
     let sim = Sim::with_policy(3, 2, policy.clone());
     sim.settle(2);
     let owner_of = |vol: &str| {
-        let owns = |n: &&Node| n.agent.owned_volume().as_deref() == Some(vol);
+        let owns = |n: &&Node| n.agent.owned_volume() == Some(test_id(vol));
         sim.nodes.iter().find(owns).expect("owner").name.clone()
     };
     // Lose the volume of a node that is not the controller.
@@ -637,12 +641,12 @@ fn failover_touches_only_the_lost_volume() {
         }
         std::thread::sleep(policy.interval);
     }
-    assert_eq!(taker.agent.owned_volume().as_deref(), Some(lost));
+    assert_eq!(taker.agent.owned_volume(), Some(test_id(lost)));
 
     let table = counts.table();
     let of =
         |f: &dyn Fn(&scale_common::Key) -> bool| counts.total(|k| k.node != dead && f(k)).requests;
-    let vol = |k: &scale_common::Key, v: &str| k.volume.as_deref() == Some(v);
+    let vol = |k: &scale_common::Key, v: &str| k.volume == Some(test_id(v).to_string());
     // The decision and the takeover.
     assert!(of(&|k| k.op == Op::PutCreate && k.kind == Kind::CtlLog) >= 1);
     assert!(of(&|k| k.op == Op::PutCreate && vol(k, lost)) >= 1);

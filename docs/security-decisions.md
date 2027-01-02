@@ -252,6 +252,10 @@ an owner may do gives `NFS4ERR_PERM`.
 - `/.xattrs`, the hidden file with the extended attributes, cannot be created,
   replaced or removed by name, by UID 0 either.
 
+**Names that collide.** Directories are sorted by a hash of the names with a secret key
+per volume, so that users cannot make a directory slow with names of one hash. Who can
+read the bucket or the image can read the key. It protects nothing but speed.
+
 ### Setting up a new volume
 
 The root of a new volume belongs to UID 0 and has mode 0777 without the sticky

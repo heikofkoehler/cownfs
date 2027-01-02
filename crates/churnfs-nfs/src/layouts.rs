@@ -100,6 +100,14 @@ impl LayoutTable {
         before - self.layouts.len()
     }
 
+    /// The volume is not served here any more: its layouts go. Returns how many
+    /// there were.
+    pub fn drop_volume(&mut self, volume: &[u8; 16]) -> usize {
+        let before = self.layouts.len();
+        self.layouts.retain(|l| l.file.volume != *volume);
+        before - self.layouts.len()
+    }
+
     /// Recall all layouts for a file (e.g., before deletion/truncation).
     /// Returns the number recalled. The backchannel CB_LAYOUTRECALL
     /// delivery is future work; recalled layouts reject commits.
@@ -124,10 +132,7 @@ mod tests {
     use super::*;
 
     fn key(ino: u64) -> FileKey {
-        FileKey {
-            volume: [9; 16],
-            ino,
-        }
+        FileKey::live([9; 16], ino)
     }
 
     #[test]
@@ -168,13 +173,7 @@ mod tests {
     fn volumes_are_apart() {
         let mut t = LayoutTable::new();
         let sid = [7u8; 16];
-        let (x, y) = (
-            key(100),
-            FileKey {
-                volume: [8; 16],
-                ino: 100,
-            },
-        );
+        let (x, y) = (key(100), FileKey::live([8; 16], 100));
         t.layout_get(sid, x, 0, 4096);
         assert!(t.find(&sid, y, 0, 4096).is_none());
         t.layout_get(sid, y, 0, 4096);

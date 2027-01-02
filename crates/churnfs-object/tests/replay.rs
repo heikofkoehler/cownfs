@@ -15,15 +15,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, Op, Record, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
     acquire_volume, acquire_volume_unless, break_session, force_volume, read_session, AcceptLoss,
-    Begun, Break, Free, Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
+    Begun, Break, Free, Given, LivenessPolicy, NodeLease, SessionState, Started,
 };
 use churnfs_object::local_log::sim::{Rng, SimDisk};
 use churnfs_object::local_log::{
     Disk, DiskFile, LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId,
 };
-use churnfs_object::namespace::NamespaceLog;
+use churnfs_object::namespace::{NamespaceLog, NsTable};
 use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, FaultBucket,
     Manifest, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
@@ -92,12 +93,12 @@ fn dir_that_may_vanish(disk: &SimDisk, may_vanish: bool) -> Result<LogDir, Strin
 type Ledger = BTreeMap<String, Vec<u8>>;
 
 fn volume(store: &Arc<dyn Bucket>, vol: &str) -> VolumeId {
-    let (fs, _) = create_volume(store.clone(), "r", vol, "mkfs", 1 << 20).unwrap();
+    let (fs, _) = create_volume(store.clone(), "r", test_id(vol), "mkfs", 1 << 20).unwrap();
     fs.uuid()
 }
 
 fn newest(store: &Arc<dyn Bucket>, vol: &str) -> Manifest {
-    let keys = VolumeKeys::new("r", vol).unwrap();
+    let keys = VolumeKeys::new("r", test_id(vol)).unwrap();
     let log = ManifestLog::in_bucket(store.clone(), &keys);
     log.head(0).unwrap().unwrap()
 }
@@ -178,7 +179,8 @@ impl Proc {
     }
 
     fn try_open(&mut self, vol: &str) -> Result<Free, FsError> {
-        let (fs, sink, why) = acquire_volume(&self.store, "r", vol, &self.it().lease, |_| {})?;
+        let (fs, sink, why) =
+            acquire_volume(&self.store, "r", test_id(vol), &self.it().lease, |_| {})?;
         self.open.insert(vol.into(), (fs, sink));
         Ok(why)
     }
@@ -261,14 +263,33 @@ fn break_it(store: &Arc<dyn Bucket>, lease: &NodeLease) {
 
 /// As `--accept-log-loss`, for these volumes or for all.
 fn accept(volumes: &[&str]) -> AcceptLoss {
+    let volumes: Vec<String> = volumes.iter().map(|v| test_id(v).to_string()).collect();
     AcceptLoss {
         all: volumes.is_empty(),
-        volumes: volumes.iter().map(|v| v.to_string()).collect(),
+        volumes,
     }
+}
+
+/// The junctions of a cluster, each with its volume.
+fn junctions(store: &Arc<dyn Bucket>, volumes: &[(&str, &str)]) -> Arc<NsTable> {
+    let ns = NamespaceLog::new(store.clone(), "r").unwrap();
+    for (name, vol) in volumes {
+        ns.add(store, "r", name, test_id(vol)).unwrap();
+    }
+    ns.table().unwrap()
 }
 
 fn hex(uuid: &VolumeId) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn delete_volume(store: &Arc<dyn Bucket>, vol: &str) {
+    let prefix = format!("r/vol/{}", test_id(vol));
+    let keys = store.list_after(&prefix, None).unwrap();
+    assert!(!keys.is_empty());
+    for key in keys {
+        store.delete(&key).unwrap();
+    }
 }
 
 /// What of `ledger` is not in `fs`.
@@ -475,7 +496,7 @@ fn killed_at_each_request_of_an_opening() {
                     // Otherwise it would ask for the fate of its manifest for ever.
                     let _ = lease.stop();
                 });
-                let got = acquire_volume(&store, "r", "v", lease, |_| {});
+                let got = acquire_volume(&store, "r", test_id("v"), lease, |_| {});
                 all = got.is_ok_and(|(mut fs, _, _)| fs.commit().is_ok());
                 over.store(true, Ordering::SeqCst);
             });
@@ -527,7 +548,7 @@ fn the_bucket_fails_in_the_replay() {
     assert!(p.lacks("v", &ledger).is_empty());
     assert_eq!(p.sink("v").loss(), None);
     p.commit("v");
-    let (fs, _) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
     assert!(lacks(&fs, &ledger).is_empty());
 }
 
@@ -581,18 +602,20 @@ fn a_record_that_does_not_fit() {
             false => "does not fit the volume",
         };
         assert!(
-            said.contains("volume v: change ") && said.contains(what),
+            said.contains(&format!("volume {}: change ", test_id("v"))) && said.contains(what),
             "{said}"
         );
         for _ in 0..3 {
             assert_eq!(refused(p.try_open("v")), said);
         }
         assert_eq!(newest(&store, "v").generation, before + 1);
-        assert_eq!(p.lease().left(), ["v", "w"]);
+        assert_eq!(p.lease().left(), [test_id("v"), test_id("w")]);
         // Nobody drops it, and nobody gives it away.
         assert_eq!(p.lease().judge_records_now(), 2);
         assert_eq!(p.log().old_records_of(&uuid).len(), 1);
-        let gives = p.lease().give_left(&store, "v", Some("m"), &|| true);
+        let gives = p
+            .lease()
+            .give_left(&store, test_id("v"), Some("m"), &|| true);
         assert_eq!(gives.unwrap_err().to_string(), said);
         p.serve("w");
         assert!(p.lacks("w", &w).is_empty());
@@ -604,13 +627,15 @@ fn a_record_that_does_not_fit() {
         // Another node has to lose it.
         drop(p);
         let m = NodeLease::start(store.clone(), "r", "m", steady()).unwrap();
-        let e = force_volume(&store, "r", "v", &m, false).err().unwrap();
+        let e = force_volume(&store, "r", test_id("v"), &m, false)
+            .err()
+            .unwrap();
         assert!(
             e.to_string().contains("the log of node n may hold changes"),
             "{e}"
         );
         assert_eq!(newest(&store, "v").generation, before + 1);
-        let (fs, sink) = force_volume(&store, "r", "v", &m, true).unwrap();
+        let (fs, sink) = force_volume(&store, "r", test_id("v"), &m, true).unwrap();
         assert!(sink.loss().unwrap().open);
         assert_eq!(lacks(&fs, &v), ["f"]);
     }
@@ -656,7 +681,7 @@ fn a_change_that_is_missing_before_others() {
 /// there, and the loss is said. Also if the volume is then given to another node.
 #[test]
 fn a_record_that_is_given_up() {
-    for (by_uuid, given) in [(false, false), (true, false), (false, true)] {
+    for (by_junction, given) in [(false, false), (true, false), (false, true)] {
         let (store, disk) = (mem(), SimDisk::new(1));
         let uuid = volume(&store, "v");
         volume(&store, "w");
@@ -669,20 +694,24 @@ fn a_record_that_is_given_up() {
         drop(p);
         let before = newest(&store, "v").epoch;
 
-        let name = match by_uuid {
-            true => hex(&uuid),
-            false => "v".into(),
-        };
+        let table = junctions(&store, &[("home", "v"), ("other", "w")]);
         // Of another volume it says nothing.
         let other = accept(&["w"]);
         let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), other);
         let said = refused(p.try_open("v"));
-        assert!(said.contains("start with --accept-log-loss=v"), "{said}");
+        let option = format!("start with --accept-log-loss={}", hex(&uuid));
+        assert!(said.contains(&option), "{said}");
         drop(p);
-        let it = accept(&[&name]);
+        let mut it = accept(&["v"]);
+        if by_junction {
+            it.volumes = vec!["home".into()];
+        }
         let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), it);
+        p.lease().set_names(table);
         if given {
-            let done = p.lease().give_left(&store, "v", Some("m"), &|| true);
+            let done = p
+                .lease()
+                .give_left(&store, test_id("v"), Some("m"), &|| true);
             assert_eq!(done.unwrap(), Given::Away);
         } else {
             p.try_open("v").unwrap();
@@ -698,7 +727,7 @@ fn a_record_that_is_given_up() {
         );
         assert!(p.log().old_records_of(&uuid).is_empty());
         assert_eq!(p.lease().losses(), 1);
-        let (fs, _) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
         assert!(lacks(&fs, &v).is_empty());
         p.serve("w");
         assert_eq!(p.sink("w").loss(), None);
@@ -798,7 +827,9 @@ fn an_own_log_that_is_away_is_waited_for() {
         assert!(said.contains(time) && said.contains(&why), "{said}");
         assert_eq!(refused(p.try_open("v")), said);
         let second = refused(p.try_open("w"));
-        assert!(second.ends_with("volume w: closed for the same reason as v"));
+        let (v, w) = (test_id("v"), test_id("w"));
+        let closed = format!("volume {w}: closed for the same reason as {v}");
+        assert!(second.ends_with(&closed));
         assert_eq!(p.lease().refused().len(), 2);
         // All others are served, without the log.
         p.try_open("plain").unwrap();
@@ -837,12 +868,8 @@ fn another_node_was_faster() {
     let p = Proc::with(&store, "n", dir_on(&disk), quick());
     let log = p.log();
     assert_eq!(log.old_records_of(&uuid).len(), 1);
-    // The session has ended, so the process knows no name for the volume.
-    assert_eq!(p.lease().judge_records_now(), 1);
-    assert_eq!(p.lease().old_records(), (0, 1));
-    let ns = NamespaceLog::new(store.clone(), "r").unwrap();
-    ns.add(&store, "r", "v", "v").unwrap();
-    p.lease().set_names(ns.table().unwrap());
+    // The session has ended, so the volume is not on the list of this process.
+    assert!(p.lease().left().is_empty());
     assert_eq!(p.lease().judge_records_now(), 0);
     assert_eq!(p.lease().old_records(), (2, 0));
     assert!(log.old_records().is_empty() && log.held().is_empty());
@@ -875,8 +902,8 @@ fn a_takeover_arrives_after_the_end() {
         gate.hold(|op, key| op == BucketOp::PutCreate && key.contains("/manifest/"));
         let lease = p.lease().clone();
         let opens = std::thread::spawn(move || {
-            let (want, stop) = (Want::default(), || true);
-            let r = acquire_volume_unless(&held, "r", "v", &want, &lease, |_| {}, stop);
+            let stop = || true;
+            let r = acquire_volume_unless(&held, "r", test_id("v"), &lease, |_| {}, stop);
             assert!(!matches!(r, Ok(Some(_))));
         });
         let call = gate.next(LONG).expect("a takeover manifest");
@@ -898,7 +925,7 @@ fn a_takeover_arrives_after_the_end() {
             assert!(p.lacks("v", &ledger).is_empty());
             assert_eq!(p.sink("v").loss(), None);
         } else {
-            let (fs, sink) = force_volume(&store, "r", "v", p.lease(), true).unwrap();
+            let (fs, sink) = force_volume(&store, "r", test_id("v"), p.lease(), true).unwrap();
             assert!(sink.loss().unwrap().open);
             assert_eq!(lacks(&fs, &ledger), ["f"]);
         }
@@ -1012,16 +1039,20 @@ fn a_volume_that_nobody_opened_is_given_away() {
     p.confirm("v", "f", &mut ledger);
     drop(p);
     let p = Proc::start(&store, "n", &disk);
-    assert_eq!(p.lease().left(), ["v"]);
+    assert_eq!(p.lease().left(), [test_id("v")]);
     // Nobody wants it: it is stored, so that it holds no place in the log.
-    let gives = |to, still: &dyn Fn() -> bool| p.lease().give_left(&store, "v", to, still).unwrap();
+    let gives = |to, still: &dyn Fn() -> bool| {
+        p.lease()
+            .give_left(&store, test_id("v"), to, still)
+            .unwrap()
+    };
     assert_eq!(gives(None, &|| false), Given::NoMore);
     assert_eq!(gives(None, &|| true), Given::Stays);
     let stored = newest(&store, "v");
     assert!(stored.log.is_none() && p.log().old_records_of(&uuid).is_empty());
     assert_eq!(gives(None, &|| true), Given::Stays);
     assert_eq!(newest(&store, "v"), stored);
-    assert_eq!(p.lease().left(), ["v"]);
+    assert_eq!(p.lease().left(), [test_id("v")]);
 
     assert_eq!(gives(Some("m"), &|| true), Given::Away);
     assert_eq!(newest(&store, "v").successor.as_deref(), Some("m"));
@@ -1052,7 +1083,7 @@ fn a_hand_off_leaves_an_open_volume_alone() {
         // Its first look at the newest manifest.
         gate.hold(|op, key| op == BucketOp::Get && key.contains("/manifest/"));
         let lease = p.lease().clone();
-        let gives = std::thread::spawn(move || lease.give_left(&held, "v", to, &|| true));
+        let gives = std::thread::spawn(move || lease.give_left(&held, test_id("v"), to, &|| true));
         let call = gate.next(LONG).unwrap();
         gate.serve(&call);
         p.serve("v");
@@ -1117,8 +1148,8 @@ fn a_hand_off_overtakes_an_opening() {
             let lease = p.lease().clone();
             let opens = std::thread::spawn(move || {
                 // Not while another node has it.
-                let (want, stop) = (Want::default(), || to.is_some());
-                acquire_volume_unless(&held, "r", "v", &want, &lease, |_| {}, stop).unwrap()
+                let stop = || to.is_some();
+                acquire_volume_unless(&held, "r", test_id("v"), &lease, |_| {}, stop).unwrap()
             });
             let mut call = None;
             until("request or end", || {
@@ -1126,7 +1157,8 @@ fn a_hand_off_overtakes_an_opening() {
                 call.is_some() || opens.is_finished()
             });
             let (lease, direct) = (p.lease().clone(), store.clone());
-            let gives = std::thread::spawn(move || lease.give_left(&direct, "v", to, &|| true));
+            let gives =
+                std::thread::spawn(move || lease.give_left(&direct, test_id("v"), to, &|| true));
             // If the opening has the lock of the volume, this one waits for it.
             let end = Instant::now() + Duration::from_secs(1);
             while !gives.is_finished() && Instant::now() < end {
@@ -1190,10 +1222,11 @@ fn two_openings_have_an_epoch_each() {
     let held: Arc<dyn Bucket> = gate.clone();
     gate.hold(is_of_a_manifest);
     let lease = p.lease().clone();
-    let opens = std::thread::spawn(move || acquire_volume(&held, "r", "v", &lease, |_| {}));
+    let opens =
+        std::thread::spawn(move || acquire_volume(&held, "r", test_id("v"), &lease, |_| {}));
     let call = gate.next(LONG).unwrap();
     gate.serve(&call);
-    let (mut fs, sink, _) = acquire_volume(&store, "r", "v", p.lease(), |_| {}).unwrap();
+    let (mut fs, sink, _) = acquire_volume(&store, "r", test_id("v"), p.lease(), |_| {}).unwrap();
     gate.open();
     let (mut later, it, _) = opens.join().unwrap().unwrap();
     assert!(it.last_manifest().epoch > sink.last_manifest().epoch);
@@ -1229,10 +1262,12 @@ fn an_opening_and_a_hand_off_at_any_time() {
         let (opened, given) = std::thread::scope(|s| {
             let gives = s.spawn(|| {
                 std::thread::sleep(waits[0]);
-                p.lease().give_left(&store, "v", to, &|| true).unwrap()
+                p.lease()
+                    .give_left(&store, test_id("v"), to, &|| true)
+                    .unwrap()
             });
             std::thread::sleep(waits[1]);
-            let opened = acquire_volume(&store, "r", "v", p.lease(), |_| {}).unwrap();
+            let opened = acquire_volume(&store, "r", test_id("v"), p.lease(), |_| {}).unwrap();
             (opened, gives.join().unwrap())
         });
         // Nobody else was there to take it.
@@ -1272,11 +1307,14 @@ fn a_volume_of_another_node_stays_on_the_list_for_a_while() {
         let before = Instant::now();
         let p = Proc::with(&store, "n", dir_on(&disk), policy.clone());
         assert_eq!(p.it().how, Begun::Continued);
-        assert_eq!(p.lease().left(), ["v"]);
-        let gives = || p.lease().give_left(&store, "v", Some("m"), &|| true);
+        assert_eq!(p.lease().left(), [test_id("v")]);
+        let gives = || {
+            p.lease()
+                .give_left(&store, test_id("v"), Some("m"), &|| true)
+        };
         if stale == HOUR {
             assert_eq!(gives().unwrap(), Given::NotYet);
-            assert_eq!(p.lease().left(), ["v"]);
+            assert_eq!(p.lease().left(), [test_id("v")]);
         } else {
             until("end of the wait", || gives().unwrap() == Given::NotOurs);
             assert!(before.elapsed() >= policy.takeover_wait() * 4);
@@ -1307,12 +1345,14 @@ fn a_volume_that_was_never_ours_is_left_alone() {
     fs.commit().unwrap();
     sink.begin_handoff("n").unwrap();
     fs.commit().unwrap();
-    let opens = std::thread::spawn(move || acquire_volume(&held, "r", "v", &lease, |_| {}).is_ok());
+    let opens = std::thread::spawn(move || {
+        acquire_volume(&held, "r", test_id("v"), &lease, |_| {}).is_ok()
+    });
     let call = gate.next(LONG).unwrap();
-    assert!(session_of(&store, "r", p.lease()).volumes == ["v"]);
+    assert!(session_of(&store, "r", p.lease()).volumes == [test_id("v").to_string()]);
     let x = NodeLease::start(store.clone(), "r", "x", steady()).unwrap();
     // The successor does not come, and an operator gives the volume to another one.
-    force_volume(&store, "r", "v", &x, false).unwrap();
+    force_volume(&store, "r", test_id("v"), &x, false).unwrap();
     let taken = newest(&store, "v");
     assert!(taken.epoch > before.epoch && taken.owner == "x");
     let _ = p.lease().stop();
@@ -1329,7 +1369,7 @@ fn a_volume_that_was_never_ours_is_left_alone() {
     assert!(read_session(&*store, "r", "n", live).unwrap().is_some());
     let p = Proc::with(&store, "n", dir_on(&disk), quick());
     for vol in p.lease().left() {
-        let given = p.lease().give_left(&store, &vol, Some("m"), &|| true);
+        let given = p.lease().give_left(&store, vol, Some("m"), &|| true);
         assert!(matches!(given, Ok(Given::NotYet | Given::NotOurs)));
     }
     assert_eq!(newest(&store, "v"), taken);
@@ -1392,10 +1432,10 @@ fn nothing_confirmed_is_lost_on_the_same_node() {
     }
 }
 
-/// Nobody finds a name for the volume of some records. They are dropped after a week,
+/// The volume of some records is not in the bucket. They are dropped after a week,
 /// and only if this process has looked for an hour and there is a list of all volumes.
 #[test]
-fn records_of_a_volume_that_nobody_knows() {
+fn records_of_a_volume_that_is_gone() {
     let (store, disk) = (mem(), SimDisk::new(1));
     volume(&store, "v");
     let mut ledger = Ledger::new();
@@ -1403,17 +1443,14 @@ fn records_of_a_volume_that_nobody_knows() {
     p.serve_marked("v", &mut ledger);
     p.confirm("v", "f", &mut ledger);
     drop(p);
-    for key in store.list_after("r/vol/v", None).unwrap() {
-        store.delete(&key).unwrap();
-    }
+    delete_volume(&store, "v");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let (now, day) = (now.as_secs(), 86_400);
     let hour = Duration::from_secs(3600);
     let p = Proc::with(&store, "n", dir_on(&disk), quick());
     p.log();
     assert_eq!(p.lease().judge_records_at(now + 9 * day, hour), 1);
-    let ns = NamespaceLog::new(store.clone(), "r").unwrap();
-    p.lease().set_names(ns.table().unwrap());
+    p.lease().set_names(junctions(&store, &[]));
     assert_eq!(p.lease().judge_records_at(now + 6 * day, hour), 1);
     assert_eq!(p.lease().judge_records_at(now + 9 * day, hour / 2), 1);
     assert_eq!(p.lease().old_records(), (0, 1));
@@ -1424,16 +1461,16 @@ fn records_of_a_volume_that_nobody_knows() {
     assert!(object.unclean);
     drop(p);
     let p = Proc::with(&store, "n", dir_on(&disk), quick());
-    p.lease().set_names(ns.table().unwrap());
+    p.lease().set_names(junctions(&store, &[]));
     let log = p.log();
     assert_eq!(p.lease().judge_records_at(now + 9 * day, hour), 0);
     assert!(log.held().is_empty());
 }
 
-/// The same volume, and the operator gives it up by its UUID. A name is none, and the
-/// form for all volumes does not do it.
+/// The same volume, and the operator gives it up by its UUID. The form for all volumes
+/// does not do it.
 #[test]
-fn records_without_a_name_go_by_uuid() {
+fn records_of_a_volume_that_is_gone_go_by_uuid() {
     let (store, disk) = (mem(), SimDisk::new(1));
     let uuid = volume(&store, "v");
     let mut ledger = Ledger::new();
@@ -1441,18 +1478,18 @@ fn records_without_a_name_go_by_uuid() {
     p.serve_marked("v", &mut ledger);
     p.confirm("v", "f", &mut ledger);
     drop(p);
-    for key in store.list_after("r/vol/v", None).unwrap() {
-        store.delete(&key).unwrap();
-    }
-    let ns = NamespaceLog::new(store.clone(), "r").unwrap();
+    delete_volume(&store, "v");
     let dashes = format!("{}-{}", &hex(&uuid)[..8], &hex(&uuid)[8..].to_uppercase());
-    for (volumes, left) in [(&[][..], 1), (&["v"], 1), (&[dashes.as_str()], 0)] {
-        let it = accept(volumes);
+    for (volumes, left) in [(vec![], 1), (vec!["v".to_string()], 1), (vec![dashes], 0)] {
+        let it = AcceptLoss {
+            all: volumes.is_empty(),
+            volumes: volumes.clone(),
+        };
         let p = Proc::accepting(&store, "n", dir_on(&disk), steady(), it);
         let log = p.log();
-        // Without the list of all volumes nobody can say that it has no name.
+        // Without the list of all volumes nobody can say that it is gone.
         assert_eq!(p.lease().judge_records_now(), 1);
-        p.lease().set_names(ns.table().unwrap());
+        p.lease().set_names(junctions(&store, &[]));
         assert_eq!(p.lease().judge_records_now(), left, "{volumes:?}");
         assert_eq!(log.held().is_empty(), left == 0);
     }
@@ -1698,9 +1735,8 @@ const READS: [BucketOp; 4] = [
     BucketOp::List,
 ];
 
-/// A pass over the old records of many volumes, whose names nobody knows yet. It asks
-/// for several at a time, whoever opens a volume meanwhile does not wait for that, and
-/// the next pass asks nothing.
+/// A pass over the old records of many volumes. Whoever opens another volume meanwhile
+/// does not wait for it, and the next pass asks nothing.
 #[test]
 fn a_pass_over_many_volumes() {
     let (inner, disk) = (mem(), SimDisk::new(1));
@@ -1711,63 +1747,25 @@ fn a_pass_over_many_volumes() {
     let mut p = Proc::start(&store, "n", &disk);
     p.log();
     let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
-    // Without a list of the names this thread does nothing.
-    p.lease().judge_records(store.clone()).unwrap();
     let before = reads();
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(reads(), before);
-
-    let last = names.last().unwrap().clone();
-    let (waiting, other) = (Arc::new(AtomicU64::new(0)), last.clone());
-    let count = waiting.clone();
-    gate.hold(move |op, key| {
-        let it = op == BucketOp::Get && key.contains("/manifest/") && !key.contains(&other);
-        count.fetch_add(u64::from(it), Ordering::SeqCst);
-        it
-    });
+    let (last, others) = names.split_last().unwrap();
+    gate.hold(|op, key| op == BucketOp::Get && key.contains("/manifest/"));
     let lease = p.lease().clone();
     let pass = std::thread::spawn(move || lease.judge_records_now());
-    until("eight at a time", || waiting.load(Ordering::SeqCst) >= 8);
-    let (lease, direct) = (p.lease().clone(), store.clone());
-    let vol = last.clone();
-    let opens = std::thread::spawn(move || {
-        let opened = acquire_volume(&direct, "r", &vol, &lease, |_| {});
-        opened.unwrap()
-    });
-    until("opening beside the pass", || opens.is_finished());
-    p.open.insert(last, {
-        let (fs, sink, _) = opens.join().unwrap();
-        (fs, sink)
-    });
+    let call = gate.next(LONG).expect("a manifest that the pass reads");
+    assert!(call.key.contains(&test_id(&others[0]).to_string()));
+    // The one that is held stays held.
+    gate.hold(|_, _| false);
+    p.try_open(last).unwrap();
     assert!(!pass.is_finished());
     gate.open();
     assert_eq!(pass.join().unwrap(), 40);
-    // A LIST and a GET for each name, and for each volume.
+    // A LIST and a GET for each volume, and the opening.
     let asked = reads() - before;
-    assert!(asked <= 4 * 40 + 20, "{asked} requests");
+    assert!(asked <= 2 * 40 + 20, "{asked} requests");
     let before = reads();
     assert_eq!(p.lease().judge_records_now(), 40);
     assert_eq!(reads(), before);
-}
-
-/// The names come from the table of the cluster: no volume is asked for its own.
-#[test]
-fn a_pass_with_a_table_of_names() {
-    let (inner, disk) = (mem(), SimDisk::new(1));
-    let names = many(&inner, &disk, 10, steady());
-    let ns = NamespaceLog::new(inner.clone(), "r").unwrap();
-    for vol in &names {
-        ns.add(&inner, "r", vol, vol).unwrap();
-    }
-    let faults = Arc::new(FaultBucket::new(inner));
-    let store: Arc<dyn Bucket> = faults.clone();
-    let p = Proc::start(&store, "n", &disk);
-    p.log();
-    p.lease().set_names(ns.table().unwrap());
-    let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
-    let before = reads();
-    assert_eq!(p.lease().judge_records_now(), 10);
-    assert_eq!(reads() - before, 2 * 10);
 }
 
 /// The last pass has no beats beside it, so it ends after a while. What it has not
@@ -1791,8 +1789,8 @@ fn a_stop_does_not_wait_for_all_volumes() {
     faults.set_delay(BucketOp::List, Duration::from_millis(300));
     let before = reads();
     p.lease().stop_clean().unwrap();
-    // Two rounds of 16 names.
-    assert!(reads() - before <= 2 * 2 * 16, "{}", reads() - before);
+    // One volume after the other, with two requests each.
+    assert!(reads() - before <= 2 * 3, "{}", reads() - before);
     let object = session_of(&store, "r", p.lease());
     assert_eq!(
         (object.state, object.volumes.len()),
@@ -1810,7 +1808,8 @@ fn who_holds_the_log_while_the_store_is_away() {
         may_vanish: false,
     };
     let dir = || LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
-    let (v, w) = (volume(&beats, "v"), volume(&beats, "w"));
+    volume(&beats, "v");
+    volume(&beats, "w");
     let (mut ledger, mut other) = (Ledger::new(), Ledger::new());
     let mut p = Proc::with(&beats, "n", dir(), steady());
     p.serve_marked("v", &mut ledger);
@@ -1840,20 +1839,10 @@ fn who_holds_the_log_while_the_store_is_away() {
     faults.set_down(true);
     let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
     let before = reads();
-    let mut want = [(v, "v".to_string()), (w, hex(&w))];
-    want.sort_unstable();
     for _ in 0..3 {
-        assert_eq!(p.lease().holders(), want.clone().map(|(_, name)| name));
+        assert_eq!(p.lease().holders(), [test_id("v"), test_id("w")]);
     }
     assert_eq!(reads(), before);
-    // Once somebody has looked for the name it is known.
-    faults.set_down(false);
-    p.lease().judge_records_now();
-    want.iter_mut()
-        .filter(|(id, _)| *id == w)
-        .for_each(|(_, name)| *name = "w".into());
-    faults.set_down(true);
-    assert_eq!(p.lease().holders(), want.map(|(_, name)| name));
 }
 
 /// An operator takes a volume by force, on the node that has its log: nothing is
@@ -1868,7 +1857,7 @@ fn force_on_the_node_with_the_log() {
     p.confirm("v", "f", &mut ledger);
     drop(p);
     let p = Proc::start(&store, "n", &disk);
-    let (mut fs, sink) = force_volume(&store, "r", "v", p.lease(), false).unwrap();
+    let (mut fs, sink) = force_volume(&store, "r", test_id("v"), p.lease(), false).unwrap();
     assert_eq!((sink.replayed(), sink.loss()), (2, None));
     assert!(lacks(&fs, &ledger).is_empty());
     fs.commit().unwrap();

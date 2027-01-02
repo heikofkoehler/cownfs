@@ -3,6 +3,8 @@
 //! to start again leaves nothing behind, and what it does in the end fits what
 //! others did in between. The loop of the server is in `change`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
@@ -13,6 +15,7 @@ use churnfs_core::engine::{
 };
 use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, BucketOp, Fault, FaultBucket, GcPolicy, MemObjectStore,
     ObjectVolume,
@@ -114,10 +117,11 @@ fn dir(fs: &Fs, d: u64) -> Result<u64, FsError> {
 }
 
 fn apply(fs: &mut Fs, op: &Op) -> Result<u64, FsError> {
-    // Long names, so that the directories fill several levels.
+    // Long names, so that the directories fill several levels: of three
+    // records and of as many as there can be.
     let name = |n: u64| match n {
         1..=4 => format!("n{n}").into_bytes(),
-        _ => format!("n{n}-{}", "x".repeat(100)).into_bytes(),
+        _ => format!("n{n:x<0$}", [104, 254][n as usize % 2]).into_bytes(),
     };
     let find = |fs: &Fs, (d, n): (u64, u64)| {
         let found = fs.lookup(dir(fs, d)?, &name(n))?;
@@ -231,9 +235,16 @@ impl ChangeLog for Log {
     }
 }
 
-fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
-    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", blocks).unwrap();
+/// A new volume, still empty.
+fn new_volume(blocks: u64) -> MemObjectStore {
+    let store = Arc::new(MemObjectStore::new());
+    drop(create_volume(store.clone(), "r", test_id("v"), "n1", blocks).unwrap());
+    common::copy_of(&store)
+}
+
+fn volume(store: MemObjectStore) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
+    let net = Arc::new(FaultBucket::new(Arc::new(store)));
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     for uid in 0..3 {
         fs.set_quota(uid, 1 << 21).unwrap();
     }
@@ -261,8 +272,11 @@ fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
 /// how many were refused for lack of space.
 fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let (mut cold, net, sink) = volume(blocks);
-    let (mut warm, _net, warm_sink) = volume(blocks);
+    // Copies of one, so that both have the same key for the hash of names, and
+    // the same trees.
+    let new = new_volume(blocks);
+    let (mut cold, net, sink) = volume(common::copy_of(&new));
+    let (mut warm, _net, warm_sink) = volume(new);
     let logs = [(); 2].map(|()| Arc::new(Log::default()));
     cold.set_change_log(logs[0].clone()).unwrap();
     warm.set_change_log(logs[1].clone()).unwrap();
@@ -373,7 +387,7 @@ fn no_change_asks_the_store_under_the_lock() {
 /// and the next one works.
 #[test]
 fn a_missing_object_stops_a_change_before_its_first_step() {
-    let (mut fs, net, sink) = volume(1 << 20);
+    let (mut fs, net, sink) = volume(new_volume(1 << 20));
     sink.set_gc_policy(GcPolicy {
         compact_live_percent: 0,
         ..sink.gc_policy()
@@ -435,7 +449,7 @@ fn a_full_disk_asks_no_store_under_the_lock() {
 #[test]
 fn many_snapshots_need_few_fetches() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let write = |fs: &mut Fs, i: u64| fs.write(ino, 2 * i * BLOCK, &[1; BLOCK as usize]);
     for i in 0..4000 {
@@ -452,7 +466,7 @@ fn many_snapshots_need_few_fetches() {
     fs.commit().unwrap();
     sink.wait_gc();
     drop((fs, sink));
-    let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     fs.set_node_cache_cap(1);

@@ -14,6 +14,7 @@ use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::keys::VolumeId;
 use crate::liveness::Free;
 use crate::manifest::{Manifest, MarkFate, Numbers, TakeOver};
 use crate::node_log::{wrong, Holds, MarkState, Wrong, WRONG};
@@ -104,7 +105,7 @@ struct Seen {
 
 impl World {
     fn new() -> World {
-        let first = Manifest::genesis("v", NODES[0], [1; 16], 1 << 20);
+        let first = Manifest::genesis(VolumeId([1; 16]), NODES[0], 1 << 20);
         World {
             now: 1,
             newest: Stored(Rc::new(first), 0),

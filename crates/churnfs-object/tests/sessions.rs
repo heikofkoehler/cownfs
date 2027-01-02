@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
     acquire_volume, break_session, read_claim, read_session, Begun, Free, LivenessPolicy,
     NodeLease, SessionObject, SessionState, Started,
@@ -101,32 +102,33 @@ fn write(log: &LocalLog, volume: VolumeId, seq: u64) {
 #[test]
 fn the_next_process_goes_on_with_the_session() {
     let (store, disk) = (mem(), SimDisk::new(1));
-    create_volume(store.clone(), "r", "v", "mkfs", 1 << 20).unwrap();
+    create_volume(store.clone(), "r", test_id("v"), "mkfs", 1 << 20).unwrap();
     let first = start(&store, patient(), dir_on(&disk)).unwrap();
     assert_eq!((first.how, first.left.len()), (Begun::New, 0));
     let log = ready(&first);
-    let (_, sink, _) = acquire_volume(&store, "r", "v", &first.lease, |_| {}).unwrap();
+    let (_, sink, _) = acquire_volume(&store, "r", test_id("v"), &first.lease, |_| {}).unwrap();
     write(&log, [1; 16], 1);
     first.lease.round();
     let (id, session) = (log.id(), first.lease.session());
     let before = session_of(&store, "r", &first.lease);
     assert_eq!(before.synced.unwrap().log, id);
-    assert!(!before.unclean && before.volumes == ["v"]);
+    assert!(!before.unclean && before.volumes == [test_id("v").to_string()]);
     drop((log, first, sink));
 
     for _ in 0..3 {
         let next = start(&store, patient(), dir_on(&disk)).unwrap();
         assert_eq!(next.how, Begun::Continued);
-        assert_eq!(next.left, ["v"]);
+        assert_eq!(next.left, [test_id("v")]);
         assert_eq!(next.lease.session(), session);
         // The same ID: nothing is missing.
         assert_eq!(ready(&next).id(), id);
         let now = session_of(&store, "r", &next.lease);
         assert!(now.unclean && now.run != before.run && now.seq > before.seq);
         assert_eq!(now.state, SessionState::Live);
-        assert_eq!(now.volumes, ["v"]);
+        assert_eq!(now.volumes, [test_id("v").to_string()]);
         assert_ne!(now.synced, before.synced);
-        let (_, sink, why) = acquire_volume(&store, "r", "v", &next.lease, |_| {}).unwrap();
+        let (_, sink, why) =
+            acquire_volume(&store, "r", test_id("v"), &next.lease, |_| {}).unwrap();
         assert_eq!(why, Free::Ours);
         assert!(sink.serving() && next.lease.left().is_empty());
     }
@@ -467,17 +469,17 @@ fn the_last_word() {
 fn a_server_of_one_volume_ends_a_session_with_others() {
     let (store, disk) = (mem(), SimDisk::new(1));
     for v in ["v", "w"] {
-        create_volume(store.clone(), "r", v, "mkfs", 1 << 20).unwrap();
+        create_volume(store.clone(), "r", test_id(v), "mkfs", 1 << 20).unwrap();
     }
     let only = |v: &str| {
         let (dir, notify) = (dir_on(&disk), Arc::new(Silent));
-        let (s, v) = (store.clone(), Some(v));
+        let (s, v) = (store.clone(), Some(test_id(v)));
         NodeLease::start_with_log(s, "r", "n", patient(), dir, notify, v, Default::default())
             .unwrap()
     };
     let first = only("v");
     let id = ready(&first).id();
-    drop(acquire_volume(&store, "r", "v", &first.lease, |_| {}).unwrap());
+    drop(acquire_volume(&store, "r", test_id("v"), &first.lease, |_| {}).unwrap());
     let session = first.lease.session();
     drop(first);
     let same = only("v");
@@ -493,7 +495,7 @@ fn a_server_of_one_volume_ends_a_session_with_others() {
     assert!(other.left.is_empty());
     assert_eq!(ready(&other).id(), id);
     let b = NodeLease::start(store.clone(), "r", "b", patient()).unwrap();
-    let (_, _, why) = acquire_volume(&store, "r", "v", &b, |_| {}).unwrap();
+    let (_, _, why) = acquire_volume(&store, "r", test_id("v"), &b, |_| {}).unwrap();
     assert_eq!(why, Free::Broken);
 }
 
@@ -526,7 +528,7 @@ fn another_process() {
         margin: Duration::from_secs(1),
     };
     let s = start(&store, policy, log).unwrap();
-    let (mut fs, _sink, _) = acquire_volume(&store, "r", "v", &s.lease, |_| {}).unwrap();
+    let (mut fs, _sink, _) = acquire_volume(&store, "r", test_id("v"), &s.lease, |_| {}).unwrap();
     let name = format!("by{}", std::process::id());
     fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
     fs.commit().unwrap();
@@ -599,7 +601,7 @@ fn copy_dir(from: &Path, to: &Path) {
 fn a_killed_process_is_followed_at_once() {
     let dir = TempDir::new("kill");
     let store: Arc<dyn Bucket> = Arc::new(DirBucket::new(&dir.0.join("bucket")));
-    create_volume(store.clone(), "r", "v", "mkfs", 1 << 20).unwrap();
+    create_volume(store.clone(), "r", test_id("v"), "mkfs", 1 << 20).unwrap();
     let first = Process::start(&dir.0, 600, Some("log"), None);
     let (how, session) = first.1.split_once(' ').unwrap();
     assert_eq!(how, "New");
@@ -630,7 +632,7 @@ fn without_the_proof_a_killed_process_is_waited_for() {
             s.spawn(move || {
                 let dir = TempDir::new(case);
                 let store: Arc<dyn Bucket> = Arc::new(DirBucket::new(&dir.0.join("bucket")));
-                create_volume(store.clone(), "r", "v", "mkfs", 1 << 20).unwrap();
+                create_volume(store.clone(), "r", test_id("v"), "mkfs", 1 << 20).unwrap();
                 let first = Process::start(&dir.0, 1, Some("log"), None);
                 let session = first.1.split_once(' ').unwrap().1.to_string();
                 drop(first);

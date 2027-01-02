@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, PreparedCommit, ROOT_INO};
 use churnfs_core::volume::{VolumeCommit, INODE_STEP, SNAP_STEP};
+use churnfs_object::keys::test_id;
 use churnfs_object::segtable::{
     Change, Entry, Live, Location, ObjectName, Page, PageRef, PageSource, Stamp, TableError,
     TableRoot, MERGE_BYTES,
@@ -78,7 +79,7 @@ impl PageSource for Pages {
 }
 
 fn keys() -> VolumeKeys {
-    VolumeKeys::new("r", "v").unwrap()
+    VolumeKeys::new("r", test_id("v")).unwrap()
 }
 
 /// What the changes add up to.
@@ -239,7 +240,7 @@ struct Run {
 impl Run {
     fn new(seed: u64) -> Self {
         let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let (fs, vol) = create_volume(net.clone(), "r", "v", "n0", 1 << 24).unwrap();
+        let (fs, vol) = create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 24).unwrap();
         // With odd seeds, objects are deleted and segments moved meanwhile.
         let policy = match seed % 2 {
             0 => GcPolicy::default(),
@@ -295,7 +296,7 @@ impl Run {
 
     fn head(&self) -> Manifest {
         let bucket = Arc::clone(&self.net) as Arc<dyn Bucket>;
-        let (fs, m) = open_volume_read_only(bucket, "r", "v", None).unwrap();
+        let (fs, m) = open_volume_read_only(bucket, "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         m
     }
@@ -373,7 +374,7 @@ impl Run {
         }
         self.takeovers += 1;
         let node = format!("n{}", self.takeovers);
-        let (fs, vol) = open_volume(self.net.clone(), "r", "v", &node).unwrap();
+        let (fs, vol) = open_volume(self.net.clone(), "r", test_id("v"), &node).unwrap();
         vol.set_gc_policy(self.policy.clone());
         // The takeover itself changes no block.
         self.model.gen += 1;

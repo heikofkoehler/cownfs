@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
@@ -89,7 +90,7 @@ fn quiet() -> GcPolicy {
 fn cost(extents: u64) -> [u64; 3] {
     const WRITE: u64 = 256;
     let store = Arc::new(Counting::default());
-    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
+    let (mut fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 31).unwrap();
     volume.set_gc_policy(quiet());
     volume.device().set_cache_segments(16);
     let mut ino = 0;
@@ -109,7 +110,7 @@ fn cost(extents: u64) -> [u64; 3] {
     volume.wait_gc();
     drop((fs, volume));
 
-    let (mut fs, volume) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+    let (mut fs, volume) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
     volume.set_gc_policy(quiet());
     volume.wait_gc();
     volume.device().set_cache_segments(0);
@@ -157,7 +158,7 @@ fn creation_cost_is_constant_for_ten_million() {
 /// the call returns, and until all is done.
 fn deletion_cost(files: u64, snapshots: u64) -> [u64; 2] {
     let store = Arc::new(Counting::default());
-    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
+    let (mut fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 31).unwrap();
     volume.set_gc_policy(quiet());
     for n in 0..files {
         let name = format!("f{n}");
@@ -176,7 +177,7 @@ fn deletion_cost(files: u64, snapshots: u64) -> [u64; 2] {
     volume.wait_gc();
     drop((fs, volume));
 
-    let (mut fs, volume) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+    let (mut fs, volume) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
     volume.set_gc_policy(quiet());
     volume.wait_gc();
     volume.device().set_cache_segments(0);
@@ -221,9 +222,12 @@ fn deletion_cost_is_that_of_the_change() {
 /// same whether it has snapshots or not.
 #[test]
 fn live_nodes_are_those_of_the_live_trees() {
+    // Both begin with the same one: with the same key for the hash of names.
+    let new = Arc::new(MemObjectStore::new());
+    drop(create_volume(new.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap());
     let nodes = |snapshots: bool| {
-        let store = Arc::new(MemObjectStore::new());
-        let (mut fs, mut volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 20).unwrap();
+        let store = Arc::new(common::copy_of(&new));
+        let (mut fs, mut volume) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
         let mut out = Vec::new();
         for round in 0..4u64 {
             for i in 0..60 {
@@ -241,7 +245,7 @@ fn live_nodes_are_those_of_the_live_trees() {
             fs.commit().unwrap();
             fs.check().unwrap();
             drop((fs, volume));
-            (fs, volume) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+            (fs, volume) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
             fs.check().unwrap();
             let roots = volume.last_manifest().roots;
             out.push([&roots.inodes, &roots.dirs, &roots.extents].map(|r| r.live_nodes));
@@ -251,22 +255,34 @@ fn live_nodes_are_those_of_the_live_trees() {
     assert_eq!(nodes(true), nodes(false));
 }
 
-/// Volumes of an older build have no companion records, and count other nodes.
+/// Volumes of older builds have no companion records, count other nodes, and
+/// have names in their keys.
 #[test]
-fn a_volume_of_version_1_is_refused() {
+fn a_volume_of_an_earlier_version_is_refused() {
     let store = Arc::new(MemObjectStore::new());
-    let (fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let generation = volume.last_manifest().generation;
     drop((fs, volume));
-    let key = VolumeKeys::new("r", "v").unwrap().manifest(generation);
+    let key = VolumeKeys::new("r", test_id("v"))
+        .unwrap()
+        .manifest(generation);
     let mut raw = store.get(&key).unwrap().unwrap();
-    assert_eq!(raw[8..12], 2u32.to_le_bytes());
-    raw[8..12].copy_from_slice(&1u32.to_le_bytes());
-    store.put(&key, raw).unwrap();
-    let e = open_volume(store.clone(), "r", "v", "n1").err().unwrap();
-    assert!(format!("{e:?}").contains("version 1"), "{e:?}");
-    let e = open_volume_read_only(store, "r", "v", None).err().unwrap();
-    assert!(format!("{e:?}").contains("version 1"), "{e:?}");
+    assert_eq!(raw[8..12], 4u32.to_le_bytes());
+    for version in [1u32, 2, 3] {
+        raw[8..12].copy_from_slice(&version.to_le_bytes());
+        store.put(&key, raw.clone()).unwrap();
+        let what = format!("version {version} is of an earlier version of ChurnFS");
+        let keys = store.object_keys();
+        let e = open_volume(store.clone(), "r", test_id("v"), "n1")
+            .err()
+            .unwrap();
+        assert!(format!("{e:?}").contains(&what), "{e:?}");
+        let e = open_volume_read_only(store.clone(), "r", test_id("v"), None)
+            .err()
+            .unwrap();
+        assert!(format!("{e:?}").contains(&what), "{e:?}");
+        assert_eq!(store.object_keys(), keys);
+    }
 }
 
 // -- a commit that is under way, and new owners ------------------------------
@@ -282,7 +298,8 @@ impl Rig {
     /// With a committed file of 8 blocks of ones.
     fn new() -> Self {
         let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let (mut fs, volume) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+        let (mut fs, volume) =
+            create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
         volume.set_gc_policy(GcPolicy::eager());
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.write(ino, 0, &[1; 8 * B]).unwrap();
@@ -298,7 +315,7 @@ impl Rig {
 
     /// The owner crashes, or another node takes over.
     fn taken_over(&mut self, node: &str) {
-        let (fs, volume) = open_volume(self.net.clone(), "r", "v", node).unwrap();
+        let (fs, volume) = open_volume(self.net.clone(), "r", test_id("v"), node).unwrap();
         volume.set_gc_policy(GcPolicy::eager());
         volume.wait_gc();
         (self.fs, self.volume) = (fs, volume);
@@ -398,7 +415,8 @@ fn a_snapshot_during_an_upload() {
             handle.write().unwrap();
             r.fs.finish_sync(p).unwrap();
             // The commit has neither the snapshot nor what came after it.
-            let (stored, _) = open_volume_read_only(r.net.clone(), "r", "v", None).unwrap();
+            let (stored, _) =
+                open_volume_read_only(r.net.clone(), "r", test_id("v"), None).unwrap();
             assert!(stored.read(r.ino, 0, 8 * B).unwrap() == staged);
             assert_eq!(stored.snapshot_list().unwrap(), []);
             stored.check().unwrap();
@@ -559,7 +577,7 @@ fn a_deletion_goes_on_with_another_owner() {
         r.fs.check().unwrap();
         assert!(r.of(a) == old);
         // What a reader sees is the same, and it does not work on it.
-        let (stored, _) = open_volume_read_only(r.net.clone(), "r", "v", None).unwrap();
+        let (stored, _) = open_volume_read_only(r.net.clone(), "r", test_id("v"), None).unwrap();
         assert_eq!(stored.snapshot_list().unwrap(), [(a, b"a".to_vec())]);
         assert!(!stored.has_snapshot_work());
         stored.check().unwrap();
@@ -623,7 +641,7 @@ fn a_deletion_during_a_planned_move() {
 /// one, which gets them all.
 fn batch_times(runs: u64, len: u64, older: bool) -> Vec<Duration> {
     let store = Arc::new(SparseMemStore::default());
-    let (mut fs, volume) = create_volume(store, "r", "v", "n1", 1 << 31).unwrap();
+    let (mut fs, volume) = create_volume(store, "r", test_id("v"), "n1", 1 << 31).unwrap();
     volume.set_gc_policy(quiet());
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let all = runs * 2 * len;
@@ -730,7 +748,8 @@ fn model(seed: u64, steps: usize) -> usize {
         compact_live_percent: 90,
         ..GcPolicy::eager()
     };
-    let (mut fs, mut volume) = create_volume(net.clone(), "r", "v", "n0", 1 << 20).unwrap();
+    let (mut fs, mut volume) =
+        create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 20).unwrap();
     volume.set_gc_policy(policy.clone());
     let mut now = World::default();
     // By the generation that holds it.
@@ -793,7 +812,7 @@ fn model(seed: u64, steps: usize) -> usize {
                     net.heal();
                 }
                 let node = format!("n{step}");
-                (fs, volume) = open_volume(net.clone(), "r", "v", &node).unwrap();
+                (fs, volume) = open_volume(net.clone(), "r", test_id("v"), &node).unwrap();
                 volume.set_gc_policy(policy.clone());
                 // A new owner begins with a commit that changes nothing.
                 let generation = fs.generation();

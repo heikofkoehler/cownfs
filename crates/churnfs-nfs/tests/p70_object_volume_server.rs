@@ -22,8 +22,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::{NFS4ERR_RECLAIM_BAD, NFS4ERR_STALE_STATEID, WRITE_LT};
 use churnfs_object::{
-    acquire_volume, open_volume, Bucket, LivenessPolicy, NodeLease, S3Bucket, VolumeKeys,
+    acquire_volume, open_volume, Bucket, LivenessPolicy, NodeLease, S3Bucket, VolumeId, VolumeKeys,
+    VolumeUri,
 };
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
@@ -100,9 +102,12 @@ impl Server {
         let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_churnfs-server")));
+        if !extra.contains(&"--grace-period-secs") {
+            cmd.args(["--grace-period-secs", "0"]);
+        }
         let child = cmd
             .env("AWS_ENDPOINT_URL", store)
-            .args(["--node-id", node, "--grace-period-secs", "0"])
+            .args(["--node-id", node])
             .args(extra)
             .arg(uri)
             .arg(addr.to_string())
@@ -229,10 +234,13 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
 
     // Restart of a after a crash: once the first process has surely ended, the
-    // next one takes the volume over and keeps the data.
+    // next one takes the volume over and keeps the data. This one is told the
+    // uuid and not the name.
     drop(ca);
     drop(a);
-    a = Server::start_with(&uri, "node-a", FAST);
+    let id = VolumeId(uuid).to_string();
+    let by_uuid = format!("{}/{id}", uri.rsplit_once('/').unwrap().0);
+    a = Server::start_with(&by_uuid, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     assert_eq!(root_uuid(&mut ca), uuid, "uuid is the volume's");
     let ino = lookup_ino(&mut ca, &uuid, b"from-a");
@@ -271,6 +279,10 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     // fsck reads the newest generation without taking ownership.
     let out = run("churnfs-fsck", &[&uri]);
     let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with(&format!("volume: {uri} is {id}\n")));
+    let same = run("churnfs-fsck", &[&by_uuid]);
+    let same = String::from_utf8_lossy(&same.stdout).replace(&by_uuid, &uri);
+    assert_eq!(same, text);
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");
     assert!(text.contains("trees OK"), "{text}");
@@ -302,8 +314,10 @@ fn fsck_deletes_what_an_earlier_owner_left() {
         .unwrap(),
     );
     // mkfs was the first owner.
-    drop(open_volume(store.clone(), "p70", &vol, "n2").unwrap());
-    let keys = VolumeKeys::new("p70", &vol).unwrap();
+    let found = churnfs_object::names::look_up(store.as_ref(), "p70", &vol).unwrap();
+    let id = found.expect("mkfs gave it the name");
+    drop(open_volume(store.clone(), "p70", id, "n2").unwrap());
+    let keys = VolumeKeys::new("p70", id).unwrap();
     let (old, new) = (keys.segment(1, 0x999), keys.segment(2, 0x999));
     for k in [&old, &new] {
         store.put_create(k, vec![7; 100]).unwrap();
@@ -403,7 +417,9 @@ fn a_log_is_given_up_only_if_told() {
     let (at, key) = (endpoint(), "minioadmin");
     let store = S3Bucket::connect(&at, &bucket(), "us-east-1", key, key).unwrap();
     let store: Arc<dyn Bucket> = Arc::new(store);
-    let keys = VolumeKeys::new("p70", &vol).unwrap();
+    let id = VolumeUri::parse(&uri).unwrap().volume;
+    let id = churnfs_object::names::resolve(store.as_ref(), "p70", &id).unwrap();
+    let keys = VolumeKeys::new("p70", id).unwrap();
     let log = churnfs_object::ManifestLog::in_bucket(store.clone(), &keys);
     let newest = || log.head(0).unwrap().unwrap();
     // No server writes a log yet: this is what one would leave.
@@ -414,7 +430,7 @@ fn a_log_is_given_up_only_if_told() {
             margin: Duration::from_millis(500),
         };
         let lease = NodeLease::start(store.clone(), "p70", node, policy).unwrap();
-        let (mut fs, sink, _) = acquire_volume(&store, "p70", &vol, &lease, |_| {}).unwrap();
+        let (mut fs, sink, _) = acquire_volume(&store, "p70", id, &lease, |_| {}).unwrap();
         sink.debug_set_mark(&mut fs, [7; 16]).unwrap();
         fs.create(ROOT_INO, node.as_bytes(), 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
@@ -458,8 +474,7 @@ fn a_log_is_given_up_only_if_told() {
         refused("node-c", &extra, why);
     }
     assert!(newest() == before);
-    let uuid: String = before.uuid.iter().map(|b| format!("{b:02x}")).collect();
-    let one = format!("--accept-log-loss={uuid}");
+    let one = format!("--accept-log-loss={id}");
     let extra = [FAST, &[&one]].concat();
     let _c = Server::start_with(&uri, "node-c", &extra);
     let m = newest();
@@ -522,15 +537,112 @@ fn standby_takes_over_after_the_owner_dies() {
     b.terminate();
     assert_eq!(b.wait_exit(5), Some(0), "clean stop");
     drop(cb);
-    let start = Instant::now();
-    let c = Server::start_with(&uri, "node-c", FAST);
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "c waited for a stopped owner"
-    );
+    // Whoever waits for a silent owner would need two minutes with this.
+    const SLOW: &[&str] = &["--stale-ms", "120000"];
+    let c = Server::start_with(&uri, "node-c", SLOW);
     let mut cc = NfsClient::connect(&c.addr);
     let ino = lookup_ino(&mut cc, &uuid, b"before");
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+/// A server with `--state-wal` starts again, and its volume may have lost changes
+/// that clients were told of. Then a lock from the WAL is worth nothing: the
+/// client reclaims, and gets its open back but not the lock. No server of this
+/// version writes the mark of a log that says so, so the test does.
+#[test]
+fn a_lock_in_the_wal_does_not_outlive_a_loss() {
+    let root = format!("p70w-{}", std::process::id());
+    let uri = format!("s3://{}/{root}/vol1", bucket());
+    if !store_available(&uri) {
+        return;
+    }
+    let wal = std::env::temp_dir().join(format!("{root}.wal"));
+    let _ = std::fs::remove_file(&wal);
+    let flags = [FAST, &["--state-wal", wal.to_str().unwrap()]].concat();
+    let stop = |mut s: Server| {
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    };
+    let lock = |open: &[u8; 16], uuid: &[u8; 16], ino, client, reclaim| {
+        let mut ops = Ops::new();
+        ops.putfh(uuid, ino);
+        ops.lock_new_reclaim(2, client, WRITE_LT, 0, 10, open, b"l", reclaim);
+        ops
+    };
+    let unlock = |c: &mut NfsClient, n, id: &[u8; 16], at| {
+        let mut ops = Ops::new();
+        ops.locku(WRITE_LT, n, id, at, 1);
+        c.call(b"locku", ops).1.pop().unwrap()
+    };
+
+    let a = Server::start_with(&uri, "node-a", &flags);
+    let mut c = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut c);
+    let ino = write_file(&mut c, &uuid, b"f", b"data");
+    let client = establish_client(&mut c, b"w");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.open_step(1, client, b"o", 3, 0, 0, &[], 0, b"f");
+    let Reply::Open { stateid: open } = c.check_ok(b"open", ops)[1] else {
+        panic!("no open")
+    };
+    let locked = c.check_ok(b"lock", lock(&open, &uuid, ino, client, false));
+    let Reply::Lock { stateid: locked } = locked[1] else {
+        panic!("no lock")
+    };
+    stop(a);
+
+    // Without a loss the lock goes on.
+    let b = Server::start_with(&uri, "node-b", &flags);
+    let mut c = NfsClient::connect(&b.addr);
+    let Reply::Lock { stateid: locked } = unlock(&mut c, 1, &locked, 9) else {
+        panic!("the lock is gone")
+    };
+    stop(b);
+
+    let store = S3Bucket::connect(
+        &endpoint(),
+        &bucket(),
+        "us-east-1",
+        "minioadmin",
+        "minioadmin",
+    );
+    let store: Arc<dyn Bucket> = Arc::new(store.unwrap());
+    let keys = VolumeKeys::new(&root, VolumeId(uuid)).unwrap();
+    let log = churnfs_object::ManifestLog::in_bucket(store, &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut marked = head.next();
+    marked.log = Some(churnfs_object::manifest::LogMark {
+        log: [7; 16],
+        epoch: head.epoch,
+        seq: 1,
+        change: head.change_counter,
+        time: 1_700_000_000,
+    });
+    log.commit(&head, &marked).unwrap();
+
+    let in_grace = [&flags[..], &["--grace-period-secs", "3600"]].concat();
+    let d = Server::start_with(&uri, "node-c", &in_grace);
+    assert!(log.head(0).unwrap().unwrap().loss.unwrap().open);
+    let mut c = NfsClient::connect(&d.addr);
+    let status = |reply: Reply| match reply {
+        Reply::Err(status) => status,
+        r => panic!("{r:?}"),
+    };
+    let got = status(unlock(&mut c, 2, &locked, 5));
+    assert_eq!(got, NFS4ERR_STALE_STATEID);
+    let client = establish_client(&mut c, b"w");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.open_reclaim(client, b"o", 3);
+    let Reply::Open { stateid: open } = c.check_ok(b"reclaim", ops)[1] else {
+        panic!("no open")
+    };
+    let mut reclaim = c.call(b"lock", lock(&open, &uuid, ino, client, true)).1;
+    assert_eq!(status(reclaim.pop().unwrap()), NFS4ERR_RECLAIM_BAD);
+    drop(c);
+    stop(d);
+    let _ = std::fs::remove_file(&wal);
 }
 
 /// Passes connections on to the store, until it is cut.
@@ -686,13 +798,15 @@ fn planned_move_to_a_standby() {
             .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
             .sum()
     };
+    let of_volume = format!("volume=\"{}\"", VolumeId(uuid));
+    let of_volume = of_volume.as_str();
     assert!(
-        sum("churnfs_volume_commits_total", "volume=\"vol1\"") >= 1.0,
+        sum("churnfs_volume_commits_total", of_volume) >= 1.0,
         "{text}"
     );
     for (series, label) in [
-        ("churnfs_volume_serving", "volume=\"vol1\""),
-        ("churnfs_volume_seconds_since_confirmed", "volume=\"vol1\""),
+        ("churnfs_volume_serving", of_volume),
+        ("churnfs_volume_seconds_since_confirmed", of_volume),
         ("churnfs_s3_calls_total", "kind=\"manifest\""),
         ("churnfs_s3_calls_total", "kind=\"heartbeat\""),
         ("churnfs_s3_calls_total", "handle=\"liveness\""),

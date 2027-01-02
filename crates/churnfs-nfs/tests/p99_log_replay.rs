@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::AgentEvent;
+use churnfs_object::keys::VolumeId;
 use churnfs_object::local_log::Outcome;
 use churnfs_object::namespace::{Control, ControlLog};
 use churnfs_object::{Bucket, LivenessPolicy, Manifest, ManifestLog, VolumeKeys};
@@ -38,9 +39,13 @@ fn rig(volumes: usize, nodes: usize) -> Rig {
     })
 }
 
+fn id(rig: &Rig, vol: usize) -> VolumeId {
+    VolumeId(rig.vols[vol].uuid)
+}
+
 fn newest(rig: &Rig, vol: usize) -> Manifest {
     let store = Arc::clone(&rig.store) as Arc<dyn Bucket>;
-    let keys = VolumeKeys::new(ROOT, &rig.vols[vol].id).unwrap();
+    let keys = VolumeKeys::new(ROOT, id(rig, vol)).unwrap();
     ManifestLog::in_bucket(store, &keys)
         .head(0)
         .unwrap()
@@ -99,10 +104,8 @@ fn kill(rig: &mut Rig, names: &[&str]) {
 fn assign(rig: &Rig, to: &[(usize, &str)]) {
     let store = Arc::clone(&rig.store) as Arc<dyn Bucket>;
     let log = ControlLog::new(store, ROOT).unwrap();
-    let to = to
-        .iter()
-        .map(|(v, n)| (rig.vols[*v].id.clone(), n.to_string()));
-    let assignments: BTreeMap<String, String> = to.collect();
+    let to = to.iter().map(|(v, n)| (id(rig, *v), n.to_string()));
+    let assignments: BTreeMap<VolumeId, String> = to.collect();
     rig.until("the decision", |_| {
         let head = log.head().unwrap().unwrap();
         log.append(&Control {
@@ -141,7 +144,10 @@ fn a_node_that_was_killed_goes_on() {
     rig.start("n1");
     has(&rig, 0, "n1", &["a", "b"]);
     let n1 = rig.node("n1");
-    assert!(n1.noted("volume va: replayed 4 changes from the log of this node"));
+    assert!(n1.noted(&format!(
+        "volume {}: replayed 4 changes from the log of this node",
+        id(&rig, 0)
+    )));
     assert_eq!(newest(&rig, 0).session, before.session);
 }
 
@@ -158,7 +164,10 @@ fn a_volume_at_rest_is_given_away() {
     // One takeover to replay, and one for the new owner.
     assert_eq!(newest(&rig, 0).epoch, before.epoch + 2);
     let n1 = rig.node("n1");
-    assert!(n1.noted("volume va: given to n2, and was not opened here"));
+    assert!(n1.noted(&format!(
+        "volume {}: given to n2, and was not opened here",
+        id(&rig, 0)
+    )));
     assert!(!n1.saw(|e| !matches!(e, AgentEvent::Note(_))), "n1 goes on");
     assert!(n1.agent.lease().left().is_empty());
 }

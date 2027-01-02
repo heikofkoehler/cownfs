@@ -19,6 +19,7 @@ use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::keys::test_id;
 use crate::liveness::{why_free, Free, SessionObject, SessionState};
 use crate::local_log::{LastBeat, LogId, Place};
 use crate::manifest::{Manifest, MarkFate, Numbers, TakeOver};
@@ -410,7 +411,7 @@ type Steps = Vec<(&'static str, World)>;
 
 impl World {
     fn new(limits: Limits) -> World {
-        let first = Manifest::genesis("v", US, [1; 16], 1 << 20);
+        let first = Manifest::genesis(test_id("v"), US, 1 << 20);
         let mut w = World {
             newest: Stored(Rc::new(first), 0),
             late: None,

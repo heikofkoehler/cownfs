@@ -19,7 +19,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-use super::{DirKey, ExtentKey, Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
+use super::{ExtentKey, Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
 use crate::health::patiently;
 use crate::store::StoreError;
 use crate::wanted::Wanted;
@@ -686,7 +686,7 @@ impl Fs {
     fn read_what_it_needs(&self, op: &Op) {
         let entry = |dir: u64, name: &[u8]| {
             let _ = self.getattr(dir);
-            let _ = DirKey::new(dir, name).map(|key| self.dirs.get(&key));
+            let _ = self.place(dir, name);
             if let Ok(Some((ino, _))) = self.lookup(dir, name) {
                 let _ = self.getattr(ino);
             }

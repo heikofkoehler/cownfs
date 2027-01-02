@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, gc, open_volume, Bucket, BucketOp, Fault, FaultBucket, GcPolicy, MemObjectStore,
     ObjectVolume, VolumeKeys,
@@ -25,16 +26,16 @@ fn errors(v: &ObjectVolume, step: &str) -> u64 {
 #[test]
 fn failed_garbage_collection_is_counted() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, _) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     change(&mut fs, "a").unwrap();
     drop(fs);
     // What the first owner left behind.
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let orphan = keys.segment(1, 0x999);
     store.put_create(&orphan, vec![7; 100]).unwrap();
 
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (mut fs, v) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, v) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
     v.set_gc_policy(GcPolicy::eager());
     let before = v.stats();
     assert_eq!((before.commits, before.gc_runs), (0, 0));
@@ -90,7 +91,7 @@ fn failed_garbage_collection_is_counted() {
 #[test]
 fn failed_commits_are_counted() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, v) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, v) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     v.set_gc_policy(GcPolicy {
         orphan_scan_interval: HOUR,
         ..v.gc_policy()
@@ -116,10 +117,10 @@ fn failed_commits_are_counted() {
 fn the_numbers_do_not_wait_for_the_store() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let gate = Gate::new(store.clone());
-    let (mut fs, v) = create_volume(gate.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, v) = create_volume(gate.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     change(&mut fs, "a").unwrap();
     v.wait_gc();
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let size = |gen| store.get(&keys.manifest(gen)).unwrap().unwrap().len() as u64;
     let before = v.stats();
     assert_eq!(before.manifest_bytes, size(before.generation));
