@@ -374,6 +374,8 @@ pub struct Line {
     store: Arc<MemObjectStore>,
     /// Requests hold it for reading while they run.
     cut: RwLock<bool>,
+    /// See [`Self::give_up`].
+    hopeless: AtomicBool,
     ends: Mutex<Ends>,
     spoiled: Arc<Spoiled>,
     hold: Mutex<Hold>,
@@ -397,6 +399,7 @@ impl Line {
             node: node.to_string(),
             store,
             cut: RwLock::new(false),
+            hopeless: AtomicBool::new(false),
             ends: Mutex::new(Ends::No),
             spoiled,
             hold: Mutex::new(Hold::No),
@@ -419,6 +422,13 @@ impl Line {
     /// From the return on, no request of the node reaches the store.
     pub fn cut(&self) {
         *self.cut.write().unwrap() = true;
+    }
+
+    /// Cut for good, and this is no outage that somebody would wait out: the
+    /// process is to end.
+    pub fn give_up(&self) {
+        self.hopeless.store(true, SeqCst);
+        self.cut();
     }
 
     /// So many more requests pass, `fate` is that of the one after them, and then
@@ -511,6 +521,9 @@ impl Line {
         // Under way as long as this lives.
         let line = self.cut.read().unwrap();
         let fate = self.fate(key);
+        if self.hopeless.load(SeqCst) {
+            return Err(io::Error::other("the process ends").into());
+        }
         if *line || fate == Some(Fate::Lost) {
             return Err(failed("the line is cut").into());
         }
