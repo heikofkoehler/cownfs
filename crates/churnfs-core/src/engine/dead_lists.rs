@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::record::Logged;
 use super::snapshots::{wrong, Newest, Wrong};
 use super::{Ahead, Fs, FsError};
 use crate::btree::{BTree, Step};
@@ -238,7 +239,7 @@ impl Fs {
         if (newer + older) as u64 > 2 * limits().1 {
             return Ok(true);
         }
-        let done = self.run_change(Self::do_snapshot_work);
+        let done = self.run_change(Logged::Invisible, |()| 0, Self::do_snapshot_work);
         self.keep_nodes(false);
         match done {
             Ok(()) => Ok(!self.closing.is_empty()),

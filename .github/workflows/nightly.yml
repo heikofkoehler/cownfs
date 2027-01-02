@@ -233,6 +233,29 @@ jobs:
             fi
           done
 
+  replay:
+    name: Changes repeated from the local log (random orders)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. A failure prints its seed; to replay
+      # it, set CHURNFS_REPLAY_SEED.
+      - name: From every commit (10 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          CHURNFS_REPLAY_SECS: 600
+        run: |
+          cargo test --release -p churnfs-core --lib \
+            a_replay_from_every_commit_ends_the_same_nightly \
+            -- --ignored --nocapture 2>&1 | tee replay.log
+          if ! grep -qE 'replay model: [1-9][0-9]* records' replay.log; then
+            echo "::error::the replay model checked nothing"
+            exit 1
+          fi
+
   chaos:
     name: T7 chaos (1h SIGKILL loop)
     runs-on: ubuntu-latest

@@ -437,13 +437,15 @@ number (2), a length (4) and its content.
 | 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
 | 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
 | 17 | freed blocks | version of the section (2) = 1, then two lists of ranges: freed by this commit, and by earlier ones. Each list: the number of ranges, then for each the gap to the end of the range before (of the first, its start) and its length | read-only |
+| 18 | snapshots | what an open must know of them: version of the section (2) = 1, number of the newest one that is not being deleted (8), its boundary (8), 1 if the tree of the [dead lists](#dead-lists) has rows of work, else 0 (1). Number and boundary are 0 if there is none | read-only |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
 Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
-refused: there is no conversion. The version is 2. Version 1 had neither packs nor
+refused: there is no conversion. So is one without section 18, which a test build from
+before it made. The version is 2. Version 1 had neither packs nor
 [companion records](#companion-records) of snapshots, and is refused too.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
@@ -541,18 +543,18 @@ Example, in a new volume (sizes measured with the store used in the tests):
 
 | Action | Segment object | Manifest object |
 |---|---|---|
-| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 344 bytes |
-| a server opens the volume | none | generation 2 with its name, 386 bytes |
-| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 415 bytes |
-| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 425 bytes |
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 369 bytes |
+| a server opens the volume | none | generation 2 with its name, 411 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 440 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 450 bytes |
 
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
 
 ## The local log
 
-Files in a directory of the node, not in the bucket. No server writes them yet (3.35 to
-3.37). How the log works is in
+Files in a directory of the node, not in the bucket. No server writes them yet (3.36
+and 3.37). How the log works is in
 [local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
 little-endian.
 
@@ -604,7 +606,38 @@ to this `seq`, and nothing of an earlier epoch, is needed any more.
 
 A group has consecutive records of one volume: volume (16 bytes), epoch (8), `seq` of the
 first record (8), number of records (4), length of the rest (4). Then, for each record, its
-length (4) and its bytes. What is in a record comes with item 3.35.
+length (4) and its bytes.
+
+**A record** is one change of the volume. What makes one, and how it is repeated, is in
+[local-log-design.md](local-log-design.md#2-what-is-logged).
+
+| Bytes | Field |
+|---|---|
+| 0 | Version, 1 |
+| 1 | Kind |
+| 2–7 | 0 |
+| 8–15 | Time, in seconds |
+| 16–23, 24–31 | The first change value of the change, and the next one after it |
+| 32–39 | Number of the new inode, or 0 |
+| 40… | The arguments, without gaps |
+
+| Kind | Arguments (bytes) |
+|---|---|
+| 1 create | directory (8), mode (4), uid (4), gid (4), attributes, name |
+| 2 mkdir | directory (8), mode (4), uid (4), gid (4), name |
+| 3 symlink | directory (8), uid (4), gid (4), name, then the target up to the end |
+| 4 link | inode (8), directory (8), name |
+| 5 unlink, 6 rmdir | directory (8), name |
+| 7 rename | old directory (8), new directory (8), old name, new name |
+| 8 write | inode (8), offset (8), 1 if the mode changes too or 0 (1), that mode or 0 (4), then the data up to the end |
+| 9 truncate | inode (8), size (8) |
+| 10 setattr | inode (8), attributes |
+
+A name is its length (2) and its bytes. Attributes are one byte of bits and then those whose
+bit is set, in this order: mode (1; 4 bytes), uid (2; 4 bytes), gid (4; 4 bytes), size (8; 8
+bytes), atime (16; 8 bytes), mtime (32; 8 bytes). A build refuses a record with another version
+or kind, with other bits, or with bytes left over. The limits that a change checks, such as the
+largest size of a file, belong to the version.
 
 ## Backup files
 
@@ -652,7 +685,7 @@ stored. These steps change what this document describes:
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log. The [log itself](#the-local-log) gets its records with 3.35 |
+| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log |
 | [V3.4](plan-items.md#v34-create-list-and-delete-snapshots-through-the-cluster-f-m) | A snapshot records who made it, a hash of the call, an expiry and the number of its forks |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |

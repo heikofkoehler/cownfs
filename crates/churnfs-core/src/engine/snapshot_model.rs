@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::dead_lists::{LIMITS, T_DEAD};
-use super::snapshots::{SnapInfo, WRONG, WRONG_LIMIT};
+use super::snapshots::{SnapInfo, SNAPS_END, WRONG, WRONG_LIMIT};
 use super::*;
 use crate::space::{BumpSpace, SpaceTotals};
-use crate::volume::{SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState};
+use crate::volume::{SinkError, SnapHead, VolumeCommit, VolumeMeta, VolumeSink, VolumeState};
 
 const SEGMENT: u64 = 16;
 const SIZE: u64 = 1 << 20;
@@ -125,6 +125,29 @@ impl Store {
     fn open(self: &Arc<Self>) -> Fs {
         let state = self.state();
         Fs::open_volume(self.clone(), Some(self.clone()), &state).unwrap()
+    }
+
+    /// What the trees of the last commit say of the snapshots. An open takes
+    /// it from beside them.
+    fn snap_head_of_trees(self: &Arc<Self>) -> SnapHead {
+        let (mut meta, t) = self.last();
+        meta.snaps = SnapHead {
+            work: true, // look
+            ..Default::default()
+        };
+        let space = BumpSpace::restore(SEGMENT, t.logical_size, t.next_block, t.in_use);
+        let space = space.unwrap();
+        let fs = Fs::open_volume(self.clone(), None, &VolumeState { meta, space }).unwrap();
+        let Newest { id, boundary } = fs.newest_before(SNAPS_END).unwrap();
+        SnapHead {
+            newest: id,
+            boundary,
+            work: !fs.closing.is_empty(),
+        }
+    }
+
+    fn last(&self) -> (VolumeMeta, SpaceTotals) {
+        self.0.lock().unwrap().last.clone().expect("a commit")
     }
 
     fn state(&self) -> VolumeState {
@@ -273,6 +296,10 @@ impl Model {
         if self.fs.write_sync(&p).is_err() {
             return false;
         }
+        if self.rule == Rule::Right {
+            let stored = self.store.last().0.snaps;
+            assert_eq!(stored, self.store.snap_head_of_trees());
+        }
         self.fs.finish_sync(p).unwrap()
     }
 
@@ -312,8 +339,10 @@ impl Model {
 
     fn snapshot(&mut self) -> u64 {
         let space = self.fs.volume_space().unwrap();
-        let info = counted(&self.fs, space.next_block().next_multiple_of(SEGMENT));
+        let mut info = counted(&self.fs, space.next_block().next_multiple_of(SEGMENT));
         let id = self.fs.snapshot_create(b"s").unwrap();
+        // A change begins with a look at the clock.
+        info.time_high_water = self.fs.timestamp_high_water();
         let files = self.now.files.clone();
         let copy = Copy { files, info };
         self.now.snaps.insert(id, copy);
@@ -704,6 +733,80 @@ fn a_deletion_survives_a_crash_at_every_commit() {
     assert_eq!(space(&mut m), without + 1);
 }
 
+/// The newest snapshot is deleted, and the next owner does not finish that
+/// before it changes the volume: what it lets go is the older one's.
+#[test]
+fn an_open_knows_the_newest_snapshot_that_stays() {
+    let mut m = Model::new(Rule::Right, 10, 10);
+    m.write(b"a", 0, &[1; 3 * B]);
+    let older = m.snapshot();
+    m.write(b"a", B, &[2; B]);
+    let newer = m.snapshot();
+    m.commit();
+    m.delete(newer);
+    m.commit();
+    m.crash();
+    assert_eq!(m.fs.shared.lock().unwrap().newest.id, older);
+    assert_eq!(m.fs.closing, [newer]);
+    let listed = |fs: &Fs| -> u64 {
+        let dead = fs.dead.lock().unwrap();
+        let rows = dead.as_ref().unwrap().to_sorted_vec().unwrap();
+        let rows = rows.iter().filter(|(k, _)| k.snap == older);
+        rows.map(|(k, end)| end - k.from).sum()
+    };
+    let before = listed(&m.fs);
+    m.write(b"a", 0, &[3; B]);
+    m.commit();
+    assert!(listed(&m.fs) > before);
+    m.check_all();
+    m.delete_all();
+}
+
+/// If a commit says something else than the trees, the check finds it: the
+/// blocks of a snapshot would be given out again.
+#[test]
+fn a_wrong_answer_about_the_snapshots_is_found() {
+    let mut m = Model::new(Rule::Right, 10, 10);
+    m.write(b"a", 0, &[1; 3 * B]);
+    let first = m.snapshot();
+    m.write(b"a", 0, &[2; B]);
+    m.snapshot();
+    m.write(b"a", B, &[3; B]);
+    let last = m.snapshot();
+    m.commit();
+    m.delete(last);
+    m.commit();
+    let state = m.store.state();
+    let check = |snaps| {
+        let mut state = state.clone();
+        state.meta.snaps = snaps;
+        Fs::open_volume(m.store.clone(), None, &state)?.check()
+    };
+    let right = state.meta.snaps;
+    assert!(right.work && right.newest > first);
+    check(right).unwrap();
+    let boundary = m.now.snaps[&first].info.boundary;
+    for wrong in [
+        SnapHead {
+            newest: 0,
+            boundary: 0,
+            ..right
+        },
+        SnapHead {
+            newest: first,
+            boundary,
+            ..right
+        },
+        SnapHead { boundary, ..right },
+        SnapHead {
+            work: false,
+            ..right
+        },
+    ] {
+        assert!(check(wrong).is_err(), "{wrong:?}");
+    }
+}
+
 /// What is on the lists is the next commit's: no step of a client waits for
 /// them, and a volume without snapshots has none.
 #[test]
@@ -763,8 +866,10 @@ fn unknown_work_refuses_a_writer() {
     let dead = fs.dead.get_mut().unwrap().as_mut().unwrap();
     dead.insert(row, 0).unwrap();
     fs.mark_txg_dirty();
+    m.rule = Rule::NotOfThisCommit; // the engine does not know the row
     m.commit();
-    let state = m.store.state();
+    let mut state = m.store.state();
+    state.meta.snaps.work = true; // as who wrote it would say
     let open = |sink| Fs::open_volume(m.store.clone(), sink, &state);
     let refused = open(Some(m.store.clone()));
     let refused = refused.err().expect("refused").to_string();

@@ -576,7 +576,7 @@ mod tests {
         let (tiers, dev) = device();
         tiers.quick.store(true, Relaxed);
         let (arena, root) = arena_on(dev, T);
-        let mut tree = BTree::<u64, u64, _, T>::open(arena.clone(), root, 0);
+        let mut tree = BTree::<u64, u64, _, T>::open(arena.clone(), root, 0).counted(1);
         for _ in 0..400 {
             tree.insert(rnd(500), 0).unwrap();
         }
@@ -605,7 +605,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let before = (tree.root_id(), tree.len(), arena.changes(), arena.live());
+            let before = (tree.root_id(), tree.len(), arena.changes(), tree.nodes());
             let mut w = Wanted::default();
             for fetches in 0.. {
                 assert!(fetches < 40, "seed {seed}, round {round}: no end");
@@ -619,7 +619,7 @@ mod tests {
                 arena.keep_nodes(false);
                 w.fetch().unwrap();
             }
-            let now = (tree.root_id(), tree.len(), arena.changes(), arena.live());
+            let now = (tree.root_id(), tree.len(), arena.changes(), tree.nodes());
             assert_eq!(before, now, "foresee changed something");
             let asked = tiers.asked();
             w.at_hand(|| {
