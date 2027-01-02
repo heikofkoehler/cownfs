@@ -68,9 +68,10 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 20_000;
 ///
 /// It keeps freed memory in up to 8 heaps for each CPU, several MB in each
 /// once large requests went through: hundreds of MB with 18 CPUs. Now it is
-/// about 10 MB in each of at most 32. The thresholds are needed too. Without
-/// them glibc takes them from the largest block that was ever freed, and can
-/// shrink and grow a heap again for each request.
+/// about 10 MB in each of at most 32, and up to 20 MB with object volumes.
+/// The thresholds are needed too. Without them glibc takes them from the
+/// largest block that was ever freed, and can shrink and grow a heap again for
+/// each request.
 pub fn limit_heaps() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

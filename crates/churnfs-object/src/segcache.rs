@@ -136,7 +136,9 @@ struct Gone {
 
 /// Pages are small pieces of the heaps of glibc, which keep what is freed
 /// ([`crate::blocks`]). After so many bytes of them, the free memory
-/// of all heaps goes back to the kernel. That takes some milliseconds.
+/// of all heaps goes back to the kernel. The caller waits for that, and the
+/// time grows with the heaps of all volumes: from some milliseconds to some
+/// hundred with 4 GB (plan item 4.15).
 const UNTIDY: u64 = 16 << 20;
 
 impl Drop for Gone {

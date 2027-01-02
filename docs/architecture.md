@@ -243,8 +243,9 @@ Reading a request and encoding a reply make a few more copies for a moment, whil
 thread runs, which are not counted.
 
 glibc would keep hundreds of MB of freed memory on a machine with 18 CPUs, and more with
-more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that it is
-about 10 MB for each CPU, and at most about 320 MB.
+more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that there
+is one heap for each CPU, at least 4 and at most 32. Each keeps about 10 MB with image
+files. With many uploads and downloads of segments, up to about 20 MB were seen.
 
 #### What a reply stands for
 
@@ -377,14 +378,16 @@ thread and any volume.
   writes to a sealed segment, so a repeated upload sends the same bytes.
 - **Pages of the segment tables** are many small pieces, and stay in the heaps. After every
   16 MiB of them that left the cache, the free memory of all heaps goes back to the kernel
-  (`malloc_trim`).
+  (`malloc_trim`). The read or commit that reaches this waits for it, longer the larger the
+  heaps are.
 - **Locks.** Whoever has the lock of the cache or of a write buffer may take that of the
   pool, which takes no other. Memory goes back to the kernel without any of them.
 
 So besides the budget of the cache and the unsaved data this takes at most 16 MiB of free
-blocks, 16 MiB of pages, and what runs at the moment: each download has its object in the
-heap, and each upload two copies of it. `segment_memory.rs` checks that all this stays
-below the limits plus 30%.
+blocks, 16 MiB of pages, what the heaps keep, and what runs at the moment: each download
+has its object in the heap, and each upload two copies of it. Running downloads and uploads
+have no common limit until 4.15. `segment_memory.rs` checks the limits plus 30% without
+them, for a cache of 256 MiB. With a small cache, the other parts are more than 30% of it.
 
 #### Reads and the lock
 
