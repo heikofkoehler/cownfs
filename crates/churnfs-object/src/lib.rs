@@ -33,6 +33,7 @@
 #[cfg(test)]
 extern crate self as churnfs_object;
 
+pub mod blocks;
 pub mod bucket;
 pub mod caslog;
 pub mod fault;
