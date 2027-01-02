@@ -1340,7 +1340,8 @@ mod tests {
         height
     }
 
-    fn remove_ranges<const T: usize>(seed: u64) {
+    /// Removes ranges, or with `put` replaces them by up to three entries.
+    fn remove_ranges<const T: usize>(seed: u64, put: bool) {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -1383,6 +1384,16 @@ mod tests {
                 4 => (from, from + rnd(8)),
                 _ => (from, from + rnd(n + 1)),
             };
+            let mut new: Vec<(u64, u64)> = Vec::new();
+            if put && lo <= hi {
+                for _ in 0..rnd(4) {
+                    let k = lo + rnd((hi - lo).min(1000) + 1);
+                    if new.iter().all(|(have, _)| *have != k) {
+                        new.push((k, rnd(1 << 40)));
+                    }
+                }
+                new.sort();
+            }
             let height = check_versions::<T>(&a, &snaps, t.root_id(), &model);
             let before = (t.root_id(), t.len(), t.nodes());
             // With 0, 1, 2, ... free blocks, until it works.
@@ -1396,7 +1407,7 @@ mod tests {
                     (taken, sh.pending_free[0].len())
                 };
                 let mut got = Vec::new();
-                let r = t.remove_range(&lo, &hi, |v| got.push(*v));
+                let r = t.replace_range(&lo, &hi, new.clone(), |v| got.push(*v));
                 let mut sh = td.shared.lock().unwrap();
                 for b in taken {
                     sh.space.release(b).unwrap();
@@ -1415,9 +1426,14 @@ mod tests {
                     continue;
                 }
                 drop(sh);
-                assert!(free < 2 * height, "{free} blocks, height {height}");
+                let most = match new.len() {
+                    0 => 2 * height - 1,
+                    _ => 3 * height,
+                };
+                assert!(free <= most, "{free} blocks, height {height}");
                 let mut want: Vec<u64> = model.range(lo..=hi).map(|(_, v)| *v).collect();
                 model.retain(|k, _| !(lo..=hi).contains(k));
+                model.extend(new.iter().copied());
                 assert_eq!(r.unwrap(), want.len());
                 got.sort();
                 want.sort();
@@ -1435,10 +1451,61 @@ mod tests {
     #[test]
     fn a_range_is_removed_in_a_few_nodes_or_not_at_all() {
         for seed in 0..60 {
-            remove_ranges::<2>(seed);
-            remove_ranges::<3>(seed);
-            remove_ranges::<7>(seed);
+            remove_ranges::<2>(seed, false);
+            remove_ranges::<3>(seed, false);
+            remove_ranges::<7>(seed, false);
         }
+    }
+
+    #[test]
+    fn a_range_is_replaced_in_a_few_nodes_or_not_at_all() {
+        for seed in 100..160 {
+            remove_ranges::<2>(seed, true);
+            remove_ranges::<3>(seed, true);
+            remove_ranges::<7>(seed, true);
+        }
+    }
+
+    /// The only key that goes is in the root, between two full leaves, and
+    /// three come: no two nodes can hold that. The root is full too.
+    #[test]
+    fn two_full_leaves_and_three_entries_become_three_leaves() {
+        fn replace<const T: usize>() {
+            let td = TestDevice::new(100);
+            let a = td.arena::<u64, u64>(T);
+            let n = 2 * T as u64;
+            // Leaf i has the keys i * n to i * n + n - 2, the root those between.
+            let node = |keys: Vec<u64>, children| {
+                let keys: Vec<u64> = keys.iter().map(|k| k * 10).collect();
+                let (vals, refcount) = (keys.clone(), 1);
+                a.alloc(Node {
+                    keys,
+                    vals,
+                    children,
+                    refcount,
+                })
+                .unwrap()
+            };
+            let leaf = |i| node((i * n..i * n + n - 1).collect(), vec![]);
+            let leaves = (0..n).map(leaf).collect();
+            let root = node((1..n).map(|i| i * n - 1).collect(), leaves);
+            let mut model: BTreeMap<u64, u64> = (0..n * n - 1).map(|k| (k * 10, k * 10)).collect();
+            let t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, model.len());
+            let mut t = t.counted(n + 1);
+            a.flush().unwrap(); // or the nodes may change in place
+            assert_eq!(check_versions::<T>(&a, &[], root, &model), 2);
+
+            let free = || td.shared.lock().unwrap().space.free_count();
+            let (had, k) = (free(), (n - 1) * 10);
+            let new = [(k, 1), (k + 1, 2), (k + 2, 3)];
+            let gone = t.replace_range(&k, &(k + 2), new.into(), |_| ()).unwrap();
+            model.extend(new);
+            assert_eq!((gone, t.len()), (1, model.len()));
+            assert_eq!(had - free(), 6, "three for each of the two levels");
+            assert_eq!(check_versions::<T>(&a, &[], t.root_id(), &model), 3);
+        }
+        replace::<2>();
+        replace::<3>();
     }
 
     /// A tree of an object volume, whose nodes have no counts: each one that
@@ -1474,6 +1541,12 @@ mod tests {
                     model.retain(|m, _| !(k..=k + 20).contains(m));
                 }
                 16 => {
+                    let new: Vec<_> = (k..k + step % 4).map(|k| (k, step)).collect();
+                    t.replace_range(&k, &(k + 3), new.clone(), |_| ()).unwrap();
+                    model.retain(|m, _| !(k..=k + 3).contains(m));
+                    model.extend(new);
+                }
+                17 => {
                     let mut sh = shared.lock().unwrap();
                     let boundary = sh.space.bump_mut().unwrap().seal();
                     let id = snaps.len() as u64 + 1;
