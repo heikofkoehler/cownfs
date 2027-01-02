@@ -149,7 +149,8 @@ pub(super) struct State {
     pub earlier: u64,
     /// Since when the disk works on what somebody waits for.
     pub busy: Option<Duration>,
-    /// Log IDs that recovery knew.
+    /// Log IDs that recovery knew: the one before this start, then the earlier
+    /// ones, also if they came from the segments.
     pub found_ids: Vec<LogId>,
     pub status: LogStatus,
 }
@@ -199,15 +200,16 @@ impl State {
         epoch: u64,
         seq: u64,
         stored: u64,
-        record: &[u8],
+        record: [&[u8]; 2],
     ) -> Result<(), Why> {
+        let len = record[0].len() + record[1].len();
         if self.out.is_some() {
             return Err(Why::GivenUp);
         }
-        if record.len() > self.sizes.record {
+        if len > self.sizes.record {
             return Err(Why::TooLarge);
         }
-        if self.waiting + LEN + record.len() > self.sizes.waiting {
+        if self.waiting + LEN + len > self.sizes.waiting {
             return Err(Why::Full);
         }
         // Nothing is missing before this change, whatever the log has.
@@ -248,11 +250,10 @@ impl State {
             }
         }
         let v = self.volumes.get_mut(volume).unwrap();
-        v.buf
-            .extend_from_slice(&(record.len() as u32).to_le_bytes());
-        v.buf.extend_from_slice(record);
+        v.buf.extend_from_slice(&(len as u32).to_le_bytes());
+        record.iter().for_each(|part| v.buf.extend_from_slice(part));
         v.next += 1;
-        self.waiting += LEN + record.len();
+        self.waiting += LEN + len;
         if v.waiting() >= self.sizes.idle {
             self.enqueue(volume);
         }

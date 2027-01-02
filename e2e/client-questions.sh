@@ -11,7 +11,9 @@
 #   e2e/client-questions.sh --log DIR       answers.tsv and wire.log go there
 #   e2e/client-questions.sh --keep-image
 #   e2e/client-questions.sh --may-hang      the answers count (status 0 or 1), even if
-#                                           a program then hangs in the kernel: R6, R8
+#                                           a program then hangs in the kernel. For
+#                                           R6 and R8, each alone: nothing is asked
+#                                           after a hang
 #   e2e/client-questions.sh --may-crash     needed everywhere but on a CI runner
 #   e2e/client-questions.sh --shared        also while other containers run
 #
@@ -90,15 +92,26 @@ nothing_left() {
 }
 tls_module() { docker run --rm --name "$NAME-look" --network none --entrypoint grep "$IMAGE" -c '^tls ' /proc/modules; }
 
+# run.sh has done all it can, and a program hangs in the kernel all the same.
+given_up() {
+  [[ $(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null) == true ]] \
+    && docker logs "$NAME" 2>&1 | grep '^run.sh: still mounted' >/dev/null
+}
+# The status by the answers that there are.
+judge() {
+  awk -F'\t' '$2 == "DIFFERENT" { bad = 1 } $2 == "PASS" || $2 == "NEW" { ok = 1 }
+    END { exit bad ? 1 : ok ? 0 : 2 }' "$OUT/answers.tsv"
+}
+
 # Never rm -f while it runs: that would take the servers from under the mounts.
 cleanup() {
   trap '' INT TERM
-  [[ $STUCK -eq 0 ]] || return   # Docker would wait for it for ever
+  given_up && return   # Docker would wait for it for ever
   docker stop -t 400 "$NAME" >/dev/null 2>&1
   docker rm "$NAME" >/dev/null 2>&1
   [[ $KEEP -eq 1 ]] || docker rmi "$IMAGE" >/dev/null 2>&1
 }
-STUCK=0; OUT=$(mktemp -d)
+OUT=$(mktemp -d)
 trap 'exit 2' INT TERM
 trap 'cleanup; rm -rf "$OUT"' EXIT
 
@@ -111,32 +124,25 @@ had_tls=$(tls_module)
 docker run -d --name "$NAME" --network none --privileged --memory 512m --memory-swap 512m \
   "$IMAGE" ${ARGS[@]+"${ARGS[@]}"} >/dev/null || exit 2
 docker logs -f "$NAME" 2>&1 & logs=$!
-# A process that hangs in the kernel keeps the container: run.sh says when it
-# has done all it can, and then it gets a minute more.
-given_up=0
-while [[ $(docker inspect -f '{{.State.Running}}' "$NAME") == true ]]; do
-  if docker logs "$NAME" 2>&1 | grep '^run.sh: still mounted' >/dev/null; then
-    (( given_up++ < 12 )) || { STUCK=1; break; }
-  fi
+# A process that hangs in the kernel keeps the container. It gets a minute more.
+minute=12
+while [[ $(docker inspect -f '{{.State.Running}}' "$NAME") == true && $minute -gt 0 ]]; do
+  given_up && (( minute-- ))
   sleep 5 & wait $!   # in the background, so that a signal gets through
 done
-if [[ $STUCK -eq 1 ]]; then
+docker cp -q "$NAME:/out/." "$OUT"
+[[ -z $LOG ]] || cp "$OUT"/* "$LOG"
+if given_up; then
   kill $logs 2>/dev/null
-  docker cp -q "$NAME:/out/." "$OUT"
-  [[ -z $LOG ]] || cp "$OUT"/* "$LOG"
-  echo "the container $NAME does not end: a program hangs in the kernel. Only a restart of the machine helps."
+  echo "the container $NAME does not end: a program hangs in the kernel. Restart the machine."
   [[ $MAY_HANG -eq 1 ]] || exit 2
-  echo "its answers count all the same (--may-hang)"
-  awk -F'\t' '$2 == "DIFFERENT" { bad = 1 } $2 == "PASS" || $2 == "NEW" { ok = 1 }
-    END { exit bad ? 1 : ok ? 0 : 2 }' "$OUT/answers.tsv"
-  exit
+  judge; exit
 fi
 wait $logs
 status=$(docker wait "$NAME")
 [[ $status =~ ^[012]$ ]] || { echo "the container ended with ${status:-nothing}"; status=2; }
-[[ -z $LOG ]] || docker cp -q "$NAME:/out/." "$LOG" || status=2
-
-nothing_left || status=2
+if [[ $MAY_HANG -eq 1 && $status -eq 2 ]]; then judge; status=$?; fi
+nothing_left || [[ $MAY_HANG -eq 1 ]] || status=2
 if [[ $TLS -eq 1 && $had_tls == 0 && $(tls_module) != 0 ]]; then
   docker run --rm --name "$NAME-look" --network none --privileged --entrypoint rmmod "$IMAGE" tls \
     && echo "the kernel had loaded the module tls for this run; it is removed again"

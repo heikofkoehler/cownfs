@@ -816,8 +816,8 @@ P, the key and the uuid of the entry. Nothing has to be remembered for it: whoev
 entry in its tree, after a restart and after a move of P. A node that no longer has P answers MOVED,
 as for every handle in P; there the mount of P does have to move. If the entry is gone, or has another
 uuid, the answer is STALE, and Linux then looks the name up again. `chmod` of a fork that is not open
-sends SETATTR with this handle to the owner of P, and fails if that refuses it. V4.7 has to answer it;
-MOVED would do the same harm there.
+sends SETATTR with this handle to the owner of P. V4.7 has to answer it: MOVED is an I/O error there
+too (both seen on Linux 7.0).
 
 **Looking a fork up** by its name always answers MOVED, also if this node serves it. Linux then asks for the
 location, even for a plain `stat`; so neither makes the fork real. The location is a home node of the
@@ -1243,7 +1243,7 @@ that refer mounted volumes of one host in a circle can hang it
 
 - Conditional replace on AWS S3. RustFS passes the tests: a stale version and a
   missing object are refused, and of several writers one wins.
-- The Linux client against churnfs itself, and other kernels than 6.8. What 4.11a tried
+- The Linux client against churnfs itself, and other kernels than 6.8 and 7.0. What 4.11a tried
   was a fake server.
 - All times and costs marked est., and the prices.
 - How 250,000 open volumes behave on Linux and with a real store. The measurement

@@ -221,14 +221,7 @@ impl Model {
 
     fn read(&self, w: &World, of: usize) -> Option<FoundSession> {
         let o = &w.sessions[of];
-        let object = SessionObject {
-            node: NAMES[of].into(),
-            session: of as u64 + 1,
-            seq: o.seq,
-            state: o.state,
-            volumes: Vec::new(),
-            by: None,
-        };
+        let object = SessionObject::new(NAMES[of], of as u64 + 1, o.seq, o.state);
         Some((Some(object), version(o.version)))
     }
 
@@ -352,7 +345,7 @@ impl Model {
         let taker = &mut w.takers[i];
         let verdict = match of == i {
             true => Verdict::Free(Free::Ours),
-            false => judge(&mut taker.watch, found, (now, now), &self.policy()),
+            false => judge(&mut taker.watch, found.as_ref(), (now, now), &self.policy()),
         };
         let manifest = Write::Manifest { by: i, after: head };
         match verdict {

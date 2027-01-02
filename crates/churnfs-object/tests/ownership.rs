@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::liveness::{
-    acquire_volume, acquire_volume_unless, break_session, read_session, Break, Free, NodeLease,
-    SessionState, Want,
+    acquire_volume, acquire_volume_unless, break_session, read_session, Break, FoundSession, Free,
+    NodeLease, SessionState, Want,
 };
 use churnfs_object::{
     create_volume, open_volume, open_volume_as, Bucket, BucketOp, Fault, FaultBucket, GcPolicy,
@@ -458,10 +458,11 @@ fn breaking_a_session() {
         let net = Arc::new(FaultBucket::new(store.clone()));
         let found = |l: &NodeLease| {
             let found = read_session(store.as_ref(), root, l.node(), l.session()).unwrap();
-            found.unwrap().1
+            found.unwrap()
         };
-        let end = |l: &NodeLease, seen| {
-            break_session(net.as_ref(), root, l.node(), l.session(), seen, ("q", 5))
+        let end = |l: &NodeLease, seen: &FoundSession| {
+            let watched = (seen.0.as_ref(), &seen.1);
+            break_session(net.as_ref(), root, l.node(), l.session(), watched, ("q", 5))
         };
         let lease = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
         let old = found(&lease);

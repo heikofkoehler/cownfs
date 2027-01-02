@@ -774,7 +774,7 @@ fn open_object_volume(
             std::process::exit(1);
         });
     let acquired = if force_takeover {
-        churnfs_object::force_volume(&bucket, &uri.root, &uri.volume, &lease)
+        churnfs_object::force_volume(&bucket, &uri.root, &uri.volume, &lease, false)
             .map(|(fs, sink)| (fs, sink, "forced"))
     } else {
         churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {

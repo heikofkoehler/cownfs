@@ -138,12 +138,8 @@ fn object_volume_tags() {
 #[test]
 fn text_record_tags() {
     let beat = SessionObject {
-        node: "n".into(),
-        session: 1,
-        seq: 2,
-        state: SessionState::Live,
         volumes: vec!["v".into(), "w".into()],
-        by: None,
+        ..SessionObject::new("n", 1, 2, SessionState::Live)
     };
     let live = b"cowses1 n 0000000000000001 2 live vols=v,w\n";
     assert_eq!(beat.encode(), live);
@@ -165,7 +161,15 @@ fn text_record_tags() {
     // Later versions may add fields, but not a state: nobody may take a state
     // that he does not know for the end of the session.
     let more = b"cowses1 n 0000000000000001 2 live vols=v,w load=7 x\n";
-    assert_eq!(SessionObject::decode(more).unwrap(), beat);
+    let read = SessionObject::decode(more).unwrap();
+    assert_eq!(read.more, ["load=7", "x"]);
+    assert_eq!(
+        SessionObject {
+            more: vec![],
+            ..read
+        },
+        beat
+    );
     assert!(SessionObject::decode(b"cowses1 n 0000000000000001 2 paused vols=\n").is_err());
     let claim = Claim {
         node: "n".into(),

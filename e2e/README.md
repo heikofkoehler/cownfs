@@ -376,9 +376,10 @@ only on a CI runner, or with `--may-crash` on a machine of its own, and not whil
 other containers run, unless it gets `--shared` too. Do not change the
 fake server on a machine that others use.
 
-**R6 and R8 can leave a program that hangs in the kernel** until a restart (Linux 7.0). The
-script gives up a minute later and ends with 2, or with `--may-hang` by its answers. They
-come last, and in the workflow each has a runner of its own.
+**R6 and R8 can leave a program that hangs in the kernel** (Linux 7.0), probably until a
+restart. The script gives up a minute later and ends with 2, or with `--may-hang` by the
+answers it has. Nothing is asked after such a hang: so ask each of them alone, as the
+workflow does, each on a runner of its own.
 
 **If a thread stays in the kernel:** the script looks before and after for
 threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container

@@ -17,7 +17,7 @@ on:
   workflow_dispatch:       # manual trigger from Actions tab
     inputs:
       only:
-        description: Groups (F, R, L, T) or questions, with commas; empty for all
+        description: Groups (F, R, L, T) or questions, with commas; empty for all. R6 and R8 alone, since they can hang the kernel
         type: string
         default: ''
       long:
