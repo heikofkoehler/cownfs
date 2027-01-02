@@ -50,10 +50,10 @@ fn client(sm: &StateManager, n: u64) -> u64 {
     id
 }
 
-/// The middle time of an OPEN, a look at the open, and its CLOSE, in
-/// nanoseconds, by a client that nobody else is, in volumes that have opens.
-fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
-    let mut times: [Vec<u128>; 3] = Default::default();
+/// The middle time of an OPEN, a look at the open, what a READ with its state ID
+/// does for the lease, and its CLOSE, in nanoseconds, by a client that nobody else is, in volumes that have opens.
+fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 4] {
+    let mut times: [Vec<u128>; 4] = Default::default();
     for i in 0..20_000u64 {
         let file = FileKey {
             volume: volume(i % 1000),
@@ -68,8 +68,11 @@ fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
         assert!(sm.find_open(&id).is_some());
         times[1].push(t.elapsed().as_nanos());
         let t = Instant::now();
-        sm.close(&id, seqid + 1).unwrap();
+        drop(sm.use_state(&id).unwrap());
         times[2].push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        sm.close(&id, seqid + 1).unwrap();
+        times[3].push(t.elapsed().as_nanos());
     }
     times.map(|mut t| {
         t.sort();
@@ -118,7 +121,7 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
     println!(
         "{opens} opens in {volumes} volumes by {clients} clients: {each} bytes each, made in \
          {filled:?}; the opens of one volume {:?}; \
-         OPEN, find_open, CLOSE in ns: empty {empty:?}, full {full:?}",
+         OPEN, find_open, use_state, CLOSE in ns: empty {empty:?}, full {full:?}",
         times[500]
     );
     assert!(each <= 500, "{each} bytes for an open");

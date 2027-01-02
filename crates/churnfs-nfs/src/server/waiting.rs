@@ -24,7 +24,7 @@ use crate::drc::Claim;
 use crate::metrics::Metrics;
 use crate::nfs4::{OpResult, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
 use crate::slot::VolumeSlot;
-use crate::state::{Opened, StateManager};
+use crate::state::{InUse, Opened, StateManager};
 
 /// How often a wait looks whether it still has a purpose.
 const SLICE: Duration = Duration::from_secs(1);
@@ -111,6 +111,8 @@ pub(super) struct Unsettled {
     pub(super) locks: bool,
     since: Instant,
     hold: Option<Hold>,
+    /// Of `Session::in_use`: the client waits too, so its lease does not end.
+    _in_use: Vec<InUse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +132,19 @@ pub(super) enum Verdict {
 }
 
 impl Unsettled {
-    pub(super) fn new(ticket: Option<Ticket>, used: Vec<Arc<VolumeSlot>>, locks: bool) -> Self {
+    pub(super) fn new(
+        ticket: Option<Ticket>,
+        used: Vec<Arc<VolumeSlot>>,
+        locks: bool,
+        in_use: Vec<InUse>,
+    ) -> Self {
         Unsettled {
             ticket,
             used,
             locks,
             since: Instant::now(),
             hold: None,
+            _in_use: in_use,
         }
     }
 
@@ -184,8 +192,9 @@ impl Unsettled {
         Verdict::Send(cut)
     }
 
-    /// While the store does not answer, the client keeps its leases. A commit
-    /// that is only slow must not keep those of clients that are gone.
+    /// While the store does not answer, all clients keep their leases. A commit
+    /// that is only slow must not keep those of clients that are gone: it keeps
+    /// that of its own client, see `_in_use`.
     fn keep_leases(&mut self, why: Verdict, health: &Arc<StoreHealth>) {
         let away = match (&self.ticket, why) {
             (Some(t), Verdict::Wait) => t.slot.store_is_away(),

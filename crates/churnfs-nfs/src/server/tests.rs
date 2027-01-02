@@ -216,6 +216,10 @@ fn ops_use_the_volume_of_the_handle() {
     let mut s = session(&shared);
     ok(&mut s, &[put(y.uuid(), ino)]);
     let write = Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
         offset: 0,
         stable: UNSTABLE4,
         data: b"NEW!".to_vec(),
@@ -808,4 +812,57 @@ fn readahead_grows_over_cold_reads() {
     let slot = shared.slot();
     let fs = slot.fs.read().unwrap();
     assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
+}
+
+/// A READ or WRITE that waits for the volume keeps its client, and the reply
+/// begins a whole lease.
+#[test]
+fn a_waiting_request_keeps_its_client() {
+    let (shared, x, _, ino) = two_volumes();
+    let state = &shared.state;
+    let (client, confirm) = state.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+    state.confirm(client, confirm, 0).unwrap();
+    let file = FileKey {
+        volume: x.uuid(),
+        ino,
+    };
+    let open = state.open(1, client, b"o".to_vec(), file, 3, 0, false);
+    let stateid = open.unwrap().stateid;
+    let read = Op::Read {
+        stateid: stateid.clone(),
+        offset: 0,
+        count: 4,
+    };
+    let write = Op::Write {
+        stateid,
+        offset: 0,
+        stable: UNSTABLE4,
+        data: b"data".to_vec(),
+    };
+    for op in [read, write] {
+        let mut s = session(&shared);
+        ok(&mut s, &[put(x.uuid(), ino)]);
+        let lock = x.fs.write().unwrap();
+        let ops = [op.clone()];
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            s.run_each(&ops, &mut out);
+            (out[0].status, s)
+        });
+        let begin = Instant::now();
+        while state.uses_of(client) == 0 {
+            assert!(begin.elapsed() < LIMIT, "{op:?} is no use");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.end_lease(client);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+        drop(lock);
+        let (status, s) = t.join().unwrap();
+        assert_eq!(status, NFS4_OK, "{op:?}");
+        drop(s);
+        assert_eq!(state.uses_of(client), 0);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+    }
 }

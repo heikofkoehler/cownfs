@@ -48,6 +48,8 @@ impl Session {
         self.refused = false;
         self.unsettled = None;
         let out = self.run_ops(compound);
+        // `unsettled` has those of a reply that waits.
+        self.in_use.clear();
         // An idle connection keeps no volume open.
         self.reset_fhs();
         out
@@ -91,7 +93,7 @@ impl Session {
     /// it does not run if the earlier one fails. Changes of names and
     /// attributes that follow each other in one volume wait together: if their
     /// commit fails, the results end with the first of them.
-    fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
+    pub(super) fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
         self.pending = None;
@@ -129,6 +131,7 @@ impl Session {
                 self.close = true;
                 break;
             }
+            self.keep_client(&state, op);
             // The changes before this one that it joins. Until the two are put
             // together, exactly one of `before` and `pending` has each.
             let before = self.pending.take_if(|_| joins);
@@ -178,6 +181,31 @@ impl Session {
             locks |= changes_locks(op);
         }
         self.check_owner(done, locks, out);
+    }
+
+    /// Keeps the client that `op` names until the reply may be sent (RFC 7530
+    /// §9.5), whether `op` succeeds or not.
+    fn keep_client(&mut self, state: &StateManager, op: &Op) {
+        let used = match op {
+            Op::Read { stateid, .. }
+            | Op::Write { stateid, .. }
+            | Op::SetAttr { stateid, .. }
+            | Op::Close { stateid, .. }
+            | Op::OpenDowngrade { stateid, .. }
+            | Op::LockU { stateid, .. }
+            | Op::Lock {
+                new_lock_owner: true,
+                open_stateid: stateid,
+                ..
+            }
+            | Op::Lock {
+                lock_stateid: stateid,
+                ..
+            } => state.use_state(stateid),
+            Op::Open { clientid, .. } => state.use_client(*clientid),
+            _ => None,
+        };
+        self.in_use.extend(used);
     }
 
     /// The sequence step of `op`, if it has one: decided here, before anything
@@ -342,7 +370,7 @@ impl Session {
             self.refused = used.iter().any(|slot| !slot.serving());
             return;
         }
-        let mut what = Unsettled::new(ticket, used, locks);
+        let mut what = Unsettled::new(ticket, used, locks, std::mem::take(&mut self.in_use));
         let mut verdict = what.verdict(false);
         if matches!(verdict, Verdict::Wait | Verdict::WaitForOwner) {
             if self.may_go_on() {
@@ -584,7 +612,7 @@ impl Session {
                 mask,
                 ..
             } => self.op_readdir(*cookie, *dircount, *maxcount, mask),
-            Op::Read { offset, count } => self.op_read(*offset, *count),
+            Op::Read { offset, count, .. } => self.op_read(*offset, *count),
             Op::ReadLink => self.op_readlink(),
             Op::Access { access } => self.op_access(*access),
             Op::Open {
@@ -686,7 +714,7 @@ impl Session {
                 }
                 _ => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
             },
-            Op::SetAttr { attrs } => {
+            Op::SetAttr { attrs, .. } => {
                 if !self.writable() {
                     return Self::setattr_err(NFS4ERR_ROFS);
                 }
@@ -696,6 +724,7 @@ impl Session {
                 offset,
                 stable,
                 data,
+                ..
             } => {
                 if !self.writable() {
                     return OpResult::err(OP_WRITE, NFS4ERR_ROFS);

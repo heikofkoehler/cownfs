@@ -2264,6 +2264,209 @@ fn a_client_with_a_step_under_way_does_not_expire() {
     agrees_with_itself(&sm);
 }
 
+// --- Requests that name a client (item 4.9) ---
+
+/// Whether the client has state once all whose lease is over are gone.
+fn lives(sm: &StateManager, cid: u64) -> bool {
+    sm.reap_expired();
+    sm.client_has_state(cid)
+}
+
+/// A request with any state ID of a client keeps it until the last one ends,
+/// and for a whole lease after that.
+#[test]
+fn a_use_keeps_the_client() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let lock = lock_at(&sm, cid, b"l", key(1), 2, 0, 9).unwrap();
+    let no_range = lock_at(&sm, cid, b"m", key(1), 2, 20, 9).unwrap();
+    let no_range = sm.unlock(None, &no_range, 0, u64::MAX).unwrap();
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let closed = sm.open(1, cid, b"o".to_vec(), key(2), 3, 0, false).unwrap();
+    sm.close(&closed.stateid, 2).unwrap();
+    // The number does not count: item 6.4 looks at it.
+    let old = StateId {
+        seqid: open.seqid.wrapping_sub(1),
+        ..open.clone()
+    };
+    for id in [&open, &lock, &no_range, &closed.stateid, &old] {
+        sm.end_lease(cid);
+        let one = sm.use_state(id).expect("a known ID");
+        let two = sm.use_client(cid).expect("a known client");
+        sm.end_lease(cid);
+        assert!(lives(&sm, cid));
+        drop(one);
+        sm.end_lease(cid);
+        assert!(lives(&sm, cid), "one still runs");
+        drop(two);
+        assert!(lives(&sm, cid), "a whole lease follows");
+    }
+    sm.end_lease(cid);
+    assert!(!lives(&sm, cid));
+    assert!(sm.use_client(cid).is_none());
+    let special = [0, 0xff].map(|byte| StateId {
+        seqid: 0,
+        other: [byte; 12],
+    });
+    for id in [&open, &lock, &special[0], &special[1]] {
+        assert!(sm.use_state(id).is_none());
+    }
+}
+
+/// The client confirms the same start again while a request of it runs.
+#[test]
+fn confirm_of_the_same_start_keeps_running_uses() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    open_of(&sm, cid, key(1)).unwrap();
+    let runs = sm.use_client(cid).unwrap();
+    assert_eq!(client(&sm, [1; 8], b"x".to_vec()), cid);
+    sm.end_lease(cid);
+    assert!(lives(&sm, cid));
+    drop(runs);
+    sm.end_lease(cid);
+    assert!(!lives(&sm, cid));
+}
+
+/// A client that starts again loses its state at once, also while an old request
+/// runs. The end of that one is nothing to the client after it, nor to the same
+/// one if a move brings it back.
+#[test]
+fn a_new_start_ends_what_still_runs() {
+    let sm = StateManager::new();
+    let first = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, first, key(1)).unwrap();
+    let records = sm.export_records();
+    let runs = [(); 2].map(|_| sm.use_state(&open).unwrap());
+    let second = client(&sm, [2; 8], b"x".to_vec());
+    assert!(!sm.client_has_state(first));
+    open_of(&sm, second, key(2)).unwrap();
+    let [one, two] = runs;
+    sm.end_lease(second);
+    drop(one);
+    assert!(!lives(&sm, second));
+
+    sm.import_records(&records);
+    assert_eq!(sm.uses_of(first), 0);
+    let runs = sm.use_state(&open).unwrap();
+    drop(two);
+    assert_eq!(sm.uses_of(first), 1);
+    drop(runs);
+    sm.end_lease(first);
+    assert!(!lives(&sm, first));
+}
+
+/// Opens that came by a move live by the use of the volume: the client renews
+/// only the ID that it has here.
+#[test]
+fn moved_state_lives_by_its_use() {
+    let from = StateManager::new();
+    let moved = client(&from, [1; 8], b"x".to_vec());
+    let open = open_of(&from, moved, key(1)).unwrap();
+    let to = StateManager::new();
+    let known = client(&to, [1; 8], b"x".to_vec());
+    to.import_records(&from.export_records());
+    to.end_lease(moved);
+    to.end_lease(known);
+    drop(to.use_state(&open).unwrap());
+    assert!(lives(&to, moved));
+    assert!(to.renew(known).is_err(), "the other ID was not used");
+}
+
+/// What item 4.10 does with two IDs of one client: one lease for both.
+#[test]
+fn records_can_share_a_lease() {
+    let sm = StateManager::new();
+    let known = client(&sm, [1; 8], b"x".to_vec());
+    let moved = client(&sm, [1; 8], b"y".to_vec());
+    let opens = [(known, 1), (moved, 2)].map(|(cid, ino)| open_of(&sm, cid, key(ino)).unwrap());
+    let lease = Arc::clone(&sm.bucket(known).clients[&known].lease);
+    let client = |b: &mut Bucket| b.clients.get_mut(&moved).unwrap().lease = lease;
+    client(&mut sm.bucket(moved));
+    let both = |live: bool| {
+        sm.reap_expired();
+        let have = [known, moved].map(|cid| sm.client_has_state(cid));
+        assert_eq!(have, [live; 2]);
+    };
+    for cid in [known, moved] {
+        sm.end_lease(known);
+        sm.renew(cid).unwrap();
+        both(true);
+    }
+    for open in &opens {
+        let runs = sm.use_state(open).unwrap();
+        sm.end_lease(known);
+        both(true);
+        drop(runs);
+        both(true);
+    }
+    sm.end_lease(moved);
+    both(false);
+}
+
+/// A READ must not wait for a lock that all clients share.
+#[test]
+fn a_use_takes_no_shared_lock() {
+    let sm = Arc::new(StateManager::new());
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let held = (
+        sm.names.lock().unwrap(),
+        sm.bucket(cid + 1),
+        sm.adopted.lock().unwrap(),
+        sm.log.lock().unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = Arc::clone(&sm);
+    std::thread::spawn(move || {
+        drop(other.use_state(&open).unwrap());
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok());
+    drop(held);
+}
+
+/// Leases that end at once, and somebody who removes clients all the time.
+#[test]
+fn uses_and_the_reaper() {
+    use std::sync::atomic::AtomicBool;
+    /// Also after a panic, or the other thread never ends.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let sm = StateManager::new();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                sm.reap_expired();
+            }
+        });
+        let _over = Over(&over);
+        let (mut uses, mut seqid) = (0, 0);
+        while uses < 20_000 {
+            sm.set_lease(Duration::from_secs(3600));
+            let cid = client(&sm, [1; 8], b"x".to_vec());
+            seqid += 1;
+            let open = sm.open(seqid, cid, b"o".to_vec(), key(1), 3, 0, false);
+            let open = open.unwrap().stateid;
+            sm.set_lease(Duration::ZERO);
+            while let Some(runs) = sm.use_state(&open) {
+                assert!(sm.client_has_state(cid), "removed while a request runs");
+                drop(runs);
+                uses += 1;
+                if uses % 100 == 0 {
+                    sm.reap_expired();
+                }
+            }
+        }
+    });
+    agrees_with_itself(&sm);
+}
+
 /// An OPEN is under way while its client goes, and comes back with the same ID
 /// by a move: the OPEN fails and touches nothing of the new one.
 #[test]

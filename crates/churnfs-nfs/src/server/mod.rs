@@ -34,7 +34,7 @@ use crate::nfs4::{
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
 use crate::slot::{FileKey, Slots, VolumeSlot};
-use crate::state::StateManager;
+use crate::state::{InUse, StateManager};
 use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
@@ -582,6 +582,9 @@ struct Session {
     kept_out: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
+    /// The clients that this compound has named. Their leases do not end before
+    /// its reply may be sent.
+    in_use: Vec<InUse>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
     /// Bytes that READ, READDIR and READLINK may still put into the reply to
@@ -650,6 +653,7 @@ impl Session {
             unsettled: None,
             kept_out: false,
             used: Vec::new(),
+            in_use: Vec::new(),
             claim: None,
             room: Cell::new(usize::MAX),
         }

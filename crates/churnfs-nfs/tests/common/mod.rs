@@ -576,9 +576,13 @@ impl Ops {
     }
 
     pub fn read(&mut self, offset: u64, count: u32) {
+        self.read_as(&[0; 16], offset, count);
+    }
+
+    /// READ with this state ID.
+    pub fn read_as(&mut self, stateid: &[u8; 16], offset: u64, count: u32) {
         self.w.u32(nfs4::OP_READ);
-        self.w.u32(0); // stateid seqid
-        self.w.raw(&[0u8; 12]); // stateid other
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(count);
         self.op();
@@ -926,17 +930,25 @@ impl Ops {
     }
 
     pub fn setattr(&mut self, attrs: &[(u32, Vec<u8>)]) {
+        self.setattr_as(&[0; 16], attrs);
+    }
+
+    /// SETATTR with this state ID.
+    pub fn setattr_as(&mut self, stateid: &[u8; 16], attrs: &[(u32, Vec<u8>)]) {
         self.w.u32(nfs4::OP_SETATTR);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.fattr(attrs);
         self.op();
     }
 
     pub fn write(&mut self, offset: u64, stable: u32, data: &[u8]) {
+        self.write_as(&[0; 16], offset, stable, data);
+    }
+
+    /// WRITE with this state ID.
+    pub fn write_as(&mut self, stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) {
         self.w.u32(nfs4::OP_WRITE);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(stable);
         self.w.opaque(data);

@@ -479,6 +479,7 @@ server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/arch
 - A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
 - **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
 - The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
+- From 4.9: a reply that waits keeps the lease of its client, by a field of `Unsettled`. One that waits for the log must have its `Unsettled` with it until it may be sent.
 - A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
 - The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
 - **Update every node to a build with 3.36a before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
@@ -589,19 +590,15 @@ From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` i
 
 From 4.7: LOCKT is `Range::asked` and `Locks::rival`, with the own lock from `Held::find(Kind::Lock, name)` and `Locks::own`. RELEASE_LOCKOWNER finds the owner in the same way, answers `NFS4ERR_LOCKS_HELD` (not in nfs4.rs yet) if one of its locks has a range, and else calls `drop_lock` for each. It needs a record of its own, and so a new `STATE_VERSION`: without one, whoever follows or replays the log keeps these locks as idle ones, and they push older ones out of its 1,024 places that this server still has. After a promotion or a restart such a state ID would be `EXPIRED`, and the client may take its locks for lost. Until then a client keeps up to 1,024 locks without a range.
 
+From 4.9: both name a client ID, so they renew its lease (RFC 7530 §9.5): add them to `Session::keep_client`, with `use_client`.
+
 ### 4.9 Reads and writes renew the lease (M)
 
-A client that only streams can lose its locks.
+*Merged.*
 
-nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index lookup per request, so it follows 4.4.
+A client that only streams could lose its locks.
 
-From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
-
-From 4.11a: after a move the target never gets a RENEW for the old client ID ([R7](#answers-of-411a)), so use of the volume must renew the state that came with it. The source goes on getting RENEW for that ID as long as the host has another volume there. So the source must drop the state of the moved volume itself, and not wait for the lease to end.
-
-From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
-
-From 4.7: the client of a state ID is `opens.client_of(other)`, or else `locks.client_of(other)`; both look into one small table. Steps of lock owners count in `Held::busy` too.
+nfs/nfs4.rs, state/clients.rs, server/{exec,waiting}.rs. PS-13. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals). `Session::keep_client` is the one place that decides which client a request keeps, and `InUse` keeps it. What READ, WRITE and SETATTR do not check is in 6.4; what is left after a move is in 4.10.
 
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
@@ -626,6 +623,8 @@ From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`)
 From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
 
 From 4.7: LOCK calls `check_grace` once, where the file and so the volume is known. `same_client` compares the client ID in the owner of a LOCK with that of its open: a client with two IDs needs it changed. Every lock has an open, so a volume without an open has no lock. `locks_of(volume)` gives what an export needs; a record with length 0 in it is a lock without a range, so a question whether anything is locked must skip those. An export may leave out an open only if no lock names it. A LOCK that was repeated in a grace period and refused may still name the state ID of before the first one (`Owner::again`); keep that when the period is per volume.
+
+From 4.9: at the target, every operation with a state ID that came by the move renews the client with the old ID (`StateManager::use_state`), so a volume that is read or written needs nothing more. A file that is only open or locked does: the target gets RENEW for the new ID only. For that two records can share one lease: after the import, and before the volume is served, give the moved one that of the known one (`moved.lease = Arc::clone(&known.lease)`; take it under the bucket of the known client and release that first, since nobody holds two). From then on a RENEW or a use of either ID renews both, and a request that runs keeps both; the test `records_can_share_a_lease` does it. If the known client starts again, it gets a new lease, and the moved record ends after one more. Set no lease in another way than by `renew` or `Lease::new`. At the source, requests that name the moved state renew the client until that state is dropped, and nothing after that. A request that runs holds a lease and no open, so it holds up no export and no drop.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -1386,6 +1385,8 @@ nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of rem
 From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
 
 From 4.7: each lock names its open (`Lock::open`), and `Opens::for_lock` gives the modes of that, so the state ID of a lock leads to the modes too.
+
+From 4.9: `Op::Read`, `Op::Write` and `Op::SetAttr` have the state ID. They renew the lease by it and check nothing: not whether it is known (EXPIRED, STALE_STATEID or BAD_STATEID), nor its number (OLD_STATEID), its file, or the mode of its open (OPENMODE). Nor do they look at the special IDs in a grace period. To count first: `use_state` says None in `Session::keep_client` for a special ID and for one that nobody has here.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 

@@ -58,7 +58,7 @@ use log::StateLog;
 use opens::Opens;
 use steps::Last;
 
-pub use clients::ClientRecord;
+pub use clients::{ClientRecord, InUse};
 pub use locks::{LockArgs, LockRecord, Locker};
 pub use log::{StateLogRecord, STATE_VERSION};
 pub use opens::{Claim, Modes, OpenArgs, OpenRecord, Opened, Reserved};
@@ -187,6 +187,12 @@ fn random() -> u64 {
 /// Half of an ID, never 0.
 pub(crate) fn random_id() -> u32 {
     (random() as u32).max(1)
+}
+
+/// One of the special state IDs (RFC 7530 §9.1.4.3), which name no open and no
+/// lock.
+fn is_special(stateid: &StateId) -> bool {
+    stateid.other == [0; 12] || stateid.other == [0xff; 12]
 }
 
 impl StateManager {
@@ -409,8 +415,7 @@ impl StateManager {
     /// The error for a state ID that names nothing of the kind that was asked
     /// for. Stale and expired differ as in [`Self::missing_client`].
     pub fn missing_state(&self, stateid: &StateId) -> u32 {
-        // The special state IDs (RFC 7530 §9.1.4.3) name no open and no lock.
-        if stateid.other == [0; 12] || stateid.other == [0xff; 12] {
+        if is_special(stateid) {
             return NFS4ERR_BAD_STATEID;
         }
         let generation = Self::stateid_generation(stateid);
