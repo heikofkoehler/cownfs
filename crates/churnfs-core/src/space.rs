@@ -52,6 +52,29 @@ impl SpaceMap {
         }
     }
 
+    /// Allocate up to `n` blocks in a row for file data, in one segment; `None`
+    /// when the filesystem is full. `hint` is as in [`Self::alloc_at`].
+    pub fn alloc_run(&mut self, n: u64, hint: Option<u64>) -> io::Result<Option<Range<u64>>> {
+        let b = match self {
+            SpaceMap::Bitmap(b) => b,
+            SpaceMap::Bump(b) => return Ok(b.alloc_run(n)),
+        };
+        let first = match hint {
+            Some(hint) if b.alloc_at(hint)? => hint,
+            _ => match b.alloc()? {
+                Some(first) => first,
+                None => return Ok(None),
+            },
+        };
+        let mut end = first + 1;
+        // An error only ends the run: these blocks are taken, and the caller
+        // must learn of them.
+        while end - first < n && matches!(b.alloc_at(end), Ok(true)) {
+            end += 1;
+        }
+        Ok(Some(first..end))
+    }
+
     /// Return a block whose deferred-free window has passed: no
     /// committed generation still references it.
     pub fn release(&mut self, block: u64) -> io::Result<()> {
@@ -288,25 +311,54 @@ impl BumpSpace {
     /// [`Self::alloc`], also in a full volume: for what must be written down
     /// before anything can become free.
     pub fn alloc_beyond(&mut self, for_: BlockUse) -> u64 {
-        let open = match for_ {
-            BlockUse::Data if self.few == 0 => &mut self.open[1],
-            BlockUse::Data => {
-                self.few -= 1;
-                &mut self.open[0]
-            }
-            BlockUse::Node => &mut self.open[0],
+        self.take(for_, 1).start
+    }
+
+    /// Up to `n` blocks of file data that follow each other, fewer at the end
+    /// of a segment or if the volume has no more.
+    pub fn alloc_run(&mut self, n: u64) -> Option<Range<u64>> {
+        let room = match self.unlimited {
+            true => n,
+            false => n.min(self.free_count()),
         };
+        (room > 0).then(|| self.take(BlockUse::Data, room))
+    }
+
+    /// The first block that [`Self::alloc_run`] would return, if the volume
+    /// has room for `n`.
+    pub fn next_run(&self, n: u64) -> u64 {
+        let open = &self.open[self.open_for(BlockUse::Data, n)];
+        match open.is_empty() {
+            true => self.next_block,
+            false => open.start,
+        }
+    }
+
+    /// Which of the open segments `n` blocks go to. Data goes beside the nodes
+    /// only as a whole.
+    fn open_for(&self, for_: BlockUse, n: u64) -> usize {
+        (for_ == BlockUse::Data && self.few < n) as usize
+    }
+
+    /// Up to `n` blocks of one segment.
+    fn take(&mut self, for_: BlockUse, n: u64) -> Range<u64> {
+        let i = self.open_for(for_, n);
+        let open = &mut self.open[i];
         if open.is_empty() {
             *open = self.next_block..self.next_block + self.segment_blocks;
             self.next_block = open.end;
         }
-        let b = open.start;
-        open.start += 1;
-        self.in_use += 1;
-        let segno = b / self.segment_blocks;
-        let held = (b % self.segment_blocks + 1) as u32;
-        self.delta.alloc(segno, held);
-        b
+        let run = open.start..open.end.min(open.start + n);
+        open.start = run.end;
+        let n = run.end - run.start;
+        if for_ == BlockUse::Data && i == 0 {
+            self.few -= n;
+        }
+        self.in_use += n;
+        let last = run.end - 1;
+        let held = (last % self.segment_blocks + 1) as u32;
+        self.delta.alloc(last / self.segment_blocks, held);
+        run
     }
 
     /// After an error nothing is changed. A block that was released before
@@ -672,6 +724,86 @@ mod tests {
         let (mut s, mut q) = (space(), vec![6, 99, 8, 9]);
         s.release_last(&mut q, 9).unwrap_err();
         assert_eq!((q, s.in_use()), (vec![6, 99], 22));
+    }
+
+    /// A run is in one segment, goes beside the nodes as a whole or not at
+    /// all, and counts like its blocks one by one.
+    #[test]
+    fn runs_of_data_blocks() {
+        let volume = || BumpSpace::new(512, 10_000);
+        let node = |s: &mut BumpSpace| s.alloc(BlockUse::Node).unwrap();
+        // Eight may go beside the nodes. The third run does not fit any more,
+        // and a shorter one after it does.
+        let mut s = volume();
+        assert_eq!((node(&mut s), s.next_run(3)), (0, 1));
+        assert_eq!(s.alloc_run(3), Some(1..4));
+        assert_eq!(node(&mut s), 4);
+        assert_eq!(s.alloc_run(3), Some(5..8));
+        assert_eq!((s.next_run(3), s.few), (512, 2));
+        assert_eq!(s.alloc_run(3), Some(512..515));
+        assert_eq!((s.next_run(3), s.next_run(2), s.few), (515, 8, 2));
+        assert_eq!(s.alloc_run(2), Some(8..10));
+        assert_eq!(s.alloc_run(1), Some(515..516));
+        assert_eq!(added(&s.changes().1), [(0, 10), (1, 4)]);
+        // A new commit begins again.
+        assert_eq!((s.seal(), s.next_run(4)), (1024, 1024));
+        assert_eq!(s.alloc_run(4), Some(1024..1028));
+
+        // However a commit of eight blocks is cut, it has one segment.
+        for cut in 0..1 << 7 {
+            let (mut s, mut n) = (volume(), 0);
+            for i in 0..8 {
+                n += 1;
+                if i == 7 || cut >> i & 1 == 1 {
+                    let run = s.alloc_run(n).unwrap();
+                    assert_eq!(run.end - run.start, n);
+                    n = 0;
+                }
+            }
+            assert_eq!((s.next_block(), s.in_use()), (512, 8), "{cut:b}");
+        }
+
+        // The end of a segment ends a run. Here none are beside the nodes.
+        let mut s = BumpSpace::new(6, 22);
+        let (mut one, mut all) = (s.clone(), Vec::new());
+        for n in [4, 4, 4, 1, 2, 4, 3] {
+            let (next, run) = (s.next_run(n), s.alloc_run(n).unwrap());
+            assert_eq!(run.start, next);
+            assert_eq!(run.start / 6, (run.end - 1) / 6, "{run:?}");
+            for b in run.clone() {
+                assert_eq!(one.alloc(BlockUse::Data), Some(b));
+            }
+            assert_eq!((s.totals(), s.changes()), (one.totals(), one.changes()));
+            all.push(run);
+        }
+        assert_eq!(all, [0..4, 4..6, 6..10, 10..11, 11..12, 12..16, 16..18]);
+        // So does the end of the volume, if there is one.
+        assert_eq!((s.free_count(), s.alloc_run(3)), (4, Some(18..21)));
+        assert_eq!(s.alloc_run(3), Some(21..22));
+        assert_eq!(s.alloc_run(1), None);
+        s.set_unlimited(true);
+        assert_eq!(s.alloc_run(3), Some(22..24));
+    }
+
+    /// In an image the run ends at a block that is in use, and at the end.
+    #[test]
+    fn runs_in_an_image() {
+        let blocks = crate::bitmap::blocks_needed(20);
+        let mut b = PagedBitmap::new(20, blocks);
+        b.insert_page(0, [0; crate::bitmap::WORDS_PER_PAGE]);
+        b.set_total_free(20);
+        b.set(6).unwrap();
+        let free = b.free_count();
+        let mut m = SpaceMap::Bitmap(b);
+        let mut run = |n, hint| m.alloc_run(n, hint).unwrap();
+        assert_eq!(run(4, None), Some(0..4));
+        assert_eq!(run(4, Some(4)), Some(4..6));
+        assert_eq!(run(4, Some(6)), Some(7..11), "that one is taken");
+        assert_eq!(run(4, Some(18)), Some(18..20));
+        assert_eq!(run(4, Some(20)), Some(11..15));
+        assert_eq!(run(4, None), Some(15..18));
+        assert_eq!(run(1, Some(3)), None);
+        assert_eq!((m.free_count(), free), (0, 19));
     }
 
     #[test]
