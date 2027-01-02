@@ -431,7 +431,8 @@ fn one_volume_of_a_dead_node_cannot_be_read() {
 
 /// One volume moves away from a node with three, which has to stop for that
 /// (item 4.14 changes it). The other two are committed first. So the next process
-/// of this node has them at once, and nobody else takes them.
+/// of this node has them at once. Nobody else takes them, only because the other node
+/// is full.
 #[test]
 fn a_move_stops_a_node_with_other_volumes_cleanly() {
     let mut rig = Rig::new(RigOptions {

@@ -132,7 +132,7 @@ docker run -d --name churnfs --network host --restart unless-stopped \
 
 | Status | Meaning | The unit | Docker |
 |---|---|---|---|
-| 0 | Stopped, or a volume was moved away | Restarts it, unless you stopped it. After a move it comes back as a spare, or with [its other volumes](../docs/architecture.md#several-volumes-on-a-node) | The same |
+| 0 | Stopped, or a volume was moved away | Restarts it, unless you stopped it. After a move it comes back as a spare, or with those of [its other volumes](../docs/architecture.md#several-volumes-on-a-node) that no other node has taken | The same |
 | 1 | Could not start (store, keys, node ID in use or not to be resolved, port taken), or the last commit failed | Restarts it after 2 s, as often as it takes | Restarts it, with growing pauses |
 | 2 | Wrong option | Leaves it `failed` | Restarts it |
 | 3 | Fenced: another node has the volume | Restarts it; it comes back as after a move | Restarts it |

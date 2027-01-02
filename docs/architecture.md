@@ -1171,10 +1171,16 @@ filehandle or at its name in the root. All volumes share the session of the node
 is fenced is entered in a list there, so no round has to look at every volume.
 
 If one volume is handed over or fenced, [the process ends](#who-owns-a-volume), and the
-others are stored first. Their next owner is the next process of this node, which need not
-wait. Until then, for some seconds, nobody serves them
-([4.14](plan-items.md#414-losing-or-moving-one-volume-does-not-end-the-process-m) changes that). A node
-that comes back after a crash also keeps its volumes: it gives one away only if an
+others are stored first. For some seconds nobody serves them. They come back to this node
+only if it is there again before the next round of the controller, which is seldom so, or if
+no other node has room. Otherwise other nodes take them: their clients reclaim opens and
+locks in a grace period, a busy client [can crash](#what-a-move-can-do-to-a-linux-client),
+and nothing brings the volumes back later
+([4.14](plan-items.md#414-losing-or-moving-one-volume-does-not-end-the-process-m) changes that).
+If the log has changes of a volume that was not open yet, the node leaves its session as it
+is. That volume then waits for this node, as after a crash.
+
+A node that comes back after a crash also keeps its volumes: it gives one away only if an
 operator moves it, or if the node has no room for it.
 
 | Event | What happens | NFS opens and locks |
