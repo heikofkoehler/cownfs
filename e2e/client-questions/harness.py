@@ -1,13 +1,17 @@
 """What the questions have in common: servers, mounts, programs that use them,
 checks, and the order in which everything is taken down.
 
-Two rules keep the kernel, which other containers share, free of leftovers:
+Three rules keep the kernel alive and free of leftovers; other containers may
+share it:
 
 - This process serves, so it never opens a path on NFS itself. At its exit the
   kernel would send requests that nobody answers any more. Programs that use a
   mount are children (App, sh).
 - A server stops only when no client is connected to it. The client repeats
   calls about its state without an end, also on a soft mount.
+- Nothing is unmounted by force while the client repeats a call and has data
+  that are not written: Linux 6.8 can crash then (../README.md). So the servers
+  first give answers with which it can finish.
 """
 import collections
 import os
@@ -50,6 +54,20 @@ class OneOf:
         return "one of " + ", ".join(map(repr, self.answers))
 
 
+class Unseen:
+    """No answer is known yet, so each one passes. What a kernel said goes into
+    docs/plan-items.md, and here in place of this."""
+
+    def __init__(self, guess):
+        self.guess = guess
+
+    def __eq__(self, other):
+        return True
+
+    def __repr__(self):
+        return f"not known, perhaps {self.guess!r}"
+
+
 class AtMost:
     """An upper limit as the expected answer."""
 
@@ -65,7 +83,6 @@ class AtMost:
 
 wire = fake.Wire()
 servers, apps, rows = [], [], []
-devices = set()   # of every mount of this question, as the kernel numbers them
 
 
 def serve(ip, root, **options):
@@ -78,11 +95,15 @@ def check(id, what, got, want):
     """Never raises, so that one surprise does not hide the others."""
     row = Row(id, got == want, what, got, want)
     rows.append(row)
-    line = f"{id:3} {'PASS' if row.good else 'DIFFERENT':9} {what}: {got!r}"
-    line += "" if row.good else f", expected {want!r}"
+    line = f"{id:3} {verdict(row):9} {what}: {got!r}"
+    line += "" if verdict(row) == "PASS" else f", expected {want!r}"
     print(line, flush=True)
     wire.note("CHECK " + line)
     return row.good
+
+
+def verdict(row):
+    return "NEW" if isinstance(row.want, Unseen) else "PASS" if row.good else "DIFFERENT"
 
 
 def wait_for(pred, secs):
@@ -101,41 +122,81 @@ class App:
     """A program that keeps files open: a child that evaluates lines."""
     CODE = """
 import errno, fcntl, os, subprocess, sys
-names = dict(os=os, fcntl=fcntl, subprocess=subprocess)
+def flush():
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            os.fsync(int(fd))
+        except OSError:
+            pass
+names = dict(os=os, fcntl=fcntl, subprocess=subprocess, flush=flush)
 for line in sys.stdin:
     try:
         answer = repr(eval(line, names))
     except OSError as e:
         answer = "ERR " + errno.errorcode.get(e.errno, str(e.errno))
+    except Exception as e:   # a name that is missing, since its open failed
+        answer = "ERR " + type(e).__name__
     print(answer, flush=True)
 """
 
     def __init__(self):
         self.p = subprocess.Popen(["python3", "-uc", self.CODE], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True, cwd="/")
-        self.asked = None
+        self.asked = self.answer = None
+        self.flushed = False
         apps.append(self)
 
+    def hangs(self, timeout=0):
+        """Whether the last call has not ended after `timeout`."""
+        return (self.asked is not None
+                and not select.select([self.p.stdout], [], [], timeout)[0])
+
     def start(self, expr):
-        assert self.asked is None, f"{self.asked} has not ended"
+        """False, and nothing is asked, if the call before has not ended."""
+        if self.hangs():
+            wire.note(f"APP {expr} is not asked: {self.asked} has not ended")
+            return False
+        if self.asked is not None:
+            self.end()   # nobody waited for this answer
         self.asked = expr
         self.p.stdin.write(expr + "\n")
         self.p.stdin.flush()
+        return True
 
     def end(self, timeout=60):
         """The answer to start(), or HANGS; then end() can be called again."""
-        if not select.select([self.p.stdout], [], [], timeout)[0]:
+        if self.asked is None:
+            return self.answer
+        if self.hangs(timeout):
             answer = "HANGS"
         else:
-            answer = self.p.stdout.readline().strip() or "ENDED"
+            answer = self.answer = self.p.stdout.readline().strip() or "ENDED"
         wire.note(f"APP {self.asked} -> {answer}")
         if answer != "HANGS":
             self.asked = None
         return answer
 
     def do(self, expr, timeout=60):
-        self.start(expr)
-        return self.end(timeout)
+        """The answer, HANGS, or at once STILL HANGS if an earlier call has not
+        ended: a surprise, and the checks after it go on."""
+        return self.end(timeout) if self.start(expr) else "STILL HANGS"
+
+    def finished(self):
+        """Whether the last call has ended and nothing of its files is unsaved.
+        Asks for the latter itself, once."""
+        if self.p.poll() is not None:
+            return True
+        if self.hangs():
+            return False
+        self.end()
+        if self.flushed:
+            return True
+        self.flushed = True
+        try:
+            self.start("flush()")
+        except OSError:   # it ends just now
+            return True
+        return False
 
     def open(self, name, path):
         """Opens `path` as the variable `name`."""
@@ -152,6 +213,7 @@ class Place:
              'mount --bind "$0" "$1" && echo ready && exec sleep 100000', source, at],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, cwd="/")
         apps.append(self)
+        self.finished = lambda: True
         self.ready = self.p.stdout.readline().strip() == "ready"
 
     def sh(self, command, *wrap):
@@ -180,8 +242,7 @@ def mounts(under="/"):
         for line in f:
             left, _, right = line.partition(" - ")
             if right.startswith("nfs"):
-                device, at = left.split()[2], left.split()[4]
-                devices.add(device)
+                at = left.split()[4]
                 if at.startswith(under):
                     found.append(at)
     return found
@@ -204,25 +265,25 @@ def must_mount(src, at="/m", extra="", hard=False):
 
 def umount(at, flag="-f"):
     """-f also ends the requests that are under way, if the mount is busy."""
-    mounts()   # so that shut_down knows it
     return subprocess.run(["timeout", "-k", "5", "30", "umount", flag, at],
                           capture_output=True).returncode == 0
 
 
-def shut_down():
-    """The last resort for a request that umount -f does not end: the kernel
-    gives up everything for these mounts (since 6.5)."""
-    for device in devices:
-        path = f"/sys/fs/nfs/{device}/shutdown"
-        if os.path.exists(path):
-            wire.note(f"shut down {device}")
-            with open(path, "w") as f:
-                f.write("1")
+def calm():
+    """Answers with which the client comes to an end, whatever was asked."""
+    for s in servers:
+        s.hook, s.grace, s.nolocks, s.badstate = None, False, 0, fake.EXPIRED
+        if s.listener is None:   # the question ended before it came back
+            s.start()
 
 
-def teardown(mounted=mounts, umount=umount, shut_down=shut_down, patience=20, limit=60):
-    """Programs, mounts, connections, servers, in this order. False, with the
-    servers still up, if something stays."""
+def teardown(mounted=mounts, umount=umount, finish=60, patience=20, limit=60):
+    """What is under way, programs, mounts, connections, servers, in this
+    order. False, with the servers still up, if something stays. `finish` is
+    long because the client repeats a call only every 15 s in the end."""
+    calm()
+    if not wait_for(lambda: all([a.finished() for a in apps]), finish):
+        print("a program does not end: the mounts are taken from it", flush=True)
     for a in apps:
         a.p.kill()
 
@@ -236,14 +297,12 @@ def teardown(mounted=mounts, umount=umount, shut_down=shut_down, patience=20, li
             umount(at)
         return ended() and not mounted()
     if not wait_for(unmounted, patience):
-        print("a mount is busy: it is detached and shut down", flush=True)
+        print("a mount is busy: it is detached", flush=True)
         for at in sorted(mounted(), key=len, reverse=True):
             umount(at, "-l")
-        shut_down()
     if not wait_for(lambda: ended() and not any(s.conns for s in servers), limit) or mounted():
         return False
     apps.clear()
-    devices.clear()
     for s in servers:
         s.stop()
     servers.clear()
@@ -281,4 +340,4 @@ def report(path):
         for name, value in environment():
             f.write(f"# {name}\t{value}\n")
         for r in rows:
-            f.write(f"{r.id}\t{'PASS' if r.good else 'DIFFERENT'}\t{r.what}\t{r.got!r}\t{r.want!r}\n")
+            f.write(f"{r.id}\t{verdict(r)}\t{r.what}\t{r.got!r}\t{r.want!r}\n")

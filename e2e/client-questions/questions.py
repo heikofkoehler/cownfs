@@ -5,7 +5,7 @@ in docs/plan-items.md.
 
 Runs in the container of ../client-questions.sh, which has the options.
 Exit status: 0 all as expected, 1 the client or a program does something else,
-2 it could not be asked.
+also if another question could not be asked, 2 it could not be asked.
 """
 import argparse
 import os
@@ -19,10 +19,10 @@ import traceback
 import fake
 import tls
 from fake import (ACCESS, BAD_STATEID, DELAY, EXPIRED, FS_LOCATIONS, MOVED, NO_GRACE, RECLAIM_BAD,
-                  RECLAIM_CONFLICT, STALE_STATEID, NAME_OF_ERROR, OPS, Node, has, mask)
+                  RECLAIM_CONFLICT, STALE, STALE_STATEID, NAME_OF_ERROR, OPS, Node, has, mask)
 from harness import (A, B, C, D, EXPIRE, FRESH, App, AtMost, CannotAsk, Ended, OneOf, Place,
-                     Question, check, environment, mount, mounts, must_mount, report, rows, serve,
-                     servers, sh, teardown, umount, wait_for, wire)
+                     Question, Unseen, check, environment, mount, mounts, must_mount, report, rows,
+                     serve, servers, sh, teardown, umount, verdict, wait_for, wire)
 
 FORKS = "/m/.branches/cp"
 
@@ -55,7 +55,7 @@ class Forks:
         return cur.add(name, entry)
 
 
-def volumes(count, known=False):
+def volumes(count, known=False, at=(A, B)):
     """A and B can both serve the volumes v0, v1 and so on, each with the files
     f and g. `known`: B has the open files of A, as after a move with state."""
     vs = [Node(fsid=20 + i) for i in range(count)]
@@ -67,11 +67,12 @@ def volumes(count, known=False):
         r = Node(fsid=9)
         r.ch = {f"v{i}": v for i, v in enumerate(vs)}
         return r
-    a, b = serve(A, root()), serve(B, root())
-    if known:
-        b.state = a.state
-    a.badstate = b.badstate = EXPIRED
-    return a, b
+    nodes = [serve(ip, root()) for ip in at]
+    for node in nodes:
+        node.badstate = EXPIRED
+        if known:
+            node.state = nodes[0].state
+    return nodes
 
 
 def move(source, i, target):
@@ -295,6 +296,69 @@ def f8():
         check("F8", "the same at the node of the fork", at_fork, AtMost(2 * seen[1]))
 
 
+LATER = [   # uses of a fork whose attributes are old, and a word of the right answer
+    ("stat {}", "directory"), ("ls -ld {}", "drwx"), ("test -d {} && echo yes", "yes"),
+    ("ls -l " + FORKS, "drwx"), ("ls {}", "hello"), ("cat {}/hello", "from fork"),
+]
+
+
+def f9():
+    def works(tool, word, fork):
+        done = sh(tool.format(fork))
+        return done.returncode == 0 and word in done.stdout
+
+    def old_forks(names):
+        """Forks that this host made, with attributes that are no longer
+        believed."""
+        w = Forks()
+        must_mount(f"{A}:/", extra=FRESH)
+        sh("mkdir " + " ".join(f"{FORKS}/{n}" for n in names))
+        time.sleep(EXPIRE)
+        return w
+
+    def asked(mark):
+        """How often GETATTR with such a handle got MOVED."""
+        return wire.count(lambda r: has(r, "PUTFH", server=A)
+                          and has(r, "GETATTR", MOVED), mark)
+    w = old_forks([f"t{i}" for i in range(len(LATER))])
+    mark = wire.mark()
+    for i, (tool, word) in enumerate(LATER):
+        fork = f"{FORKS}/t{i}"
+        check("F9", f"the handle of CREATE gives attributes: `{tool.format('x').replace(FORKS, '.')}`"
+              " later, and whether x is mounted", (works(tool, word, fork), fork in mounts()),
+              (True, i >= 4))
+    check("F9", "GETATTR that got MOVED", asked(mark), 0)
+    again()
+    # Each in a world of its own, since the client begins to move the mount.
+    for tool, word in LATER[:5]:
+        w = old_forks(["x"])
+        w.a.entry_moved = True
+        mark = wire.mark()
+        check("F9", f"the handle of CREATE gives MOVED: `{tool.format('x').replace(FORKS, '.')}` later",
+              (works(tool, word, f"{FORKS}/x"), asked(mark) > 0), (False, True))
+        again()
+
+    def forget(server, op, r, cx):
+        if op == OPS["PUTFH"] and (node := server.root.find(r.op())) and node.moved:
+            return STALE, b""
+    w = old_forks(["x"])
+    w.a.hook = forget
+    check("F9", "the handle of CREATE is STALE: stat", works(*LATER[0], f"{FORKS}/x"), Unseen(False))
+    check("F9", "ls", works(*LATER[4], f"{FORKS}/x"), Unseen(False))
+    w.make(w.cp, "other")
+    time.sleep(EXPIRE)
+    check("F9", "stat after another host has added a name", works(*LATER[0], f"{FORKS}/x"),
+          Unseen(True))
+    again()
+    old_forks(["x"])
+    mark = wire.mark()
+    status = sh(f"chmod 700 {FORKS}/x").returncode
+    sent = [wire.count(lambda r: has(r, "PUTFH", server=ip) and has(r, "SETATTR"), mark)
+            for ip in (A, B)]
+    check("F9", "chmod of a fork that is not open: status, SETATTR at the node of the parent, "
+          "at that of the fork", (status, *sent), Unseen((1, 1, 0)))
+
+
 # ---- R: referrals ----
 
 def chain(n):
@@ -469,58 +533,73 @@ def r5():
     check("R5", "the same open file", app.do("os.pread(f, 3, 0)", 100), "b'012'")
 
 
-def crossing(apart):
-    a, b = volumes(2)
-    must_mount(f"{A}:/v0", "/m", FRESH)
-    must_mount(f"{B}:/v1", "/n", FRESH)
-    x, y = App(), App()
-    x.open("f", "/m/f")
-    y.open("f", "/n/f")
-    move(a, 0, b)
-    move(b, 1, a)
+def circle(n, apart=False):
+    """n volumes of one host, each on a node of its own and open, move to the
+    next node of a circle and are then used. For two nodes they change places."""
+    nodes = volumes(n, at=(A, B, C)[:n])
+    users = []
+    for i, node in enumerate(nodes):
+        must_mount(f"{node.ip}:/v{i}", f"/m{i}", FRESH)
+        users.append(App())
+        users[i].open("f", f"/m{i}/f")
+    for i, node in enumerate(nodes):
+        move(node, i, nodes[(i + 1) % n])
     time.sleep(EXPIRE)
-    x.start("os.stat('/m/f').st_size")
-    if apart:
-        x.end()
-        time.sleep(0.5)
-    y.start("os.stat('/n/f').st_size")
-    return x, y
+    for i, user in enumerate(users):
+        user.start(f"os.stat('/m{i}/f').st_size")
+        if apart:
+            user.end()
+            time.sleep(0.5)
+    return users
 
 
 def r6():
-    x, y = crossing(True)
-    check("R6", "two volumes change places, used one after the other: the second", y.end(), "11")
+    users = circle(2, apart=True)
+    check("R6", "two volumes change places, used one after the other: the second", users[1].end(),
+          "11")
     again()
-    x, y = crossing(False)
-    got = x.end(15), y.end(1)
-    check("R6", "used at the same moment: both programs for 15 s", got, ("HANGS", "HANGS"))
-    for at in ("/m", "/n"):
-        umount(at)
-    freed = [got[i] if got[i] != "HANGS" else p.end(60) for i, p in enumerate((x, y))]
-    check("R6", "umount -f frees them", "HANGS" not in freed, True)
+    for n, want in ((2, ("HANGS", "HANGS")), (3, Unseen(("HANGS",) * 3))):
+        what = "used at the same moment: both programs" if n == 2 else \
+            "three volumes move in a circle over three nodes, used at the same moment: the programs"
+        users = circle(n)
+        end = time.monotonic() + 15
+        got = tuple(u.end(max(0.1, end - time.monotonic())) for u in users)
+        check("R6", f"{what} for 15 s", got, want)
+        for i in range(n):
+            umount(f"/m{i}")
+        check("R6", "umount -f frees them", "HANGS" in [u.end() for u in users], False)
+        again()
 
 
 def r7():
-    a, b = volumes(1, known=True)
-    a.lease = b.lease = 6
-    must_mount(f"{A}:/v0", extra=FRESH)
-    app = App()
-    app.open("f", "/m/f")
-    app.do("fcntl.lockf(f, fcntl.LOCK_EX)")
-    move(a, 0, b)
-    time.sleep(EXPIRE)
-    app.do("os.stat('/m/f').st_size")
-    names = [next(o.detail for r in wire.since() if r.server == ip for o in r.ops
-                  if o.name == "SETCLIENTID") for ip in (A, B)]
-    print(f"R7  the client calls itself {names[0]!r} at A and {names[1]!r} at B", flush=True)
-    check("R7", "the name at the target is another one", names[0] != names[1], True)
-    mark = wire.mark()
-    time.sleep(14)
-    renewed = [(r.server, o.detail) for r in wire.since(mark) for o in r.ops if o.name == "RENEW"]
-    check("R7", "who is renewed in 14 s without use, with a lease of 6 s", sorted(set(renewed)),
-          [(B, "own")])
-    check("R7", "a write under the lock that came with the volume",
-          (app.do("os.write(f, b'B')"), app.do("os.fsync(f)")), ("1", "None"))
+    for stays in (False, True):   # another volume of the host, at A
+        a, b = volumes(2, known=True)
+        a.lease = b.lease = 6
+        must_mount(f"{A}:/v0", extra=FRESH)
+        app = App()
+        app.open("f", "/m/f")
+        app.do("fcntl.lockf(f, fcntl.LOCK_EX)")
+        if stays:
+            must_mount(f"{A}:/v1", "/n", FRESH)
+            app.open("g", "/n/g")
+        move(a, 0, b)
+        time.sleep(EXPIRE)
+        app.do("os.stat('/m/f').st_size")
+        names = [next(o.detail for r in wire.since() if r.server == ip for o in r.ops
+                      if o.name == "SETCLIENTID") for ip in (A, B)]
+        print(f"R7  the client calls itself {names[0]!r} at A and {names[1]!r} at B", flush=True)
+        check("R7", "the name at the target is another one", names[0] != names[1], True)
+        mark = wire.mark()
+        time.sleep(14)
+        renewed = [(r.server, o.detail) for r in wire.since(mark) for o in r.ops
+                   if o.name == "RENEW"]
+        check("R7", "who is renewed in 14 s without use, with a lease of 6 s"
+              + (", if the host has another volume at A" if stays else ""), sorted(set(renewed)),
+              [(A, "own"), (B, "own")] if stays else [(B, "own")])
+        check("R7", "a write under the lock that came with the volume",
+              (app.do("os.write(f, b'B')"), app.do("os.fsync(f)")), ("1", "None"))
+        again()
+        wire.clear()   # the names are looked for from the start
 
 
 # ---- L: restart, and a local log that is lost ----
@@ -725,14 +804,14 @@ def t2():
             ("a certificate for another address", lambda: tls.context("elsewhere"), denied),
             ("no TLS", lambda: None, denied),
             ("refuses the host", lambda: tls.context("nodeB", "unknown-ca"),
-             OneOf(denied, "ERR ECONNRESET", "ERR EIO", "HANGS")),
+             OneOf(denied, "ERR ECONNRESET", "ERR EIO")),
             ("cuts the handshake", lambda: "cut",
-             OneOf(denied, "ERR EINVAL", "ERR ETIMEDOUT", "ERR EIO", "HANGS"))):
+             OneOf(denied, "ERR EINVAL", "ERR ETIMEDOUT", "ERR EIO"))):
         _, b = tls_world()
         b.tls = answer()
         must_mount(f"{A}:/", extra=MTLS)
         mark = wire.mark()
-        check("T2", f"the node of a referral: {what}", App().do("os.listdir('/m/x')", 30), want)
+        check("T2", f"the node of a referral: {what}", App().do("os.listdir('/m/x')", 120), want)
         print(f"T2  it was asked {len(connects(B, mark))} times", flush=True)
         again()
 
@@ -787,6 +866,7 @@ QUESTIONS = [
     Question("F6", "F", "When does rmdir of a fork reach the server?", "V4.13", f6),
     Question("F7", "F", "Can a container open a fork?", "V4.13 K8", f7),
     Question("F8", "F", "What does a first entry cost?", "V4.13 4.20", f8),
+    Question("F9", "F", "What may the handle of CREATE answer later?", "V4.5 V4.7 V4.13", f9),
     Question("R1", "R", "How many referrals in a row are followed?", "4.16 4.17 V4.7", r1),
     Question("R2", "R", "Is a mounted volume followed to another node?", "4.16 4.22 6.5", r2),
     Question("R3", "R", "How many connections do moved volumes need?", "4.16 4.20 4.22", r3),
@@ -832,6 +912,12 @@ def ask(q):
     return problem
 
 
+def status_of(clean, different, problems):
+    if not clean:
+        return 3   # run.sh goes on
+    return 1 if different else 2 if problems else 0
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--only", default="", help="groups (F, R, L, T) or ids, with commas")
@@ -851,15 +937,16 @@ def main():
     wire.on_flood = lambda: os.kill(os.getpid(), signal.SIGTERM)
     os.makedirs("/out", exist_ok=True)
     wire.out = open("/out/wire.log", "w")
-    for name, value in environment():
-        print(f"{name}: {value}", flush=True)
-        wire.note(f"{name}: {value}")
     problems = []
     try:
         try:
             first_mount()
         except (CannotAsk, OSError) as e:
             raise Ended(f"no NFSv4.0 client here: {e}") from None
+        finally:   # the first mount loads the module that has some of it
+            for name, value in environment():
+                print(f"{name}: {value}", flush=True)
+                wire.note(f"{name}: {value}")
         again()
         if any(q.tls for q in chosen):
             tls.make_certificates()
@@ -874,15 +961,16 @@ def main():
         d.kill()
     report("/out/answers.tsv")
     different = [r for r in rows if not r.good]
-    print(f"\n{len(rows)} checks, {len(different)} different")
+    new = [r for r in rows if verdict(r) == "NEW"]
+    print(f"\n{len(rows)} checks, {len(different)} different, {len(new)} without a known answer")
+    for r in new:
+        print(f"{r.id:3} NEW       {r.what}: {r.got!r}")
     for r in different:
         print(f"{r.id:3} DIFFERENT {r.what}: {r.got!r}, expected {r.want!r}")
     for problem in problems:
         print(f"NOT ASKED {problem}")
     sys.stdout.flush()
-    if not clean:
-        return 3   # run.sh goes on
-    return 2 if problems else 1 if different else 0
+    return status_of(clean, different, problems)
 
 
 if __name__ == "__main__":

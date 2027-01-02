@@ -30,13 +30,19 @@ wait $pid; status=$?
 # answer what the client still asks, so that it can let go.
 echo "run.sh: questions.py ended with $status, mounted: $(left | tr '\n' ' ')"
 kill -KILL -1 2>/dev/null
-python3 /q/fake.py --rescue 20 & rescue=$!
-sleep 1
-# The kernel gives up what is under way for these mounts (since 6.5). Only
-# ours: /sys/fs/nfs lists those of other containers too.
-for device in $(awk '/ - nfs/ { print $3 }' /proc/self/mountinfo | sort -u); do
-  [[ -w /sys/fs/nfs/$device/shutdown ]] && echo 1 > "/sys/fs/nfs/$device/shutdown"
-done
+python3 /q/fake.py --rescue 600 & rescue=$!
+# Not by force while the client repeats a call: see harness.py. First the
+# programs end, then it gets the time of its longest pause, 15 s.
+others() {
+  local p
+  for p in /proc/[0-9]*; do
+    p=${p#/proc/}
+    [[ $p == 1 || $p == "$rescue" ]] || { [[ -e /proc/$p ]] && return 0; }
+  done
+  return 1
+}
+for _ in {1..60}; do others || break; sleep 1; done
+sleep 20
 for _ in 1 2 3 4 5; do
   for at in $(left); do
     timeout -k 5 20 umount -f "$at" || timeout -k 5 20 umount -l "$at"
@@ -44,6 +50,7 @@ for _ in 1 2 3 4 5; do
   [[ -z $(left) ]] && break
   sleep 1
 done
+[[ -z $(left) ]] && sleep 2 && kill -TERM $rescue
 wait $rescue
 echo "run.sh: still mounted: $(left | tr '\n' ' ')"
 exit 2

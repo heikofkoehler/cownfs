@@ -13,11 +13,12 @@
 #   e2e/client-questions.sh --shared        also while other containers run
 #
 # Exit status: 0 all as expected, 1 this kernel or a program does something
-# else, 2 it could not be asked, or something was left in the kernel.
+# else, 2 it could not be asked, or something was left in the kernel. 1 also if
+# there is a difference and another question could not be asked.
 #
-# It can crash the kernel: some questions hang the client on purpose, and once
-# the machine went down while a run with a wrong fake server cleaned up. So it
-# does not begin while other containers run, unless --shared is given.
+# It can crash the kernel: some questions hang the client on purpose, and Linux
+# 6.8 does not survive every forced unmount of such a client (e2e/README.md).
+# So it does not begin while other containers run, unless --shared is given.
 #
 # Needs Docker with privileged containers and an NFS-capable kernel. The
 # container has no network, and nothing of the host is changed, but for the
@@ -81,7 +82,7 @@ tls_module() { docker run --rm --name "$NAME-look" --network none --entrypoint g
 # Never rm -f while it runs: that would take the servers from under the mounts.
 cleanup() {
   trap '' INT TERM
-  docker stop -t 300 "$NAME" >/dev/null 2>&1
+  docker stop -t 400 "$NAME" >/dev/null 2>&1
   docker rm "$NAME" >/dev/null 2>&1
   [[ $KEEP -eq 1 ]] || docker rmi "$IMAGE" >/dev/null 2>&1
 }

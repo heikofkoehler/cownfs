@@ -238,6 +238,7 @@ class Ctx:
     def __init__(self, xid, conn):
         self.xid, self.conn = xid, conn
         self.cur, self.absent, self.saved, self.detail = None, None, (None, None), ""
+        self.entry = False   # cur is a referral, named by its handle
 
 
 class Server:
@@ -251,6 +252,9 @@ class Server:
     grace         reclaims are allowed, and OPEN by name only with open_in_grace
     badstate      the error for a state ID of another server
     nolocks       the error for the reclaim of a lock, 0 to grant it
+    entry_moved   what GETATTR answers for the handle that CREATE gave out for
+                  a referral. False: the attributes, as CREATE did. True:
+                  MOVED, as for its name
     atomic        `atomic` in the change_info of CREATE
     mk            makes the node for CREATE, from the directory and the name
     tls           None, an ssl.SSLContext, or "cut" to close the connection
@@ -267,6 +271,7 @@ class Server:
         self.state, self.last_id = {}, 1
         self.movedfs, self.hook = {}, None
         self.grace, self.open_in_grace, self.badstate, self.nolocks = False, False, STALE_STATEID, 0
+        self.entry_moved = False
         self.atomic, self.mk = 1, lambda cur, name: cur.add(name, Node("d", cur.fsid))
         self.listener = None
         self.start()
@@ -441,7 +446,7 @@ class Server:
         return moved or self.movedfs.get(node.fsid)
 
     def _at(self, cx, node):
-        cx.cur, cx.absent = node, self.absent(node)
+        cx.cur, cx.absent, cx.entry = node, self.absent(node), False
         return OK
 
     def op_putrootfh(self, r, cx):
@@ -453,7 +458,9 @@ class Server:
         if node is None:
             return STALE
         cx.detail = f"{node.fsid}:{node.id}"
-        return self._at(cx, node)
+        self._at(cx, node)
+        cx.entry = bool(node.moved) and not self.entry_moved
+        return OK
 
     def op_getfh(self, r, cx):
         return OK, opq(cx.cur.fh)
@@ -482,7 +489,7 @@ class Server:
 
     def op_getattr(self, r, cx):
         want = mask(r)
-        if not cx.absent:
+        if not cx.absent or cx.entry:
             return OK, attrs(cx.cur, want, lease=self.lease)
         if not want & {FS_LOCATIONS, RDATTR_ERROR}:
             return MOVED
@@ -517,7 +524,8 @@ class Server:
         made = self.mk(cx.cur, name)
         info = self._change_info(before, cx, self.atomic)
         # The handle and attributes that follow are those of the directory of
-        # the parent, also if another node serves it: no MOVED yet.
+        # the parent, also if another node serves it: no MOVED yet. For the
+        # requests that come later with this handle see entry_moved.
         cx.cur, cx.absent = made, None
         return OK, info + bitmap(())
 

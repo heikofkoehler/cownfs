@@ -355,7 +355,7 @@ answers that churnfs is meant to give later, or wrong ones on purpose. What Linu
 ids, and each check expects just that.
 
 ```sh
-e2e/client-questions.sh                # all, about 2 minutes
+e2e/client-questions.sh                # all, a few minutes
 e2e/client-questions.sh --only R6,T    # one question and one group
 e2e/client-questions.sh --long         # also R4 with an unused fork, 20 minutes
 e2e/client-questions.sh --log /tmp/q   # answers.tsv, and wire.log with every request
@@ -366,15 +366,21 @@ python3 e2e/client-questions/fake_test.py   # the fake itself, without a kernel 
 containers. It prints the versions first. `DIFFERENT` (exit status 1) is no fault
 of churnfs: look at `wire.log`, then at the items that the heading of the
 question names, and write the kernel and its answer into the notes. Exit status 2
-means that it could not be asked. It runs nightly, and on demand for some
-questions, in the workflow `.github/workflows/client-questions.yml`; it is not a
-PR check.
+means that it could not be asked. `NEW` is an answer that nobody had seen when the
+check was written: it passes, and belongs into the notes and into the check. The
+workflow `.github/workflows/client-questions.yml` runs all this nightly, on demand
+for some questions, and for pull requests that change these files.
 
-**Use a machine that may crash.** Some questions hang the client on purpose. On
-2027-01-01 a VM restarted while a run with a deliberately wrong fake server
-cleaned up after such a hang. The cause is not proven; the last step of that
-clean-up, writing 1 to `/sys/fs/nfs/<device>/shutdown`, is the first suspect. The
-script does not begin while other containers run, unless it gets `--shared`.
+**Use a machine that may crash.** Linux 6.8 crashes (`VFS: Busy inodes after
+unmount`, then an Oops in `iput_final`) if a mount is taken away with `umount -f`
+while the client repeats an OPEN that is answered with GRACE and has a write that
+is not saved. With `panic_on_oops` the machine restarts. That happened to a VM on
+2027-01-01, in a run with a deliberately wrong fake server, and again when the
+case was repeated. So the scripts first let the servers give answers with which
+the client can finish, wait for that, and only then unmount. In three tries by
+hand this order did not crash. But a kernel that hangs in a way nobody expects may
+still get there, so the script does not begin while other containers run, unless it
+gets `--shared`. Do not change the fake server on a machine that others use.
 
 **If a thread stays in the kernel:** the script looks before and after for
 threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container

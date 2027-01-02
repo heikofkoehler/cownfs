@@ -2,10 +2,16 @@ name: Questions to the Linux client
 
 # Runs e2e/client-questions.sh: what the design expects of the NFSv4.0 client,
 # asked of the kernel of the runner. A failure is a kernel or a program that
-# does something else, not a fault of churnfs. Nightly and by hand; not a PR
-# check.
+# does something else, not a fault of churnfs. Nightly, by hand, and for a pull
+# request that changes the questions themselves; no check of other ones.
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'e2e/client-questions/**'
+      - 'e2e/client-questions.sh'
+      - '.github/workflows/client-questions.yml'
   schedule:
     - cron: '30 4 * * *'  # 4:30am UTC daily, after conformance.yml has begun
   workflow_dispatch:       # manual trigger from Actions tab
@@ -63,7 +69,7 @@ jobs:
           LONG: ${{ inputs.long && '--long' || '' }}
         run: e2e/client-questions.sh --log client-questions-log ${ONLY:+--only "$ONLY"} $LONG
       - name: Upload the answers and what was seen on the wire
-        if: failure()
+        if: always()   # an answer that is new passes
         uses: actions/upload-artifact@v4
         with:
           name: client-questions
