@@ -11,8 +11,8 @@ plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
 gate still needs four green nights. Waves 1 to 12 are merged, and of later waves also 3.28a,
-3.37, 3.39a, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, V3.4, V4.3, V4.5 and V5.1. So `local` is
-the default level. Being built or reviewed: 3.39b, 4.13, 4.19 and 5.10. The work runs in [lanes](#lanes).
+3.37, 3.39a, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, 5.10, V3.4, V4.3, V4.5 and V5.1. So `local` is
+the default level. Being built or reviewed: 3.39b, 4.13 and 4.19. The work runs in [lanes](#lanes).
 
 ## The plan at a glance
 
@@ -67,7 +67,7 @@ that change a stored format.
 | 12 | merged | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
 | 13 | merged: 3.28a, 3.37, 3.39a, 3.40, 4.10, 4.23, 5.6, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | merged: 4.9, 5.9; **running**: 3.39b, 4.19 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
-| 15 | merged: V4.3; **running**: 4.13, 5.10 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
+| 15 | merged: 5.10, V4.3; **running**: 4.13 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | merged: V4.5 | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
@@ -243,10 +243,10 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 5.7 Directory records | merged | M3 |
 | 5.6 Metadata and data segments | merged | M3 |
 | 5.9 Extents 1 of 2 | merged | M3 |
-| 5.10 Extents 2 of 2 | – | M4 |
+| 5.10 Extents 2 of 2 | merged | M4 |
 | V5.2 Junction inode **F** | – | M4 |
 | 5.11 Large deletes in batches | – | M4 |
-| 5.12 Streaming check | 5.10, 5.11 | M4 |
+| 5.12 Streaming check | 5.11 | M4 |
 | 5.8 READDIR by hash | – | M4 |
 
 **Bucket, snapshots and forks**

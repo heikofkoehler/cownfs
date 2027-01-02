@@ -13,7 +13,9 @@ use crate::health::{is_outage, reading_ahead};
 use crate::store::StoreError;
 use crate::wanted::is_wanted;
 use crate::{Block, BLOCK_SIZE};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// A block to be replaced: its place, and the new content.
 type Tail = (ExtentKey, Box<Block>);
@@ -33,6 +35,19 @@ impl Found {
     fn blk(&self) -> u64 {
         self.ext.blocks().start + self.i
     }
+}
+
+/// The extents at some file blocks of one file, see [`Fs::around`].
+struct Around {
+    /// The one that ends with the block before them, in the same window.
+    before: Option<(ExtentKey, Extent)>,
+    /// Those that have any of them, in order.
+    over: Vec<(ExtentKey, Extent)>,
+}
+
+/// Are the file blocks `r` all in one extent?
+fn covers(over: &[(ExtentKey, Extent)], r: &Range<u64>) -> bool {
+    matches!(over, [(at, ext)] if at.off <= r.start && at.off + ext.len() >= r.end)
 }
 
 /// The file block `key`, None for a hole.
@@ -588,8 +603,8 @@ impl Fs {
 
     /// Join neighbouring blocks of all files to extents of up to `most`
     /// blocks, where the format allows it, and return how many extents have
-    /// several blocks then. Nothing else changes. For tests, since no write
-    /// makes such extents yet. With too little space nothing changes.
+    /// several blocks then. Nothing else changes. For tests, which so get
+    /// extents that no write makes. With too little space nothing changes.
     #[doc(hidden)]
     pub fn debug_join_extents(&mut self, most: u64) -> Result<u64, FsError> {
         self.change(|fs| fs.join_extents(most))
@@ -704,16 +719,18 @@ impl Fs {
         // An image's lazy pinned set decides which blocks change in place.
         self.ensure_pinned()?;
         let edges = self.read_edges(ino, offset, end)?;
+        let blocks = (offset / BLOCK_SIZE as u64, (end - 1) / BLOCK_SIZE as u64);
+        let (moves, extents) = self.plan_write(ino, blocks, inode.size)?;
         self.foresee(Ahead {
             inodes: vec![Step::Put(ino)],
-            extents: self.steps_of_write(ino, offset, end, inode.size)?,
+            extents,
             ..Default::default()
         })?;
         if let Some(m) = mode {
             inode.mode = m & 0o7777;
         }
         let mut done = 0;
-        let written = self.write_blocks(ino, offset, data, &edges, &mut done);
+        let written = self.write_blocks(ino, offset, data, &edges, &moves, &mut done);
         // P9: track dirty bytes for backpressure.
         self.dirty_bytes
             .fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
@@ -773,74 +790,224 @@ impl Fs {
         Ok(Some(buf))
     }
 
-    /// What a write to `offset..end` does to the extents of a file of `size`
-    /// bytes. The first and the last one may be split. That changes the entry
+    /// May the live block `blk` change in place?
+    fn in_place(&self, blk: u64) -> bool {
+        self.txg_allocated.lock().unwrap().contains(&blk) && !self.pinned.holds(blk)
+    }
+
+    /// Can `n` more blocks go into `ext`, which are in one segment and begin at
+    /// `blk`?
+    fn goes_on(&self, ext: &Extent, blk: u64, n: u64) -> bool {
+        let first = ext.blocks().start;
+        let shared = self.shared.lock().unwrap();
+        let segment = shared.space.bump().map(|s| s.segment_blocks());
+        ext.blocks().end == blk
+            && ext.len() + n <= self.longest
+            && segment.is_none_or(|n| first / n == blk / n)
+    }
+
+    /// The extents at the `n` file blocks from `at` on. This reads no node that
+    /// a range over the blocks does not read.
+    fn around(&self, at: &ExtentKey, n: u64) -> Result<Around, StoreError> {
+        let key = |off| ExtentKey { ino: at.ino, off };
+        let front = match at.off == window(at.off) {
+            true => Ok(None), // none goes on into the next window
+            false => extent_at(&self.extents, &key(at.off - 1)),
+        };
+        // Both, also if the first must be fetched: then so is the rest.
+        let begin_here = self.extents.range(at, &key(at.off + n - 1));
+        let (front, begin_here) = (front?, begin_here?);
+        let (mut before, mut over) = (None, Vec::new());
+        match front {
+            Some(f) if f.i + 1 < f.ext.len() => over.push((f.at, f.ext)),
+            Some(f) => before = Some((f.at, f.ext)),
+            None => {}
+        }
+        over.extend(begin_here);
+        Ok(Around { before, over })
+    }
+
+    /// Which of the file blocks `first..=last` of `ino` get a new place in a
+    /// write, in runs that fit into one extent each, and what the write does to
+    /// the extents. `size` is that of the file before it, in bytes.
+    ///
+    /// The first and the last extent may be split. That changes the entry
     /// before the first block and adds one behind the last. No key is between
     /// these and the blocks, so they need no node that the range does not have.
-    pub(super) fn steps_of_write(
+    /// Only where entries go, a neighbour of their node may be needed too.
+    pub(super) fn plan_write(
         &self,
         ino: u64,
-        offset: u64,
-        end: u64,
+        (first, last): (u64, u64),
         size: u64,
-    ) -> Result<Vec<Step<ExtentKey, Extent>>, FsError> {
+    ) -> Result<(Vec<Range<u64>>, Vec<Step<ExtentKey, Extent>>), StoreError> {
         let key = |off| ExtentKey { ino, off };
-        let (first, last) = (offset / BLOCK_SIZE as u64, (end - 1) / BLOCK_SIZE as u64);
+        // A block may change in place if it was allocated in the open commit,
+        // so that no crash can bring it back, and no snapshot has it (A3).
+        let mut stays = vec![false; (last - first + 1) as usize];
+        for (at, ext) in self.around(&key(first), last - first + 1)?.over {
+            for (off, blk) in (at.off..).zip(ext.blocks()) {
+                if (first..=last).contains(&off) {
+                    stays[(off - first) as usize] = self.in_place(blk);
+                }
+            }
+        }
+        let mut moves: Vec<Range<u64>> = Vec::new();
+        for (off, _) in (first..).zip(&stays).filter(|(_, stays)| !**stays) {
+            let has_room = |r: &&mut Range<u64>| {
+                r.end == off && off != window(off) && off - r.start < self.longest
+            };
+            match moves.last_mut().filter(has_room) {
+                Some(r) => r.end += 1,
+                None => moves.push(off..off + 1),
+            }
+        }
+
+        let any = Extent::one(0, 0);
         let mut steps = vec![Step::PutRange(key(first), key(last))];
+        for r in &moves {
+            let n = r.end - r.start;
+            let Around { before, over } = self.around(&key(r.start), n)?;
+            // An image is a local file, and needs no look-ahead.
+            let next = (self.shared.lock().unwrap().space.bump()).map(|s| s.next_run(n));
+            let before =
+                before.filter(|(_, ext)| next.is_some_and(|blk| self.goes_on(ext, blk, n)));
+            if over.is_empty() || before.is_none() && covers(&over, r) {
+                continue; // no entry goes
+            }
+            let lo = before.as_ref().unwrap_or(&over[0]).0.clone();
+            steps.push(Step::Join(lo, over[over.len() - 1].0.clone(), any));
+        }
         if self.free_block_count() <= SHORT + 2 * (last - first) {
             // The space may run out, see `end_partial_write`.
-            let any = Extent::one(0, 0);
             let found = extent_at(&self.extents, &key(last))?;
-            let goes_on = found.is_some_and(|f| f.i + 1 < f.ext.len());
-            let keys = first..=last + goes_on as u64;
+            let behind = found.is_some_and(|f| f.i + 1 < f.ext.len());
+            let keys = (moves.iter().map(|r| r.start)).chain(behind.then_some(last + 1));
             steps.extend(keys.map(|off| Step::Insert(key(off), any)));
             let beyond = size.div_ceil(BLOCK_SIZE as u64);
             steps.push(Step::RemoveRange(key(beyond), key(u64::MAX)));
         }
-        Ok(steps)
+        Ok((moves, steps))
     }
 
-    /// Write the blocks of a write, without the inode. `done` counts the
-    /// bytes that are in place, also after an error.
+    /// Write the blocks of a write, without the inode. Those in `moves` get a
+    /// new place, each of these runs as one piece if that many blocks are to be
+    /// had in a row. `done` counts the bytes that are in place, also after an
+    /// error.
     fn write_blocks(
         &mut self,
         ino: u64,
         offset: u64,
         data: &[u8],
         edges: &[Edge],
+        moves: &[Range<u64>],
         done: &mut usize,
     ) -> Result<(), FsError> {
-        let mut last_blk: Option<u64> = None;
-        while *done < data.len() {
-            let pos = *done;
-            let foff = offset + pos as u64;
-            let blk_off = foff / BLOCK_SIZE as u64;
-            let in_blk = (foff % BLOCK_SIZE as u64) as usize;
-            let n = (BLOCK_SIZE - in_blk).min(data.len() - pos);
-            let key = ExtentKey { ino, off: blk_off };
-            let old = extent_at(&self.extents, &key)?;
-            // A3: in-place overwrite if the block was allocated in the current
-            // txg (not yet committed, so no crash-safety issue) and is not
-            // pinned by a snapshot. Otherwise CoW (allocate new).
-            let edge = edges.iter().find(|(off, _)| *off == blk_off);
-            let mut buf = edge.map_or([0u8; BLOCK_SIZE], |(_, old)| **old);
-            buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
-            let is_new = |blk| self.txg_allocated.lock().unwrap().contains(&blk);
-            match old {
-                Some(found) if is_new(found.blk()) && !self.pinned.holds(found.blk()) => {
-                    last_blk = Some(found.blk());
-                    self.rewrite_block(found, &buf)?;
-                }
-                _ => {
-                    let new_blk = self.alloc_data_block(last_blk.map(|b| b + 1))?;
-                    last_blk = Some(new_blk);
-                    self.write_block(new_blk, &buf)?;
-                    self.point_extent(key, new_blk, &buf, old)?;
-                }
+        let size = BLOCK_SIZE as u64;
+        // What the file block `off` will hold.
+        let content = |off: u64| -> Cow<Block> {
+            let from = (off * size).max(offset);
+            let part = &data[(from - offset) as usize..];
+            let in_blk = (from % size) as usize;
+            let part = &part[..part.len().min(BLOCK_SIZE - in_blk)];
+            if let Ok(whole) = part.try_into() {
+                return Cow::Borrowed(whole);
             }
-            *done += n;
+            let edge = edges.iter().find(|(at, _)| *at == off);
+            let mut buf = edge.map_or([0u8; BLOCK_SIZE], |(_, old)| **old);
+            buf[in_blk..in_blk + part.len()].copy_from_slice(part);
+            Cow::Owned(buf)
+        };
+        let mut moves = moves.iter().peekable();
+        let mut hint = None;
+        let mut off = offset / size;
+        while *done < data.len() {
+            let key = ExtentKey { ino, off };
+            while moves.next_if(|r| r.end <= off).is_some() {}
+            if let Some(r) = moves.peek().filter(|r| r.contains(&off)) {
+                let run = self.alloc_data(r.end - off, hint)?;
+                hint = Some(run.end);
+                let n = run.end - run.start;
+                let sums: Vec<u32> = (off..off + n).map(|o| checksum32(&*content(o))).collect();
+                // The tree first: it may find no space.
+                self.point_run(&key, Extent::run(run.start, &sums))?;
+                for (blk, o) in run.zip(off..) {
+                    self.write_block(blk, &content(o))?;
+                }
+                off += n;
+            } else {
+                let found = extent_at(&self.extents, &key)?.ok_or(FsError::NotFound)?;
+                hint = Some(found.blk() + 1);
+                self.rewrite_block(found, &content(off))?;
+                off += 1;
+            }
+            *done = ((off * size - offset) as usize).min(data.len());
         }
         Ok(())
+    }
+
+    /// Let the file blocks from `key` on, all in one window, be those of `new`,
+    /// and free what was there. They go into the extent before them if they
+    /// follow its last block. With no space left for the tree every block is
+    /// where it was, and those of `new` are free again. Call `ensure_pinned`
+    /// before the first change of the operation.
+    pub(super) fn point_run(&mut self, key: &ExtentKey, new: Extent) -> Result<(), FsError> {
+        let Around { before, over } = self.around(key, new.len())?;
+        let written = key.off..key.off + new.len();
+        let old = |(at, ext): &(ExtentKey, Extent)| (at.off..).zip(ext.blocks());
+        let gone = (over.iter().flat_map(old)).filter(|(off, _)| written.contains(off));
+        let gone: Vec<u64> = gone.map(|(_, blk)| blk).collect();
+
+        let before = before.filter(|(_, ext)| self.goes_on(ext, new.blocks().start, new.len()));
+        let (at, joined) = match &before {
+            Some((at, ext)) => {
+                let sums = [ext.sums(), new.sums()].concat();
+                (at.clone(), Extent::run(ext.blocks().start, &sums))
+            }
+            None => (key.clone(), new),
+        };
+        // One change of the tree, or a split, whose steps back take no space.
+        let stored = match &over[..] {
+            [] if before.is_none() => self.extents.insert(at, new).map(drop),
+            [] => self.extents.replace(&at, joined).map(drop),
+            [(old_at, ext)] if before.is_none() && covers(&over, &written) => {
+                let old = Found {
+                    at: old_at.clone(),
+                    ext: *ext,
+                    i: key.off - old_at.off,
+                };
+                self.split_extent(&old, new)
+            }
+            [(first, head), ..] => {
+                let (last, tail) = &over[over.len() - 1];
+                let lo = if before.is_some() { &at } else { first }.clone();
+                let mut put = Vec::new();
+                if first.off < key.off {
+                    put.push((first.clone(), head.part(0..key.off - first.off)));
+                }
+                put.push((at, joined));
+                if last.off + tail.len() > written.end {
+                    let rest = tail.part(written.end - last.off..tail.len());
+                    let (ino, off) = (key.ino, written.end);
+                    put.push((ExtentKey { ino, off }, rest));
+                }
+                self.extents.replace_range(&lo, last, put, |_| ()).map(drop)
+            }
+        };
+        if let Err(e) = stored {
+            self.let_go(new.blocks().collect());
+            return Err(e.into());
+        }
+        self.file_blocks = self.file_blocks + new.len() - gone.len() as u64;
+        self.let_go(gone);
+        Ok(())
+    }
+
+    /// Let writes from now on make extents of up to `most` blocks (tests).
+    #[doc(hidden)]
+    pub fn debug_longest_extent(&mut self, most: u64) {
+        assert!((1..=RUN).contains(&most));
+        self.longest = most;
     }
 
     /// Overwrite a block in place. Only for one that was allocated in the
@@ -882,20 +1049,20 @@ impl Fs {
         Ok(())
     }
 
-    /// Let `new` take the place of one block of an extent. What is before the
-    /// block and behind it stays, as extents of their own. With no space left
+    /// Let `new` take the place of as many blocks of an extent. What is before
+    /// them and behind them stays, as extents of their own. With no space left
     /// for the tree every block is still where it was. To store one key again
     /// takes no space, so the steps back cannot fail for that.
     fn split_extent(&mut self, old: &Found, new: Extent) -> Result<(), StoreError> {
         let Found { at, ext, i } = old;
-        let (i, len) = (*i, ext.len());
+        let (i, n, len) = (*i, new.len(), ext.len());
         let key = |i| ExtentKey {
             ino: at.ino,
             off: at.off + i,
         };
-        if i + 1 < len {
-            self.extents.replace(at, ext.part(0..i + 1))?;
-            if let Err(e) = self.extents.insert(key(i + 1), ext.part(i + 1..len)) {
+        if i + n < len {
+            self.extents.replace(at, ext.part(0..i + n))?;
+            if let Err(e) = self.extents.insert(key(i + n), ext.part(i + n..len)) {
                 self.extents.replace(at, *ext)?;
                 return Err(e);
             }
@@ -906,7 +1073,7 @@ impl Fs {
         }
         self.extents.replace(at, ext.part(0..i))?;
         if let Err(e) = self.extents.insert(key(i), new) {
-            self.extents.replace(at, ext.part(0..i + 1))?;
+            self.extents.replace(at, ext.part(0..i + n))?;
             return Err(e);
         }
         Ok(())
@@ -1264,7 +1431,15 @@ mod tests {
     /// back, or a full disk would stop the filesystem.
     #[test]
     fn a_full_disk_leaves_space_to_clean_up() {
+        for longest in [1, RUN] {
+            full_disk_rounds(longest);
+        }
+    }
+
+    fn full_disk_rounds(longest: u64) {
         let mut fs = crate::engine::tests::test_volume(16_384);
+        // One extent for each block, or the tree has only two levels.
+        fs.debug_longest_extent(1);
         let mut files = Vec::new();
         for i in 0..40u32 {
             let name = format!("f{i}");
@@ -1282,6 +1457,7 @@ mod tests {
         }
         fs.commit().unwrap();
         assert!(fs.extents.height().unwrap() >= 3);
+        fs.debug_longest_extent(longest);
         let mut x = 1u64;
         for round in 0..400u64 {
             x = x

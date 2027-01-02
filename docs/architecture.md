@@ -547,7 +547,8 @@ steps, and more:
 
 - *All reads come before the first step.* A change first goes through the tree
   nodes that it is about to touch, including those next to them that it may merge
-  with, without changing anything (`Fs::foresee`). Only if nothing is missing does
+  with, without changing anything (`Fs::foresee`). A WRITE needs such a neighbour only if it
+  makes one extent of several. Only if nothing is missing does
   it begin (`wanted::settle`). So a missing block never leaves half a change.
 - *The last run decides and changes under one hold of the lock.* Permissions, share
   reservations, quotas, free space and names are looked up again in every run, so
