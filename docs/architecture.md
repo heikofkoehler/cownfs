@@ -274,10 +274,11 @@ What the first row means for clients:
   later commit may store it. When a volume is lost or a server stops, a change that is
   not durable is not confirmed ([when](#when-the-store-does-not-answer)), and the client
   sends it again.
-- **A change that is sent again after a crash may fail** although it was made: the next
-  owner has the files, but not the [replies](#server-churnfs-nfs) of the one before. REMOVE
-  and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED` get `EXIST`. An
-  exclusive create succeeds, because its verifier is stored with the file in one commit.
+- **A change that is sent again after a crash or a stop may fail** although it was
+  made: the next owner has the files, but not the [replies](#server-churnfs-nfs) of the
+  one before. REMOVE and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED`
+  get `EXIST`. An exclusive create succeeds, because its verifier is stored with the
+  file in one commit.
 
 An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for
 a commit, and waits for it, whenever the volume has changes that are not durable, also
@@ -746,10 +747,9 @@ does not count, so an outage of the store moves no volume.
 A client that has a volume mounted follows it with its open files: it gets
 `MOVED` for a filehandle, asks for `fs_locations`, and goes on at that node. Linux
 6.8 does not get over anything else. If the question gets an error other than
-`DELAY`, or no place because the volume has just arrived at the node that was
-asked, the mount gives I/O errors until it is mounted again. If two nodes send
-the client to each other, or one sends it to a node that is down and the volume
-comes back, the mount hangs for good. So:
+`DELAY`, or no place, the mount gives I/O errors until it is mounted again. If two
+nodes send the client to each other, or one sends it to a node that is down and the
+volume comes back, the mount hangs for good. So:
 
 - **`MOVED` only with a place to name, and by a fresh look.** For a filehandle the
   node asks the store again, after the request has come. The manifest log only
@@ -758,7 +758,21 @@ comes back, the mount hangs for good. So:
   remembered from before could be the owner that has just sent the client. While
   there is nobody to name (the node is about to take the volume itself, or the
   session of the owner has ended) the answer is `DELAY`, and the client waits.
-  Clients that ask at the same time share a look-up.
+  Clients that ask at the same time share a look-up. So do all requests on a
+  connection until the client has been told the place, also if the store needs
+  longer for a look-up than the second that a request waits.
+- **The node that serves the volume names itself, at two addresses.** A client with
+  many requests under way gets `MOVED` for some of them after it has gone to the new
+  node. Linux takes that for an error of the node that it uses by then, and asks that
+  one, which must name an address other than the one in use. The same happens if the
+  volume comes back to a node that has just said `MOVED`. So a node with the IPv4
+  address 192.0.2.1 also names `::ffff:192.0.2.1`, which leads to the same place. The
+  mount then shows that address. With IPv6 there is no second one, and if clients
+  reach a node through address translation both are wrong; the mount is lost then.
+- **`LEASE_MOVED`, not `MOVED`, for a LOOKUP with a filehandle of the volume.** Linux
+  takes `MOVED` there for a referral and not for a move, and asks for the place once
+  more beside the move, which has crashed its kernel. With `LEASE_MOVED` it looks
+  where its volumes are, moves the mount, and then repeats the LOOKUP.
 - **The question for the place is answered with OK, also its RENEW.** Linux renews
   its lease in the same request. The old owner is a new process and does not know
   the client, but here the RENEW only says that the client has noticed the move.
@@ -766,10 +780,28 @@ comes back, the mount hangs for good. So:
   node does not know it and serves no volume, the client is told to look where its
   volumes are. With `STALE_CLIENTID` it would reclaim its open files at this node
   and lose those in a volume that is elsewhere. It gets `STALE_CLIENTID` at the
-  next RENEW before which it has asked for no place.
+  next RENEW before which it has asked for no place, and from then on, since Linux
+  asks twice before it registers again.
 
 A node that is killed counts as the owner until its session is broken, 15 s
-later. A client that is sent there in that time waits for that node to come back.
+later. A client that is sent there in that time waits for that node, and hangs for
+good if the volume has gone back to the first node by the time it answers again. That
+is so even if the killed node is up again after a few seconds.
+
+#### What a move can do to a Linux client
+
+Every move, drain or restart that takes a volume to another node can **crash the
+kernel of a client** that has the volume mounted and is busy with it. With two clients
+of five programs each, Linux 6.8 crashed or froze once in about 15 moves, and as often
+with the server before 4.23. In some of these crashes it had freed what belongs to the
+old node (the connection, the table of its requests) while requests still used it; the
+cause of others is not known. We have found no answer of a server that prevents this,
+and it also happened with the root of both nodes mounted on the client.
+
+So move volumes while their clients are quiet, and expect that the host of a busy client
+may have to start again. What its programs had synced is not lost. This ends when a
+client need not move at all, because the address
+[moves with the volumes](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m).
 
 ### Who a node is
 
@@ -966,9 +998,11 @@ objects or only after some time: it runs once, at the start.
   crashed node keeps retrying it and may have to remount through another node.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
-- A planned move hands over opens and locks, but whether a mounted Linux client
-  follows it without an error is not guaranteed yet. A CLOSE or LOCK that is
-  already running when the move starts may be missing from what is handed over.
+- A planned move hands over opens and locks, and a mounted Linux client
+  [follows it](#clients-of-a-volume-that-has-moved), also if it comes back at once.
+  But under load [its kernel can crash](#what-a-move-can-do-to-a-linux-client). A
+  CLOSE or LOCK that is already running when the move starts may be missing from what
+  is handed over.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes

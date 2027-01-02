@@ -221,7 +221,8 @@ at `/NAME` in the shared root.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
-  period (about 2 s).
+  period (about 2 s). Do it while the clients of the volume are quiet: it can
+  [crash the kernel of a busy Linux client](docs/architecture.md#what-a-move-can-do-to-a-linux-client).
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
