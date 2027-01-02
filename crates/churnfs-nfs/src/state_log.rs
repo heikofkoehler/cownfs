@@ -268,7 +268,7 @@ mod tests {
             standby.write_all(&1u64.to_be_bytes()).unwrap();
             let mut answer = [0; 9];
             standby.read_exact(&mut answer).unwrap();
-            assert_eq!(&answer, b"\x02CWTL\x04\0\0\0");
+            assert_eq!(&answer, b"\x02CWTL\x05\0\0\0");
             let wait = Duration::from_secs(2);
             standby.set_read_timeout(Some(wait)).unwrap();
             let e = standby.read(&mut [0; 1]).unwrap_err();

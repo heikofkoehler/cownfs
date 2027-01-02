@@ -32,41 +32,51 @@ impl ClientRecord {
 /// then told from a repetition of its last one.
 const IDLE_OWNERS: usize = 128;
 
-/// The open owners of a client, and which opens and locks it has.
+/// How many locks without a range a client keeps, so that LOCK can go on with
+/// their state IDs.
+pub(super) const IDLE_LOCKS: usize = 1_024;
+
+/// What an owner has. The same name may stand for one of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Open,
+    Lock,
+}
+
+/// The owners of a client, and which opens and locks it has.
 #[derive(Debug, Default)]
 pub(super) struct Held {
-    by_name: HashMap<Arc<[u8]>, u32>,
+    /// By [`Kind`].
+    by_name: [HashMap<Arc<[u8]>, u32>; 2],
     pub(super) owners: HashMap<u32, Owner>,
     next_owner: u32,
     /// With the number of their owner. The opens themselves are in
     /// [`Opens`](super::opens::Opens).
     pub(super) opens: BTreeSet<(u32, Other)>,
-    /// The owners without an open, the one that is so for longest first.
+    /// The open owners without an open, the one that is so for longest first.
     idle: VecDeque<u32>,
     /// How many owners have a step under way. The client is not removed
     /// meanwhile because its lease ended.
     pub(super) busy: u32,
-    /// The lock owners that have a lock.
-    pub(super) locks: HashMap<Arc<[u8]>, LockOwner>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct LockOwner {
-    /// Of its last step, whatever file that was for.
-    pub(super) seqid: u32,
-    /// The files where it has a lock. The locks themselves are in
+    /// With the number of their owner. The locks themselves are in
     /// [`Locks`](super::locks::Locks).
-    pub(super) files: HashMap<FileKey, Other>,
+    pub(super) locks: BTreeSet<(u32, Other)>,
+    /// How many ranges all its locks have together.
+    pub(super) ranges: u32,
+    /// Its locks without a range, the one that is so for longest first.
+    idle_locks: VecDeque<(u32, Other)>,
 }
 
-/// An open owner. Its numbers count the steps of all its opens, see
-/// [`super::steps`].
+/// An owner of opens or of locks. Its numbers count the steps of all that it
+/// has, see [`super::steps`].
 #[derive(Debug)]
 pub(super) struct Owner {
+    kind: Kind,
     pub(super) name: Arc<[u8]>,
     /// Of its last step.
     pub(super) seqid: u32,
-    opens: u32,
+    /// How many opens or locks it has.
+    holds: u32,
     pub(super) last: Last,
     /// It came by a log or a move and has made no step here yet. Steps that
     /// failed, and some others, are not in a log.
@@ -75,16 +85,19 @@ pub(super) struct Owner {
     pub(super) busy: bool,
     /// No step of it has succeeded yet.
     pub(super) fresh: bool,
+    /// Its last step that is known came again here and failed, see
+    /// [`Step::again`].
+    pub(super) again: bool,
 }
 
 impl Held {
-    pub(super) fn find(&self, name: &[u8]) -> Option<u32> {
-        self.by_name.get(name).copied()
+    pub(super) fn find(&self, kind: Kind, name: &[u8]) -> Option<u32> {
+        self.by_name[kind as usize].get(name).copied()
     }
 
     /// The number of the owner with this name, which may be new.
-    pub(super) fn find_or_add(&mut self, name: &[u8]) -> u32 {
-        if let Some(no) = self.find(name) {
+    pub(super) fn find_or_add(&mut self, kind: Kind, name: &[u8]) -> u32 {
+        if let Some(no) = self.find(kind, name) {
             return no;
         }
         let no = loop {
@@ -96,15 +109,17 @@ impl Held {
         };
         let name: Arc<[u8]> = name.into();
         let owner = Owner {
+            kind,
             name: Arc::clone(&name),
             seqid: 0,
-            opens: 0,
+            holds: 0,
             last: Last::Failed,
             loose: false,
             busy: false,
             fresh: true,
+            again: false,
         };
-        self.by_name.insert(name, no);
+        self.by_name[kind as usize].insert(name, no);
         self.owners.insert(no, owner);
         no
     }
@@ -135,12 +150,22 @@ impl Held {
     /// What is known of this owner came by a log or a move.
     pub(super) fn came_from_elsewhere(&mut self, no: u32) {
         let owner = self.owner_mut(no);
-        (owner.loose, owner.fresh) = (true, false);
+        (owner.loose, owner.fresh, owner.again) = (true, false, false);
     }
 
-    /// Forgets an owner that no client was told anything about.
+    /// A client names a lock owner as a new one: its numbers begin with this
+    /// step, whatever they were.
+    pub(super) fn begin_again(&mut self, no: u32, seqid: u32, last: Last, loose: bool) {
+        let owner = self.owner_mut(no);
+        (owner.seqid, owner.last) = (seqid, last);
+        (owner.loose, owner.fresh, owner.again) = (loose, false, false);
+    }
+
+    /// Forgets an open owner that no client was told anything about, and a lock
+    /// owner without a lock. While a step of it runs it stays.
     pub(super) fn forget_unused(&mut self, no: u32) {
-        let unused = |o: &Owner| o.fresh && !o.busy && o.opens == 0;
+        let over = |o: &Owner| o.fresh || o.kind == Kind::Lock;
+        let unused = |o: &Owner| over(o) && !o.busy && o.holds == 0;
         if self.owners.get(&no).is_some_and(unused) {
             self.forget_owner(no);
         }
@@ -148,7 +173,7 @@ impl Held {
 
     fn forget_owner(&mut self, no: u32) -> Option<Owner> {
         let owner = self.owners.remove(&no)?;
-        self.by_name.remove(&owner.name);
+        self.by_name[owner.kind as usize].remove(&owner.name);
         Some(owner)
     }
 
@@ -156,8 +181,8 @@ impl Held {
     pub(super) fn add(&mut self, no: u32, other: Other) {
         self.opens.insert((no, other));
         let owner = self.owner_mut(no);
-        owner.opens += 1;
-        if owner.opens == 1 {
+        owner.holds += 1;
+        if owner.holds == 1 {
             self.idle.retain(|idle| *idle != no);
         }
     }
@@ -169,8 +194,8 @@ impl Held {
             return None;
         }
         let owner = self.owner_mut(no);
-        owner.opens -= 1;
-        if owner.opens > 0 {
+        owner.holds -= 1;
+        if owner.holds > 0 {
             return None;
         }
         if owner.fresh {
@@ -187,77 +212,101 @@ impl Held {
         self.forget_owner(oldest)?.closed()
     }
 
-    /// The lock of this lock owner in this file.
-    pub(super) fn lock_id(&self, owner: &[u8], file: &FileKey) -> Option<Other> {
-        self.locks.get(owner)?.files.get(file).copied()
+    /// The owner has a new lock, which has no range yet.
+    pub(super) fn hold_lock(&mut self, no: u32, other: Other) {
+        self.locks.insert((no, other));
+        self.idle_locks.push_back((no, other));
+        self.owner_mut(no).holds += 1;
     }
 
-    /// A step of a lock owner, which may be new, after which it has this lock.
-    /// Returns its name.
-    pub(super) fn add_lock(
-        &mut self,
-        owner: &[u8],
-        seqid: u32,
-        file: FileKey,
-        other: Other,
-    ) -> Arc<[u8]> {
-        let name = match self.locks.get_key_value(owner) {
-            Some((name, _)) => Arc::clone(name),
-            None => owner.into(),
-        };
-        let owner = self.locks.entry(Arc::clone(&name)).or_default();
-        owner.seqid = seqid;
-        owner.files.insert(file, other);
-        name
-    }
-
-    /// A step of a lock owner, after which it has no lock in the file `gone`.
-    pub(super) fn end_lock_step(&mut self, owner: &[u8], seqid: u32, gone: Option<FileKey>) {
-        let at = self.locks.get_mut(owner).expect("it has a lock");
-        at.seqid = seqid;
-        if let Some(file) = gone {
-            at.files.remove(&file);
-        }
-        if at.files.is_empty() {
-            self.locks.remove(owner);
+    /// A lock of the owner has `after` ranges now.
+    pub(super) fn count_ranges(&mut self, no: u32, other: Other, before: usize, after: usize) {
+        self.ranges = self.ranges - before as u32 + after as u32;
+        match (before, after) {
+            (0, 1..) => self.end_idle(other),
+            (1.., 0) => self.idle_locks.push_back((no, other)),
+            _ => {}
         }
     }
 
-    /// All locks, with their files.
-    pub(super) fn all_locks(&self) -> impl Iterator<Item = (&FileKey, &Other)> {
-        self.locks.values().flat_map(|owner| &owner.files)
+    fn end_idle(&mut self, other: Other) {
+        // One that was just used is near the end.
+        let at = self.idle_locks.iter().rposition(|l| l.1 == other);
+        at.and_then(|at| self.idle_locks.remove(at));
+    }
+
+    /// A lock of the owner that had this many ranges is gone, and with its last
+    /// one the owner.
+    pub(super) fn let_go(&mut self, no: u32, other: Other, ranges: usize) {
+        if !self.locks.remove(&(no, other)) {
+            return;
+        }
+        self.count_ranges(no, other, ranges, 0);
+        self.end_idle(other);
+        self.owner_mut(no).holds -= 1;
+        self.forget_unused(no);
+    }
+
+    /// A lock without a range that goes, because there are too many.
+    pub(super) fn oldest_idle_lock(&self) -> Option<Other> {
+        if self.idle_locks.len() <= IDLE_LOCKS {
+            return None;
+        }
+        let at_rest = |(no, _): &&(u32, Other)| !self.owner(*no).busy;
+        self.idle_locks.iter().find(at_rest).map(|l| l.1)
     }
 }
 
 #[cfg(test)]
 impl StateManager {
-    /// What a client holds agrees with the tables of opens. Returns how many
+    /// What a client holds agrees with the tables of opens and locks. Returns how many
     /// opens it has, and how many closed ones are kept for a repetition.
     pub(super) fn check_held(&self, clientid: u64, held: &Held) -> (usize, usize) {
         let mut opens: HashMap<u32, u32> = HashMap::new();
         for (no, other) in &held.opens {
             let o = self.open_record_in(held, other).expect("no such open");
-            assert_eq!((o.clientid, held.find(&o.owner)), (clientid, Some(*no)));
+            let owner = held.find(Kind::Open, &o.owner);
+            assert_eq!((o.clientid, owner), (clientid, Some(*no)));
             *opens.entry(*no).or_default() += 1;
         }
-        assert_eq!(held.by_name.len(), held.owners.len());
+        let names: usize = held.by_name.iter().map(HashMap::len).sum();
+        assert_eq!(names, held.owners.len());
+        let (mut locks, mut ranges): (HashMap<u32, u32>, u32) = Default::default();
+        let mut no_range = Vec::new();
+        for (no, other) in &held.locks {
+            assert_eq!(self.locks.owner_in(held, other), Some(*no), "no such lock");
+            let records = self.lock_records(held, *other);
+            let of = (
+                records[0].clientid,
+                held.find(Kind::Lock, &records[0].owner),
+            );
+            assert_eq!(of, (clientid, Some(*no)));
+            *locks.entry(*no).or_default() += 1;
+            match records[0].length {
+                0 => no_range.push((*no, *other)),
+                _ => ranges += records.len() as u32,
+            }
+        }
+        assert_eq!(held.ranges, ranges);
+        let mut idle: Vec<_> = held.idle_locks.iter().copied().collect();
+        idle.sort_unstable();
+        assert_eq!(idle, no_range);
         assert!(held.idle.len() <= IDLE_OWNERS);
         for (no, owner) in &held.owners {
-            assert_eq!(held.find(&owner.name), Some(*no));
-            assert_eq!(opens.get(no).copied().unwrap_or(0), owner.opens);
+            assert_eq!(held.find(owner.kind, &owner.name), Some(*no));
+            let of_kind = [&opens, &locks][owner.kind as usize];
+            assert_eq!(of_kind.get(no).copied().unwrap_or(0), owner.holds);
+            if owner.kind == Kind::Lock {
+                assert!(owner.busy || owner.holds > 0);
+                continue;
+            }
             let idle = held.idle.iter().filter(|idle| *idle == no).count();
-            assert_eq!(idle, (owner.opens == 0 && !owner.fresh) as usize);
-            assert!(!owner.fresh || owner.busy || owner.opens > 0);
+            assert_eq!(idle, (owner.holds == 0 && !owner.fresh) as usize);
+            assert!(!owner.fresh || owner.busy || owner.holds > 0);
         }
         let busy = held.owners.values().filter(|o| o.busy).count();
         assert_eq!(held.busy as usize, busy);
         let closed = held.owners.values().filter_map(Owner::closed);
-        for (file, other) in held.all_locks() {
-            assert!(self.locks.is_in(held, other), "no such lock");
-            let records = self.lock_records(held, *file, *other);
-            assert!(!records.is_empty() && records[0].clientid == clientid);
-        }
-        assert!(held.locks.values().all(|owner| !owner.files.is_empty()));
         (held.opens.len(), closed.count())
     }
 }
@@ -406,7 +455,7 @@ impl StateManager {
                 self.opens.forget(&other);
             }
         }
-        for (_, other) in held.all_locks() {
+        for (_, other) in &held.locks {
             let b = self.bucket(clientid);
             let client = b.clients.get(&clientid);
             if client.is_none_or(|c| !self.locks.is_in(&c.held, other)) {

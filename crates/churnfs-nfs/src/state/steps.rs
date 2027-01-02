@@ -1,6 +1,7 @@
-//! The steps of an open owner: OPEN, CLOSE, OPEN_DOWNGRADE, and LOCK with a new
-//! lock owner. They have one sequence number, whatever file they are for (RFC
-//! 7530 §9.1.7), and this is the only place that looks at it.
+//! The steps of an owner. Those of an open owner are OPEN, CLOSE, OPEN_DOWNGRADE,
+//! and LOCK with a new lock owner; those of a lock owner are LOCK with its state
+//! ID, and LOCKU. Each owner has one sequence number, whatever file the steps are
+//! for (RFC 7530 §9.1.7), and this is the only place that looks at it.
 //!
 //! [`StateManager::begin_step`] decides before the operation looks at anything
 //! else, with L for the number of the last step of the owner:
@@ -20,7 +21,7 @@
 //! that failed has changed nothing. So it may run again, and both numbers are
 //! right: a client is never left with one that the server refuses.
 
-use super::clients::{Held, Owner};
+use super::clients::{Held, Kind, Owner};
 use super::opens::Opened;
 use super::table::Other;
 use super::*;
@@ -34,6 +35,8 @@ pub enum StepOwner<'a> {
     },
     /// The owner of this open.
     Of(&'a StateId),
+    /// The owner of this lock.
+    OfLock(&'a StateId),
 }
 
 /// What a step asks for, to tell a repetition from another request.
@@ -43,7 +46,7 @@ pub enum Asked {
     Open(u64),
     Close(Other),
     Downgrade(Other, u32, u32),
-    /// With [`request_id`].
+    /// Or LOCKU, with [`request_id`].
     Lock(u64),
 }
 
@@ -85,7 +88,7 @@ impl<'a> Begun<'a> {
 pub enum Answer {
     Open(Box<(Opened, OpenAnswer)>),
     Closed,
-    /// Of OPEN_DOWNGRADE and LOCK.
+    /// Of OPEN_DOWNGRADE, LOCK and LOCKU.
     State(StateId),
 }
 
@@ -115,7 +118,7 @@ pub(super) enum Last {
     Close(Other),
     /// With the state ID after it, and the modes.
     Downgrade(StateId, u32, u32),
-    /// The ID of the request, and the state ID of the lock.
+    /// Or LOCKU. The ID of the request, and the state ID of the lock.
     Lock(u64, StateId),
 }
 
@@ -185,8 +188,12 @@ pub struct Step<'a> {
     pub(super) owner: u32,
     name: Arc<[u8]>,
     pub(super) seqid: u32,
-    /// Of OPEN and LOCK.
+    /// Of OPEN, LOCK and LOCKU.
     pub(super) request: u64,
+    /// Perhaps another process did this step already, and its answer was lost:
+    /// it has the number of the last one that is known from there. So have those
+    /// after it until one succeeds.
+    pub(super) again: bool,
     ended: bool,
 }
 
@@ -234,6 +241,7 @@ impl Step<'_> {
         held.busy -= 1;
         let owner = held.owner_mut(self.owner);
         (owner.busy, owner.loose) = (false, false);
+        owner.again = self.again && matches!(last, Last::Failed);
         let closed = held.set_last(self.owner, self.seqid, last);
         self.state.end_repeat(closed);
     }
@@ -248,6 +256,10 @@ impl StateManager {
                 Some(client) => client,
                 None => return Begun::Unknown,
             },
+            StepOwner::OfLock(id) => match self.locks.client_of(&id.other) {
+                Some(client) => client,
+                None => return Begun::Unknown,
+            },
         };
         let mut b = self.bucket(clientid);
         let Some(client) = b.clients.get_mut(&clientid) else {
@@ -255,8 +267,12 @@ impl StateManager {
         };
         let held = &mut client.held;
         let no = match who {
-            StepOwner::Name { owner, .. } => held.find_or_add(owner),
+            StepOwner::Name { owner, .. } => held.find_or_add(Kind::Open, owner),
             StepOwner::Of(id) => match self.opens.owner_in(held, &id.other) {
+                Some(no) => no,
+                None => return Begun::Unknown,
+            },
+            StepOwner::OfLock(id) => match self.locks.owner_in(held, &id.other) {
                 Some(no) => no,
                 None => return Begun::Unknown,
             },
@@ -287,6 +303,7 @@ impl StateManager {
                 Asked::Open(request) | Asked::Lock(request) => request,
                 _ => 0,
             },
+            again: owner.again || owner.loose && seqid == owner.seqid,
             ended: false,
         })
     }
@@ -392,6 +409,48 @@ impl StateManager {
             Ok(step) => self.do_open_downgrade(step, stateid, access, deny),
             Err(Answer::State(id)) => Ok(id),
             Err(answer) => panic!("{answer:?} for an OPEN_DOWNGRADE"),
+        }
+    }
+
+    /// `seqid`: of the open owner if the lock owner is new, else of this.
+    pub fn lock_step(&self, seqid: u32, args: LockArgs) -> Result<StateId, NfsError> {
+        let (who, form, id, number) = match args.locker {
+            Locker::New { open, seqid, .. } => (StepOwner::Of(open), 0, open, seqid),
+            Locker::Existing(lock) => (StepOwner::OfLock(lock), 1, lock, 0),
+        };
+        let words = [args.offset, args.length, args.file.ino, number as u64];
+        let mut asked = words.map(u64::to_be_bytes).concat();
+        asked.extend([form, args.locktype as u8, args.reclaim as u8]);
+        asked.extend(id.seqid.to_be_bytes());
+        asked.extend(id.other);
+        if let Locker::New { owner, .. } = args.locker {
+            asked.extend(owner);
+        }
+        let begun = self.begin_step(who, seqid, Asked::Lock(request_id(&asked)));
+        match begun.or_status()? {
+            Ok(step) => self.lock(step, args),
+            Err(Answer::State(id)) => Ok(id),
+            Err(answer) => panic!("{answer:?} for a LOCK"),
+        }
+    }
+
+    pub fn unlock_step(
+        &self,
+        seqid: u32,
+        stateid: &StateId,
+        offset: u64,
+        length: u64,
+    ) -> Result<StateId, NfsError> {
+        let mut asked = vec![2];
+        asked.extend([offset, length].map(u64::to_be_bytes).concat());
+        asked.extend(stateid.seqid.to_be_bytes());
+        asked.extend(stateid.other);
+        let asked = Asked::Lock(request_id(&asked));
+        let begun = self.begin_step(StepOwner::OfLock(stateid), seqid, asked);
+        match begun.or_status()? {
+            Ok(step) => self.unlock(step, stateid, offset, length),
+            Err(Answer::State(id)) => Ok(id),
+            Err(answer) => panic!("{answer:?} for a LOCKU"),
         }
     }
 }

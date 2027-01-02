@@ -131,11 +131,13 @@ while [[ $(docker inspect -f '{{.State.Running}}' "$NAME") == true && $minute -g
   sleep 5 & wait $!   # in the background, so that a signal gets through
 done
 docker cp -q "$NAME:/out/." "$OUT"
-[[ -z $LOG ]] || cp "$OUT"/* "$LOG"
+saved=1
+[[ -z $LOG ]] || cp "$OUT"/* "$LOG" || saved=0
 if given_up; then
   kill $logs 2>/dev/null
   echo "the container $NAME does not end: a program hangs in the kernel. Restart the machine."
   [[ $MAY_HANG -eq 1 ]] || exit 2
+  [[ $saved -eq 1 ]] || exit 2
   judge; exit
 fi
 wait $logs
@@ -143,6 +145,7 @@ status=$(docker wait "$NAME")
 [[ $status =~ ^[012]$ ]] || { echo "the container ended with ${status:-nothing}"; status=2; }
 if [[ $MAY_HANG -eq 1 && $status -eq 2 ]]; then judge; status=$?; fi
 nothing_left || [[ $MAY_HANG -eq 1 ]] || status=2
+[[ $saved -eq 1 ]] || status=2
 if [[ $TLS -eq 1 && $had_tls == 0 && $(tls_module) != 0 ]]; then
   docker run --rm --name "$NAME-look" --network none --privileged --entrypoint rmmod "$IMAGE" tls \
     && echo "the kernel had loaded the module tls for this run; it is removed again"
