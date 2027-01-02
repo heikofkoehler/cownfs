@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Check the files in this directory: build the image, run the example of
 # compose.yaml and mount it with the kernel's NFS client, stop it and start it
-# again, then the same with the systemd unit. Nothing is skipped: what cannot be
-# checked fails.
+# again, also one node at a time, then the same with the systemd unit. Nothing is
+# skipped: what cannot be checked fails.
 #
 # Needs Docker with privileged containers and a kernel with an NFSv4.0 client.
 # COMPOSE_PROJECT_NAME and CHURNFS_NET give a second run names and a subnet of its
@@ -42,6 +42,7 @@ clean_up() {
       docker logs --tail 60 "$c" 2>&1
     done
     docker exec "$p-systemd" journalctl --no-pager -n 100
+    docker exec "$p-client" sh -c 'head -n 20 /tmp/errors; dmesg | grep -i nfs | tail -n 20'
   fi
   # The clients first, while their servers still answer.
   docker rm -f "$p-client" "$p-systemd" >/dev/null 2>&1
@@ -198,6 +199,62 @@ docker start "$p-solo"
 # The same mounts. The servers are in their grace period first.
 same "the file after the restart" "$(sum client /mnt/n1/vol1/file)" "$vol1"
 same "the file of the server alone after the restart" "$(sum client /mnt/solo/file)" "$alone"
+
+begin "restart one node after the other, with files open"
+# One file is held open and written to, one is opened by its name each time, and
+# one is held open and not used. No call may fail: the mount is hard.
+docker exec -i "$p-client" sh -c 'cat >/tmp/files.sh' <<'SCRIPT'
+cd /mnt/n1/vol1 || exit
+exec 3>used 4>idle
+n=0
+until [ -e /tmp/stop ]; do
+  echo "$n" | dd conv=fsync status=none >&3
+  echo "$n" >named
+  cat named >/dev/null
+  n=$((n + 1))
+  echo "$n" >/tmp/rounds.new
+  mv /tmp/rounds.new /tmp/rounds
+  sleep 0.1
+done
+echo end | dd conv=fsync status=none >&4
+exec 3>&- 4>&-
+SCRIPT
+gave_up() { client dmesg | grep -c 'migration recovery failed' || true; }
+before=$(gave_up)
+docker exec -d "$p-client" bash -c 'bash /tmp/files.sh 2>/tmp/errors; touch /tmp/ended'
+rounds_are() { [ "$(client cat /tmp/rounds)" -ge "$1" ]; }
+until_ok 900 rounds_are 1
+# The round that was under way has ended, and a whole one has followed.
+goes_on() { until_ok 900 rounds_are $(($(client cat /tmp/rounds) + 2)); }
+is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$p-$1-1")" = healthy ]; }
+# The node that took the volume last.
+owner() {
+  for n in n1 n2; do
+    docker logs -t "$p-$n-1" 2>&1 | sed -n "s/ .*serving volume vol1 .*/ $n/p"
+  done | sort | tail -n 1 | cut -d ' ' -f 2
+}
+is_owner() { [ "$(owner)" = "$1" ]; }
+for n in n1 n2; do
+  compose stop "$n"
+  compose start "$n"
+  until_ok 600 is_healthy "$n"
+  goes_on
+done
+for i in there back; do
+  from=$(owner)
+  if [ "$from" = n1 ]; then to=n2; else to=n1; fi
+  echo "move $i: $from to $to"
+  docker exec "$p-$from-1" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=vol1&to=$to"
+  until_ok 600 is_owner "$to"
+  goes_on
+  # It ends after the move, and Docker starts it again.
+  until_ok 600 is_healthy "$from"
+done
+client touch /tmp/stop
+until_ok 900 client test -e /tmp/ended
+same "errors of the client" "$(client head -n 20 /tmp/errors)" ""
+same "the file that was idle" "$(client cat /mnt/n2/vol1/idle)" end
+same "moves that the kernel gave up" "$(gave_up)" "$before"
 
 begin "check the volumes"
 client umount /mnt/solo

@@ -128,7 +128,7 @@ client does:
 
 | The ID | Answer | The client |
 |---|---|---|
-| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
+| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID`. In a cluster first [`LEASE_MOVED`](#clients-of-a-volume-that-has-moved), if this node serves no volume | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
@@ -707,10 +707,10 @@ A node serves the volume it owns directly. For any other volume it answers
 follows this by itself. Data never passes through a second node.
 
 A node finds the owner when a client asks for the volume: it reads the volume's
-newest manifest, which names the owner, and checks that this node is in the
-**table of nodes** (`cluster/members`). It remembers the owner for 5 s. The
-controller writes the table, only when it changes; every node asks once per
-round whether it did.
+newest manifest, which names the owner, and checks that the session of the owner
+has not ended and that the owner is in the **table of nodes**
+(`cluster/members`). It remembers the owner for 5 s. The controller writes the
+table, only when it changes; every node asks once per round whether it did.
 
 The table names nodes, not addresses. The node that refers a client looks up
 the owner's name itself and never its own, because a machine's own name often
@@ -723,21 +723,53 @@ owner has started again.
 Every filehandle carries the id of its volume, so any running node can refer a
 client that still holds handles of a volume that has moved. What a node knows
 about other owners is only a hint: if it is out of date, the node it names
-refers the client again. The rules for ownership below never look at it.
+refers the client again. The rules for ownership below never look at it. But a
+client that has the volume mounted needs a
+[fresh answer](#clients-of-a-volume-that-has-moved).
 
 A node that has just started does not know the junctions yet. Until it has read
 them it answers `NFS4ERR_DELAY` for the junctions, the listing of the root and
 the volumes of filehandles, and not that they do not exist.
 
-A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
-table, because it never started, stopped or is dead, if its name does not
-resolve, or if the store and the name service do not answer within a second. An
-address once found stays in use while the name service fails or hangs, until
-the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
+A client is told to try again (`NFS4ERR_DELAY`) if the session of the owner has
+ended, if the owner is not in the table, because it never started, stopped or is
+dead, if its name does not resolve, or if the store and the name service do not
+answer within a second. An address once found stays in use while the name service
+fails or hangs, until the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
 for example on `[::]:2049`.) A crashed node stays in the table until the
 controller declares it dead, 15 s after its last beat; until then clients
 are still sent to it. Time in which the controller could not reach the store
 does not count, so an outage of the store moves no volume.
+
+### Clients of a volume that has moved
+
+A client that has a volume mounted follows it with its open files: it gets
+`MOVED` for a filehandle, asks for `fs_locations`, and goes on at that node. Linux
+6.8 does not get over anything else. If the question gets an error other than
+`DELAY`, or no place because the volume has just arrived at the node that was
+asked, the mount gives I/O errors until it is mounted again. If two nodes send
+the client to each other, or one sends it to a node that is down and the volume
+comes back, the mount hangs for good. So:
+
+- **`MOVED` only with a place to name, and by a fresh look.** For a filehandle the
+  node asks the store again, after the request has come. The manifest log only
+  grows. So a node that got a client because of some manifest sees that one or a
+  newer one, and sends the client back only if the volume has gone back. What is
+  remembered from before could be the owner that has just sent the client. While
+  there is nobody to name (the node is about to take the volume itself, or the
+  session of the owner has ended) the answer is `DELAY`, and the client waits.
+  Clients that ask at the same time share a look-up.
+- **The question for the place is answered with OK, also its RENEW.** Linux renews
+  its lease in the same request. The old owner is a new process and does not know
+  the client, but here the RENEW only says that the client has noticed the move.
+- **`LEASE_MOVED` for an idle client.** If all a client sends is a RENEW, and the
+  node does not know it and serves no volume, the client is told to look where its
+  volumes are. With `STALE_CLIENTID` it would reclaim its open files at this node
+  and lose those in a volume that is elsewhere. It gets `STALE_CLIENTID` at the
+  next RENEW before which it has asked for no place.
+
+A node that is killed counts as the owner until its session is broken, 15 s
+later. A client that is sent there in that time waits for that node to come back.
 
 ### Who a node is
 
@@ -838,6 +870,13 @@ a volume, by creating the next entry of a log. The controller is not on the data
 path, and a wrong assignment can delay a volume but not damage it, because the
 manifest log still decides who owns it.
 
+A volume that has a live owner stays there, whatever the decision says. When all
+nodes start again, the first one may assign a volume before it sees that the
+owner is back; the controller then corrects itself. Only the move of an operator
+takes a volume away from a live owner. The decision has a mark for each such
+volume, and the owner hands it off only if it sees the mark. The mark goes when
+the new owner, and nobody else, lists the volume in its session.
+
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
@@ -852,9 +891,9 @@ logs an error again only if it is another one.
 | Event | What happens | NFS opens and locks |
 |---|---|---|
 | Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
-| Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
+| Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting. Clients [follow](#clients-of-a-volume-that-has-moved) | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
-| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
+| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear, and the first node that takes one keeps it. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
 ### Timing
 
