@@ -17,7 +17,7 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
     self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
 };
-use churnfs_object::namespace::NamespaceLog;
+use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
 };
@@ -237,5 +237,57 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     assert_eq!(renew(&mut c, id), NFS4_OK, "moved along");
     drop(c);
     n1.stop();
+    n2.stop();
+}
+
+/// All nodes start at once. The first one is the controller. It does not see
+/// yet that the owner is back, and gives the volume to another node. The owner
+/// has taken it meanwhile, and keeps it.
+#[test]
+fn a_volume_stays_with_an_owner_that_came_back() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    n1.stop();
+    n2.stop();
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va taken again", || owns(&n1));
+    let n2 = Node::start(&bucket, "n2");
+    // What the controller decides if it has not seen the new session of n1.
+    let ctl = ControlLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    let mut late = ctl.head().unwrap().unwrap();
+    late.generation += 1;
+    late.assignments = [("va".to_string(), "n2".to_string())].into();
+    late.controller = "n2".into();
+    assert!(ctl.append(&late).unwrap());
+    // n1 reads it before anybody corrects it.
+    n1.agent.round().unwrap();
+    assert!(!n1.released() && owns(&n1));
+    // n2 waits for n1, until the controller, which is n2 itself, has corrected
+    // it.
+    let given_up = "volume va: no longer waiting for it";
+    let node = || {
+        let c = ctl.head().unwrap().unwrap();
+        c.assignments.get("va").cloned()
+    };
+    rounds(&[&n2, &n1], "va assigned to n1", || {
+        node().as_deref() == Some("n1")
+    });
+    rounds(&[&n2, &n1], "n2 has given up", || {
+        n2.noted(given_up) || !n2.noted("waiting for its session to end")
+    });
+    assert!(!n1.released() && owns(&n1) && !owns(&n2));
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(by_handle(&mut c, &va), NFS4_OK);
+
+    drop(c);
+
+    // An operator can still move it. The mark of the move goes with the session
+    // of the old owner.
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1, &n2], "va moved", || n1.released() && owns(&n2));
+    n1.stop();
+    rounds(&[&n2], "the move has ended", || {
+        ctl.head().unwrap().unwrap().moving.is_empty()
+    });
     n2.stop();
 }

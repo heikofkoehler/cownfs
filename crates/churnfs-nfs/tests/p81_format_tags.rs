@@ -9,7 +9,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -186,9 +185,10 @@ fn text_record_tags() {
     let ctl = Control {
         generation: 4,
         controller: "n".into(),
-        assignments: BTreeMap::new(),
+        assignments: [("v".to_string(), "n2".to_string())].into(),
+        moving: ["v".to_string()].into(),
     };
-    assert_eq!(ctl.encode(), b"cowctl1 4 n\n");
+    assert_eq!(ctl.encode(), b"cowctl1 4 n\na v n2\nm v\n");
 }
 
 #[test]

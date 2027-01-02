@@ -441,6 +441,10 @@ pub struct Control {
     pub controller: String,
     /// volume → node.
     pub assignments: BTreeMap<String, String>,
+    /// Volumes that an operator's move takes away from a live owner, until
+    /// they have arrived. Any other volume stays with its owner, whatever node
+    /// it is assigned to.
+    pub moving: BTreeSet<String>,
 }
 
 impl Control {
@@ -448,6 +452,9 @@ impl Control {
         let mut s = format!("{CTL_MAGIC} {} {}\n", self.generation, self.controller);
         for (v, n) in &self.assignments {
             s.push_str(&format!("a {v} {n}\n"));
+        }
+        for v in &self.moving {
+            s.push_str(&format!("m {v}\n"));
         }
         s.into_bytes()
     }
@@ -466,6 +473,7 @@ impl Control {
             generation: generation.parse().map_err(|_| bad("bad generation"))?,
             controller: controller.to_string(),
             assignments: BTreeMap::new(),
+            moving: BTreeSet::new(),
         };
         for line in lines {
             let f: Vec<&str> = line.split_whitespace().collect();
@@ -473,6 +481,10 @@ impl Control {
                 ["a", v, n, more @ ..] => {
                     values(more, "")?;
                     c.assignments.insert(v.to_string(), n.to_string());
+                }
+                ["m", v, more @ ..] => {
+                    values(more, "")?;
+                    c.moving.insert(v.to_string());
                 }
                 [] => {}
                 _ => return Err(bad(format!("bad control line {line:?}"))),
@@ -556,6 +568,9 @@ impl ControlLog {
             };
             next.generation += 1;
             // One volume per node: whatever the target held is freed.
+            let freed = next.assignments.iter().filter(|(_, n)| *n == node);
+            next.moving.extend(freed.map(|(v, _)| v.clone()));
+            next.moving.insert(vol.to_string());
             next.assignments.retain(|_, n| n != node);
             next.assignments.insert(vol.to_string(), node.to_string());
             if self.append(&next)? {
@@ -922,7 +937,8 @@ pub struct Controller {
 struct Settled {
     table: Arc<NsTable>,
     assignments: BTreeMap<String, String>,
-    live: Vec<String>,
+    moving: BTreeSet<String>,
+    live: Vec<LiveNode>,
 }
 
 impl Controller {
@@ -976,6 +992,7 @@ impl Controller {
                     generation: prev.generation + 1,
                     controller: self.me.clone(),
                     assignments: prev.assignments,
+                    moving: prev.moving,
                 };
                 if !ctl.append(&claim)? {
                     return ctl.head();
@@ -988,14 +1005,15 @@ impl Controller {
         if let Err(e) = members.publish(&self.members(&live)) {
             note(format!("writing the table of nodes failed: {e}"));
         }
-        let assignments = self.assign(table, &head.assignments, &live, note);
-        if assignments == head.assignments {
+        let (assignments, moving) = self.assign(table, &head, &live, note);
+        if assignments == head.assignments && moving == head.moving {
             return Ok(Some(head));
         }
         let next = Control {
             generation: head.generation + 1,
             controller: self.me.clone(),
             assignments,
+            moving,
         };
         if ctl.append(&next)? {
             Ok(Some(next))
@@ -1206,18 +1224,28 @@ impl Controller {
         }
     }
 
-    /// [`place`] the volumes on `live`.
+    /// [`place`] the volumes on `live`, and keep those that have a live owner
+    /// where they are. Returns the next assignments and [`Control::moving`].
+    ///
+    /// A decision can name another node than the owner: when all nodes start
+    /// again, the first one places volumes before it sees that their owners are
+    /// back. What a live node holds is then assigned to it again, unless an
+    /// operator moves it.
     fn assign(
         &mut self,
         table: &Arc<NsTable>,
-        prev: &BTreeMap<String, String>,
+        head: &Control,
         live: &[LiveNode],
         note: &mut dyn FnMut(String),
-    ) -> BTreeMap<String, String> {
-        let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
+    ) -> (BTreeMap<String, String>, BTreeSet<String>) {
+        let prev = &head.assignments;
         if let Some(s) = &self.settled {
-            if Arc::ptr_eq(&s.table, table) && s.assignments == *prev && s.live == names {
-                return s.assignments.clone();
+            if Arc::ptr_eq(&s.table, table)
+                && s.assignments == *prev
+                && s.moving == head.moving
+                && s.live == live
+            {
+                return (s.assignments.clone(), s.moving.clone());
             }
         }
         self.settled = None;
@@ -1232,16 +1260,37 @@ impl Controller {
                     .or_insert(Some(&n.node));
             }
         }
+        let holder = |v: &str| holders.get(v).copied().flatten();
+        let mut kept = prev.clone();
+        let served = prev.iter().filter(|(v, n)| holder(v) == Some(n));
+        let served: HashSet<&str> = served.map(|(_, n)| n.as_str()).collect();
+        // By node: the volume that it holds without an assignment.
+        let mut back: HashMap<&str, &String> = HashMap::new();
+        for n in live.iter().filter(|n| !served.contains(n.node.as_str())) {
+            let stays = |v: &&String| {
+                holder(v) == Some(&n.node)
+                    && !head.moving.contains(*v)
+                    && table.by_volume(v).is_some()
+            };
+            if let Some(v) = n.volumes.iter().find(stays) {
+                back.insert(&n.node, v);
+            }
+        }
+        if !back.is_empty() {
+            // One volume per node.
+            kept.retain(|_, n| !back.contains_key(n.as_str()));
+            kept.extend(back.iter().map(|(n, v)| (v.to_string(), n.to_string())));
+        }
         let (bucket, root, skip) = (&self.bucket, &self.root, &mut self.skip);
         let wait = retry_after(&self.policy);
         skip.retain(|_, at| at.elapsed() < wait);
         let mut failures = 0;
-        let placed = place(&table.ns, prev, &names, |js| {
-            let holder = |j: &Junction| holders.get(j.volume.as_str()).copied().flatten();
+        let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
+        let placed = place(&table.ns, &kept, &names, |js| {
             let ask: Vec<&Junction> = js
                 .iter()
                 .copied()
-                .filter(|j| holder(j).is_none() && !skip.contains_key(&j.volume))
+                .filter(|j| holder(&j.volume).is_none() && !skip.contains_key(&j.volume))
                 .collect();
             let mut found = HashMap::new();
             for some in ask.chunks(WIDTH) {
@@ -1264,21 +1313,30 @@ impl Controller {
                 }
             }
             js.iter()
-                .map(|j| match (holder(j), found.remove(&j.volume)) {
+                .map(|j| match (holder(&j.volume), found.remove(&j.volume)) {
                     (Some(n), _) => Look::Owner(Some(n.to_string())),
                     (None, Some(owner)) => Look::Owner(Some(owner)),
                     (None, None) => Look::Skip,
                 })
                 .collect()
         });
-        if placed == *prev && (placed.len() == names.len() || placed.len() == table.len()) {
+        // A mark goes when the volume has arrived. Not when nobody lists it: the
+        // next beat of its new owner may just not have come.
+        let arrived = |v: &str| holder(v).is_some_and(|n| placed.get(v).is_some_and(|p| p == n));
+        let mut moving = head.moving.clone();
+        moving.retain(|v| table.by_volume(v).is_some() && !arrived(v));
+        if placed == *prev
+            && moving == head.moving
+            && (placed.len() == names.len() || placed.len() == table.len())
+        {
             self.settled = Some(Settled {
                 table: Arc::clone(table),
                 assignments: placed.clone(),
-                live: names,
+                moving: moving.clone(),
+                live: live.to_vec(),
             });
         }
-        placed
+        (placed, moving)
     }
 }
 
@@ -1329,11 +1387,14 @@ mod tests {
         let mut c = Control {
             generation: 7,
             controller: "node-1".into(),
-            assignments: BTreeMap::new(),
+            ..Control::default()
         };
         c.assignments.insert("vol-a".into(), "node-2".into());
         assert_eq!(Control::decode(&c.encode()).unwrap(), c);
         assert_eq!(c.volume_of("node-2"), Some("vol-a"));
+        c.moving.insert("vol-b".into());
+        assert!(c.encode().ends_with(b"\na vol-a node-2\nm vol-b\n"));
+        assert_eq!(Control::decode(&c.encode()).unwrap(), c);
         let mut dup = ns.clone();
         dup.junctions[1].volume = "vol-a".into();
         assert!(Namespace::decode(&dup.encode()).is_err());
@@ -1408,6 +1469,8 @@ mod tests {
         assert_eq!((ns.next, ns.junctions[0].number), (9, 4));
         let c = Control::decode(b"cowctl1 7 n1 since=3\na v n2 why=moved\n").unwrap();
         assert_eq!(c.volume_of("n2"), Some("v"));
+        let c = Control::decode(b"cowctl1 7 n1\na v n2\nm v by=ops since=3\n").unwrap();
+        assert_eq!(c.moving, ["v".to_string()].into());
         for bad in [
             "cowns1 5 red\n".to_string(),
             "cowns1 5 next=x\n".into(),
@@ -1424,7 +1487,12 @@ mod tests {
             let e = Namespace::decode(bad.as_bytes()).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
         }
-        for bad in ["cowctl1 7 n1 x\n", "cowctl1 7 n1\na v n2 x\n"] {
+        for bad in [
+            "cowctl1 7 n1 x\n",
+            "cowctl1 7 n1\na v n2 x\n",
+            "cowctl1 7 n1\nm v x\n",
+            "cowctl1 7 n1\nm\n",
+        ] {
             assert!(Control::decode(bad.as_bytes()).is_err(), "{bad}");
         }
     }
@@ -1927,6 +1995,7 @@ mod tests {
             generation: 1,
             controller: "n1".into(),
             assignments: [("vb".to_string(), "n4".to_string())].into(),
+            ..Control::default()
         };
         assert!(ctl.append(&first).unwrap());
         let member = |n: &str| Member {
@@ -1964,11 +2033,11 @@ mod tests {
         w.beat(&["n2"]);
         let mut n1 = w.side("n1");
         n1.settle();
-        // Two nodes are free for four volumes. Only va has to be looked at:
-        // vb is in one session.
+        // One node is free for four volumes, since n1 has vb. Only va has to be
+        // looked at.
         let lists = w.lists();
         let c = n1.round(&ns);
-        assert_eq!(assigned(&c), [("va", "n1"), ("vb", "n2")]);
+        assert_eq!(assigned(&c), [("va", "n2"), ("vb", "n1")]);
         assert_eq!(w.lists() - lists, 2, "sessions and va");
         // No node is free.
         let lists = w.lists();
@@ -1984,7 +2053,7 @@ mod tests {
         w.beat(&["n3"]);
         let lists = w.lists();
         let c = n1.round(&ns);
-        let want = [("va", "n1"), ("vb", "n2"), ("vd", "n3")];
+        let want = [("va", "n2"), ("vb", "n1"), ("vd", "n3")];
         assert_eq!(assigned(&c), want);
         assert_eq!(w.lists() - lists, 3, "sessions, vc and vd");
         assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
@@ -1994,6 +2063,109 @@ mod tests {
         let lists = w.lists();
         assert_eq!(n1.round(&ns), c);
         assert_eq!(w.lists() - lists, 1, "sessions");
+    }
+
+    /// Write a decision that follows the newest one.
+    fn decide(w: &World, change: impl FnOnce(&mut Control)) {
+        let ctl = ControlLog::new(Arc::clone(&w.bucket), "r").unwrap();
+        let mut next = ctl.head().unwrap().unwrap();
+        next.generation += 1;
+        change(&mut next);
+        assert!(ctl.append(&next).unwrap());
+    }
+
+    fn assign_to(c: &mut Control, pairs: &[(&str, &str)]) {
+        let pairs = pairs.iter().map(|(v, n)| (v.to_string(), n.to_string()));
+        c.assignments = pairs.collect();
+    }
+
+    /// A decision that names another node was made before its owner was seen.
+    #[test]
+    fn a_live_owner_keeps_its_volume() {
+        let w = World::new();
+        let ns = Arc::new(NsTable::new(w.volumes(&["va", "vb"])).unwrap());
+        w.beat(&["n1", "n2"]);
+        let mut n2 = w.side("n2");
+        n2.round_with(&ns);
+        decide(&w, |c| assign_to(c, &[("va", "n2"), ("vb", "n1")]));
+        let c = n2.round_with(&ns);
+        assert_eq!(n2.round_with(&ns), c);
+        let passes = n2.c.passes;
+        assert_eq!(n2.round_with(&ns), c);
+        assert_eq!(n2.c.passes, passes, "settled");
+        // n1 has taken va. What it was given instead goes to the other node.
+        w.write("n1", false, &["va"]);
+        let c = n2.round_with(&ns);
+        assert_eq!(assigned(&c), [("va", "n1"), ("vb", "n2")]);
+        assert_eq!(n2.round_with(&ns), c);
+
+        // Two sessions list it: one of them is old.
+        w.write("n2", false, &["va"]);
+        decide(&w, |c| assign_to(c, &[("va", "n2"), ("vb", "n1")]));
+        let c = n2.round_with(&ns);
+        assert_eq!(assigned(&c), [("va", "n2"), ("vb", "n1")]);
+        // A volume without a junction is not placed.
+        w.write("n2", false, &["vx"]);
+        w.beat(&["n1"]);
+        assert_eq!(n2.round_with(&ns), c);
+        // An operator moves it away from n1.
+        w.write("n1", false, &["va"]);
+        w.beat(&["n2"]);
+        assert_eq!(assigned(&n2.round_with(&ns))[0], ("va", "n1"));
+        n2.ctl.reassign("va", "n2").unwrap();
+        assert_eq!(assigned(&n2.round_with(&ns))[0], ("va", "n2"));
+    }
+
+    #[test]
+    fn the_mark_of_a_move_ends_when_it_has_arrived() {
+        let w = World::new();
+        let ns = w.volumes(&["va", "vb"]);
+        let table = Arc::new(NsTable::new(ns.clone()).unwrap());
+        w.write("n1", false, &["va"]);
+        w.write("n2", false, &["vb"]);
+        let mut n1 = w.side("n1");
+        let c = n1.round_with(&table);
+        assert_eq!(assigned(&c), [("va", "n1"), ("vb", "n2")]);
+        assert!(c.moving.is_empty());
+
+        // n2 has to give vb up for it, which goes to n1.
+        let both: BTreeSet<String> = ["va".to_string(), "vb".to_string()].into();
+        let c = n1.ctl.reassign("va", "n2").unwrap();
+        assert_eq!((assigned(&c), &c.moving), (vec![("va", "n2")], &both));
+        let c = n1.round_with(&table);
+        assert_eq!(assigned(&c), [("va", "n2"), ("vb", "n1")]);
+        assert_eq!(c.moving, both);
+        assert_eq!(n1.round_with(&table), c);
+        // Both are on their way, and nobody lists them.
+        w.beat(&["n1", "n2"]);
+        assert_eq!(n1.round_with(&table), c);
+        // The next controller knows it too.
+        w.write("n1", true, &[]);
+        let mut n2 = w.side("n2");
+        let c = n2.round_with(&table);
+        assert_eq!(c.controller, "n2");
+        assert_eq!((assigned(&c), &c.moving), (vec![("va", "n2")], &both));
+        w.restart("n1");
+        w.beat(&["n1"]);
+        let c = n2.round_with(&table);
+        assert_eq!(assigned(&c), [("va", "n2"), ("vb", "n1")]);
+        assert_eq!(c.moving, both);
+        // The old list of n1 counts no more than that of n2.
+        w.write("n1", false, &["va"]);
+        w.write("n2", false, &["va"]);
+        assert_eq!(n2.round_with(&table), c);
+        w.beat(&["n1"]);
+        let c = n2.round_with(&table);
+        assert_eq!(c.moving, ["vb".to_string()].into());
+        // vb loses its junction.
+        let mut less = ns;
+        less.generation += 1;
+        less.junctions.retain(|j| j.volume != "vb");
+        let table = Arc::new(NsTable::new(less).unwrap());
+        let c = n2.round_with(&table);
+        assert!(c.moving.is_empty());
+        assert_eq!(assigned(&c), [("va", "n2")]);
+        assert_eq!(n2.round_with(&table), c, "nothing more to decide");
     }
 
     #[test]

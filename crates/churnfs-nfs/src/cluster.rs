@@ -490,7 +490,11 @@ impl ClusterAgent {
         let owned = self.owned_volume();
         match (owned, assigned) {
             (Some(have), want) if want.as_deref() != Some(have.as_str()) => {
-                // Moved away: hand off to the node it is assigned to now.
+                // Moved away: hand off to the node it is assigned to now. But
+                // only if an operator wants that. Otherwise the controller did
+                // not know yet that this node has the volume, and will
+                // correct it.
+                let control = control.filter(|c| c.moving.contains(&have));
                 let to = control.and_then(|c| c.assignments.get(&have).cloned());
                 if let Some(to) = to {
                     self.hand_off(&have, &to);
