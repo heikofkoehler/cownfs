@@ -30,7 +30,7 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::{VolumeId, VolumeKeys};
-use crate::lab;
+use crate::lab::{self, off, Rule};
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
@@ -855,7 +855,7 @@ impl ObjectVolume {
             return false;
         }
         let lease = self.own.lease.lock().unwrap();
-        lease.as_ref().is_none_or(|l| l.holds())
+        lease.as_ref().is_none_or(|l| l.holds() || off(Rule::Lease))
     }
 
     /// Is the node that owned the volume not sure of it, because the last

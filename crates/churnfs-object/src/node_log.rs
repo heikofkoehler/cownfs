@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use churnfs_core::engine::ChangeLog;
 
-#[cfg(not(test))]
 use crate::lab::{off, Rule};
 use crate::local_log::{LastBeat, LocalLog, LogId, Outcome, VolumeId};
 use crate::manifest::{LogMark, Manifest};
@@ -279,14 +278,19 @@ impl VolumeLog {
 impl ChangeLog for VolumeLog {
     fn record(&self, seq: u64, head: &[u8], data: &[u8]) {
         self.changed(head.len() + data.len());
-        let stored = self.stored.load(SeqCst);
+        let stored = match off(Rule::Barrier) {
+            true => seq - 1,
+            false => self.stored.load(SeqCst),
+        };
         // If it refuses, whoever asks for this change hears of it.
         let _ = (self.log).append(self.volume, self.epoch, seq, stored, head, data);
     }
 
     fn barrier(&self, seq: u64) {
         self.changed(0);
-        self.barrier.store(seq, SeqCst);
+        if !off(Rule::Barrier) {
+            self.barrier.store(seq, SeqCst);
+        }
     }
 }
 
@@ -355,7 +359,8 @@ impl MarkState {
     }
 
     pub fn holds(&self) -> bool {
-        let safe = self.safe || wrong(Wrong::MarkTooLate);
+        let too_early = self.replay == Replay::Done && wrong(Wrong::ConfirmBeforeStored);
+        let safe = self.safe || wrong(Wrong::MarkTooLate) || too_early;
         self.log.is_some() && self.clear.is_none() && safe
     }
 
@@ -438,6 +443,8 @@ pub(crate) enum Wrong {
     LoseOwn,
     /// A commit before the replay.
     CommitBeforeReplay,
+    /// After a replay the log confirms before a commit has it.
+    ConfirmBeforeStored,
     /// The records of an open volume are dropped before a commit has the replay.
     DropOldOfOpen,
     /// A session that has stopped speaks also for a mark that it only kept.
@@ -451,7 +458,11 @@ pub(crate) enum Wrong {
 
 #[cfg(not(test))]
 pub(crate) fn wrong(rule: Wrong) -> bool {
-    matches!(rule, Wrong::MarkTooLate) && off(Rule::Mark)
+    match rule {
+        Wrong::MarkTooLate => off(Rule::Mark),
+        Wrong::ConfirmBeforeStored => off(Rule::Epoch),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
