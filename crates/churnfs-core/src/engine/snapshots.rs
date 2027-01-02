@@ -94,6 +94,17 @@ pub(crate) enum Wrong {
     ForgetsLeft,
     /// A node that a snapshot has changes in place.
     InPlace,
+    /// The slot of a fork that is gone becomes empty, although others are found
+    /// through it, or stays marked when nothing is behind it.
+    NoMarker,
+    MarkersStay,
+    /// A new name takes the first free slot before it is known that there is no
+    /// such name.
+    FirstMarker,
+    /// The search ends at the last slot.
+    NoWrap,
+    /// The record of the snapshot is not told.
+    NotCounted,
 }
 
 #[cfg(not(test))]
@@ -121,7 +132,7 @@ const PART_BITS: u32 = 24;
 const MAX_SNAP_ID: u64 = (1 << (63 - PART_BITS)) - 1;
 const MAX_PART: u64 = (1 << PART_BITS) - 1;
 /// The records of snapshots are below this. Between here and the companions
-/// is room for the branches of a volume.
+/// are the names of their forks (see [`super::forks`]).
 pub(super) const SNAPS_END: u64 = 1 << 62;
 
 const INFO_VERSION: u16 = 2;
@@ -131,7 +142,7 @@ const PAIRS: usize = 10;
 /// Fills a record that has fewer. No user is stored with 0 blocks.
 const NO_PAIR: (u32, u64) = (u32::MAX, 0);
 
-fn companion(id: u64, part: u64) -> u64 {
+pub(super) fn companion(id: u64, part: u64) -> u64 {
     COMPANIONS | id << PART_BITS | part
 }
 
@@ -150,7 +161,7 @@ pub enum MadeBy {
 }
 
 impl MadeBy {
-    fn from_stored(n: u8) -> Option<Self> {
+    pub(super) fn from_stored(n: u8) -> Option<Self> {
         let all = [Self::NotSaid, Self::Schedule, Self::Admin, Self::Mkdir];
         all.into_iter().find(|by| *by as u8 == n)
     }
@@ -240,6 +251,8 @@ pub struct SnapInfo {
     pub origin: SnapOrigin,
     /// How many forks it has, used or not. With any it cannot be deleted.
     pub forks: u32,
+    /// Slots whose fork is gone, and that a search goes on behind.
+    pub markers: u32,
     /// Blocks used by each user that has any, ascending.
     pub usage: Vec<(u32, u64)>,
 }
@@ -262,7 +275,7 @@ fn closing(rec: &SnapRecord) -> SnapRecord {
 
 impl SnapInfo {
     /// The first companion record, which `parts` others follow.
-    fn to_first(&self, parts: u32) -> SnapRecord {
+    pub(super) fn to_first(&self, parts: u32) -> SnapRecord {
         let mut raw = [0; SnapRecord::SIZE];
         raw[0..2].copy_from_slice(&INFO_VERSION.to_le_bytes());
         let flags = if self.closing { INFO_CLOSING } else { 0 };
@@ -290,6 +303,7 @@ impl SnapInfo {
         raw[112..116].copy_from_slice(&self.forks.to_le_bytes());
         raw[116..120].copy_from_slice(&o.uid.to_le_bytes());
         raw[120] = o.by as u8;
+        raw[121..].copy_from_slice(&self.markers.to_le_bytes()[..3]);
         SnapRecord::decode(&raw)
     }
 
@@ -316,7 +330,7 @@ impl SnapInfo {
     }
 
     /// The first companion record, without the usage, and how many follow.
-    fn from_first(id: u64, rec: &SnapRecord) -> Result<(Self, u32), FsError> {
+    pub(super) fn from_first(id: u64, rec: &SnapRecord) -> Result<(Self, u32), FsError> {
         let mut raw = [0; SnapRecord::SIZE];
         rec.encode(&mut raw);
         let u16_at = |o: usize| u16::from_le_bytes(raw[o..o + 2].try_into().unwrap());
@@ -339,9 +353,6 @@ impl SnapInfo {
             made: u64_at(96),
             expiry: u64_at(104),
         };
-        if raw[121..].iter().any(|&b| b != 0) {
-            return Err(damaged(id, "its record does not end with zeros"));
-        }
         if origin.uid != 0 && by != MadeBy::Mkdir {
             return Err(damaged(id, "it has a user, and mkdir did not make it"));
         }
@@ -356,6 +367,7 @@ impl SnapInfo {
             branches_change: n(8),
             origin,
             forks: u32_at(112),
+            markers: u32_at(120) >> 8,
             usage: Vec::new(),
         };
         Ok((info, u32_at(4)))
@@ -396,7 +408,7 @@ impl SnapInfo {
     }
 }
 
-fn damaged(id: u64, what: &str) -> FsError {
+pub(super) fn damaged(id: u64, what: &str) -> FsError {
     FsError::Corrupt(format!("snapshot {id}: {what}"))
 }
 
@@ -432,7 +444,7 @@ impl Fs {
         Ok(())
     }
 
-    fn snap_record(&self, id: u64) -> Result<SnapRecord, FsError> {
+    pub(super) fn snap_record(&self, id: u64) -> Result<SnapRecord, FsError> {
         // One that is being deleted is gone for everybody else. Its trees
         // must not be read: their blocks become free.
         let found = match id {
@@ -445,9 +457,14 @@ impl Fs {
 
     /// What is stored about snapshot `id`, without its usage.
     fn snap_head(&self, id: u64) -> Result<SnapInfo, FsError> {
+        Ok(self.companion_of(id)?.0)
+    }
+
+    /// The same, and how many other companion records there are.
+    pub(super) fn companion_of(&self, id: u64) -> Result<(SnapInfo, u32), FsError> {
         let first = self.snaps.get(&companion(id, 0))?;
         let first = first.ok_or_else(|| damaged(id, "it has no companion record"))?;
-        Ok(SnapInfo::from_first(id, &first)?.0)
+        SnapInfo::from_first(id, &first)
     }
 
     /// What was stored about a snapshot of an object volume when it was made.
@@ -460,8 +477,10 @@ impl Fs {
     /// What a volume that starts from snapshot `id` of this object volume takes
     /// over: its trees, and what was stored about it.
     pub fn snapshot_start(&self, id: u64) -> Result<SnapStart, FsError> {
-        let info = self.snapshot_info(id)?;
-        let rec = self.snap_record(id)?;
+        self.not_image()?;
+        // Side by side, for a caller that fetches what is missing.
+        let (rec, info) = (self.snap_record(id), self.stored_info(id));
+        let (rec, info) = (rec?, info?);
         let roots = [0, 1, 2].map(|i| RootState {
             block: rec.roots[i],
             gen: rec.root_gens[i],
@@ -561,6 +580,7 @@ impl Fs {
             branches_change: 0,
             origin,
             forks: 0,
+            markers: 0,
             usage,
         }
     }
@@ -947,29 +967,6 @@ impl Fs {
         }
     }
 
-    /// Say that snapshot `id` has so many forks. For tests, until there are
-    /// entries for them (V4.5).
-    #[doc(hidden)]
-    pub fn set_snapshot_forks(&mut self, id: u64, n: u32) -> Result<(), FsError> {
-        self.change(|fs| {
-            fs.not_image()?;
-            fs.snap_record(id)?;
-            let key = companion(id, 0);
-            let first = fs.snaps.get(&key)?;
-            let first = first.ok_or_else(|| damaged(id, "it has no companion record"))?;
-            let (mut info, parts) = SnapInfo::from_first(id, &first)?;
-            fs.foresee(Ahead {
-                snaps: vec![Step::Put(key)],
-                ..Default::default()
-            })?;
-            info.forks = n;
-            info.branches_change = fs.next_change();
-            fs.snaps.replace(&key, info.to_first(parts))?;
-            fs.snapshots_changed();
-            Ok(())
-        })
-    }
-
     /// Takes no space that it could miss (see `BumpSpace::alloc_beyond`).
     fn begin_deletion(&mut self, id: u64) -> Result<(), FsError> {
         let found = self.snap_record(id).map(drop);
@@ -1103,7 +1100,7 @@ impl Fs {
         records.iter().map(entry).collect()
     }
 
-    fn not_image(&self) -> Result<(), FsError> {
+    pub(super) fn not_image(&self) -> Result<(), FsError> {
         match self.volume_kind() {
             true => Ok(()),
             false => Err(FsError::Invalid("not an object volume".into())),
@@ -1213,8 +1210,9 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::btree::{BTree, NodeStore};
+    use crate::engine::forks::tests::fork;
     use crate::engine::tests::test_fs;
-    use crate::engine::RUN;
+    use crate::engine::{entry_key, NewFork, RUN};
     use crate::engine::{FTYPE_FILE, ROOT_INO};
     use crate::BLOCK_SIZE;
 
@@ -1498,6 +1496,7 @@ mod tests {
                 expiry: u64::MAX,
             },
             forks: u32::MAX,
+            markers: (1 << 24) - 1,
             usage: (0..users)
                 .map(|n| (u32::MAX - (users - 1 - n) * 3, n as u64 + 1))
                 .collect(),
@@ -1554,6 +1553,7 @@ mod tests {
                     expiry: 4,
                 },
                 forks: 5,
+                markers: 6,
                 ..info(0)
             };
             let records = one.to_records(1).unwrap();
@@ -1588,15 +1588,7 @@ mod tests {
         }
         let mut bad = Vec::new();
         // The zeros at the end, and the number of records.
-        for (part, at) in [
-            (0, 121),
-            (0, 122),
-            (0, 123),
-            (1, 120),
-            (3, 123),
-            (0, 4),
-            (0, 7),
-        ] {
+        for (part, at) in [(1, 120), (3, 123), (0, 4), (0, 7)] {
             bad.push(changed(&good, part, at, 9));
         }
         // A user, and mkdir did not make it.
@@ -1691,14 +1683,27 @@ mod tests {
     fn a_ticket_for_each_change_of_the_snapshots() {
         let mut fs = super::super::tests::test_volume(1000);
         let id = fs.snapshot_make(b"a", &admin(1)).unwrap().id;
-        let changes: [&dyn Fn(&mut Fs); 4] = [
+        let (one, two) = (fork(b"one", 1), fork(b"two", 2));
+        let remove = |fs: &mut Fs, f: &NewFork| {
+            let (key, _) = fs.fork_named(id, f.name).unwrap().unwrap();
+            assert!(fs.fork_remove(key, &f.uuid).unwrap());
+        };
+        let changes: [&dyn Fn(&mut Fs); 6] = [
             &|_| (),
-            &|fs| fs.set_snapshot_forks(id, 1).unwrap(),
-            &|fs| fs.set_snapshot_forks(id, 0).unwrap(),
+            &|fs| assert!(fs.fork_add(id, &one).unwrap().new),
+            &|fs| assert!(fs.fork_add(id, &two).unwrap().new),
+            &|fs| remove(fs, &one),
+            &|fs| remove(fs, &two),
             &|fs| assert!(fs.snapshot_drop(id).unwrap()),
         ];
+        let mut moved = 0;
         for (i, change) in changes.iter().enumerate() {
             change(&mut fs);
+            if i < 5 {
+                let info = fs.snapshot_info(id).unwrap();
+                assert!(info.branches_change > moved, "{i}");
+                moved = info.branches_change;
+            }
             let ticket = fs.ticket_for_snapshots().expect("not stored");
             assert!(fs.txg().synced() < ticket, "{i}");
             fs.commit().unwrap();
@@ -1706,7 +1711,9 @@ mod tests {
             let name = format!("file-{i}");
             fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
             // The same call again changes nothing.
-            assert!(i == 3 || !fs.snapshot_make(b"a", &admin(1)).unwrap().new);
+            assert!(i == 5 || !fs.snapshot_make(b"a", &admin(1)).unwrap().new);
+            assert!(i != 1 || !fs.fork_add(id, &one).unwrap().new);
+            assert!(i != 3 || !fs.fork_remove(entry_key(id, 0), &one.uuid).unwrap());
             assert_eq!(fs.ticket_for_snapshots(), None, "{i}");
         }
         // What a half applied change shows is never stored.
@@ -1768,7 +1775,12 @@ mod tests {
         assert_eq!(fs.snapshot_list().unwrap().len(), 1);
         for r in [
             fs.snapshot_page(0, 10).map(drop),
-            fs.set_snapshot_forks(1, 1),
+            fs.fork_add(1, &fork(b"f", 1)).map(drop),
+            fs.fork_remove(entry_key(1, 0), &[1; 16]).map(drop),
+            fs.fork_entry(entry_key(1, 0)).map(drop),
+            fs.fork_named(1, b"f").map(drop),
+            fs.fork_page(1, None, 10).map(drop),
+            fs.fork_start(entry_key(1, 0), &[1; 16]).map(drop),
         ] {
             assert!(matches!(r, Err(FsError::Invalid(_))), "{r:?}");
         }
@@ -1781,7 +1793,8 @@ mod tests {
         let mut fs = super::super::tests::test_volume(1000);
         let id = fs.snapshot_make(b"a", &admin(1)).unwrap().id;
         let moved = fs.snapshot_info(id).unwrap().branches_change;
-        fs.set_snapshot_forks(id, 1).unwrap();
+        let made = fs.fork_add(id, &fork(b"f", 1)).unwrap();
+        fs.commit().unwrap();
         let info = fs.snapshot_info(id).unwrap();
         assert!(info.forks == 1 && info.branches_change > moved);
         assert_eq!(info.origin, admin(1));
@@ -1794,7 +1807,7 @@ mod tests {
         }
         assert!(untouched(&fs) == before && !fs.has_snapshot_work());
         fs.check().unwrap();
-        fs.set_snapshot_forks(id, 0).unwrap();
+        assert!(fs.fork_remove(made.key, &made.uuid).unwrap());
         assert!(fs.snapshot_drop(id).unwrap());
         fs.check().unwrap();
         // One that is going and has forks is damage.
@@ -1841,7 +1854,9 @@ mod tests {
             fs.snapshot_make(name.as_bytes(), &admin(n + 1)).unwrap();
         }
         fs.commit().unwrap();
-        fs.set_snapshot_forks(7, 3).unwrap();
+        for n in 1..=3 {
+            fs.fork_add(7, &fork(&[b'a' + n], n.into())).unwrap();
+        }
         fs.snapshot_drop(2).unwrap();
         fs.snapshot_drop(60).unwrap();
         let (mut after, mut seen) = (0, Vec::new());

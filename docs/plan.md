@@ -11,8 +11,8 @@ plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
 gate still needs four green nights. Waves 1 to 12 are merged, and of later waves also 3.28a,
-3.37, 3.39a, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, V3.4, V4.3 and V5.1. So `local` is
-the default level. Being built or reviewed: 3.39b, 4.19, 5.10 and V4.5. The work runs in [lanes](#lanes).
+3.37, 3.39a, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, V3.4, V4.3, V4.5 and V5.1. So `local` is
+the default level. Being built or reviewed: 3.39b, 4.13, 4.19 and 5.10. The work runs in [lanes](#lanes).
 
 ## The plan at a glance
 
@@ -67,9 +67,9 @@ that change a stored format.
 | 12 | merged | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
 | 13 | merged: 3.28a, 3.37, 3.39a, 3.40, 4.10, 4.23, 5.6, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | merged: 4.9, 5.9; **running**: 3.39b, 4.19 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
-| 15 | merged: V4.3; **running**: 5.10 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
+| 15 | merged: V4.3; **running**: 4.13, 5.10 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
-| 17 | **running**: V4.5 | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
+| 17 | merged: V4.5 | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
 | 19 | merged: V3.4 | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
 | 20 | 4.20 merged | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
@@ -260,10 +260,10 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | V3.4 Snapshots through the cluster **F** | merged | M4 |
 | V4.3 Lineage **F** | merged | M4 |
 | V4.4 Follow the parent's compaction | – | M4 |
-| V4.5 Fork entry and first use **F** | – | M4 |
+| V4.5 Fork entry and first use **F** | merged | M4 |
 | V3.7 Checkpoint by mkdir | – | M4 |
-| V4.6 Removing forks and volumes **F** | V2.6a, V4.5 | M4 |
-| 5.20 Settings per volume **F** | V2.2, V4.5 | M4 |
+| V4.6 Removing forks and volumes **F** | V2.6a | M4 |
+| 5.20 Settings per volume **F** | V2.2 | M4 |
 | V4.8 Check with lineage | 5.12, V4.4, V4.6 | M4 |
 | V4.7 Forks are found and opened | 4.16, V4.4, V4.6 | M5 |
 | V4.13 Fork by mkdir **F** | 5.20, V3.7, V4.7 | M5 |
@@ -275,9 +275,9 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 5.16 Server image and systemd | merged | M3 |
 | 5.13 Backup and verify | – | M4 |
 | 5.18 Runbook, fsck names objects | 3.38 | M4 |
-| 5.14 Restore | 5.13, V4.5 | M4 |
+| 5.14 Restore | 5.13 | M4 |
 | 5.15 Fuzz decoders | 4.16, 5.20, V4.6 | M4 |
-| 4.17 Scale test | 3.38, 4.21, 4.22, V2.7, V2.8, V4.5 | M4 |
+| 4.17 Scale test | 3.38, 4.21, 4.22, V2.7, V2.8 | M4 |
 | 5.21 Kernel crash tests | 3.38, 4.16, V2.9 | M5 |
 | 5.22a Scale gate: one volume | 4.19, 5.8, 5.12, 5.13, V5.2 | M5 |
 | 5.22b Scale gate: many volumes, forks | 4.17, 5.20, 5.22a, V4.8 | M5 |

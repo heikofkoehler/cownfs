@@ -353,9 +353,8 @@ and why nothing can need what they delete, are in the module text of
   added to those that wait, if that is more. So a single deletion makes no commit large,
   and a steady load does not pile up. An idle volume goes on with such commits by itself.
 - A [branch](architecture.md#branches-of-a-snapshot) deletes and compacts only its own
-  segments: those of other volumes are not in its table. Nothing keeps them for it
-  yet but the snapshot that it was made from, and nothing keeps that
-  ([V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m)).
+  segments: those of other volumes are not in its table. What keeps them for it
+  is the snapshot that it was made from, which its [entry](architecture.md#branches-of-a-snapshot) keeps.
 - **Compaction** puts live blocks together in new [packs](storage-layout.md#segments) of
   up to 8 MiB: those of segments and of packs of which at most 50% is in use, and small
   objects once there are 64 of them. [More below](#compaction).
