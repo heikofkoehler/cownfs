@@ -276,6 +276,29 @@ impl Held {
         self.forget_owner(oldest)?.closed()
     }
 
+    /// The locks of this owner.
+    pub(super) fn locks_of(&self, no: u32) -> impl Iterator<Item = Other> + '_ {
+        let locks = self.locks.range((no, [0; 12])..=(no, [0xff; 12]));
+        locks.map(|(_, other)| *other)
+    }
+
+    /// The number of a lock owner that the client may release. None: it is not
+    /// known. Not while a step of it runs, nor if one of its locks has a range.
+    pub(super) fn unused_owner(&self, name: &[u8]) -> Result<Option<u32>, NfsError> {
+        let Some(no) = self.find(Kind::Lock, name) else {
+            return Ok(None);
+        };
+        let owner = self.owner(no);
+        if owner.busy {
+            return Err(NfsError::Status(NFS4ERR_DELAY));
+        }
+        let idle = self.idle_locks.iter().filter(|(of, _)| *of == no);
+        if idle.count() < owner.holds as usize {
+            return Err(NfsError::Status(NFS4ERR_LOCKS_HELD));
+        }
+        Ok(Some(no))
+    }
+
     /// The owner has a new lock, which has no range yet.
     pub(super) fn hold_lock(&mut self, no: u32, other: Other) {
         self.locks.insert((no, other));
@@ -426,11 +449,16 @@ impl Names {
         }
     }
 
-    /// A client with this verifier that came by a move, or that did not.
-    pub(super) fn same_start(&self, verifier: &[u8; 8], moved: bool) -> Option<u64> {
+    /// The clients with this verifier that came by a move, or those that did not.
+    fn with_start(&self, verifier: &[u8; 8], moved: bool) -> impl Iterator<Item = u64> + '_ {
         let of = |id| (*verifier, moved, id);
-        let mut found = self.by_start.range(of(0)..=of(u64::MAX));
-        found.next().map(|(.., id)| *id)
+        let found = self.by_start.range(of(0)..=of(u64::MAX));
+        found.map(|(.., id)| *id)
+    }
+
+    /// One of them.
+    pub(super) fn same_start(&self, verifier: &[u8; 8], moved: bool) -> Option<u64> {
+        self.with_start(verifier, moved).next()
     }
 
     #[cfg(test)]
@@ -568,6 +596,22 @@ impl StateManager {
     pub(super) fn lease_of(&self, clientid: u64) -> Option<Arc<Lease>> {
         let b = self.bucket(clientid);
         b.clients.get(&clientid).map(|c| Arc::clone(&c.lease))
+    }
+
+    /// This client ID, and those that came by a move and share its lease, see
+    /// [`Lease`]. None: no confirmed client has it. Called without any lock.
+    pub(super) fn ids_of(&self, clientid: u64) -> Option<Vec<u64>> {
+        let names = self.names.lock().unwrap();
+        let (verifier, lease) = {
+            let b = self.bucket(clientid);
+            let c = b.clients.get(&clientid)?;
+            (c.verifier, Arc::clone(&c.lease))
+        };
+        let shares = |id: &u64| self.lease_of(*id).is_some_and(|l| Arc::ptr_eq(&l, &lease));
+        let moved = names.with_start(&verifier, true);
+        let mut ids = vec![clientid];
+        ids.extend(moved.filter(|id| *id != clientid && shares(id)));
+        Some(ids)
     }
 
     /// Whether this is a confirmed client here.

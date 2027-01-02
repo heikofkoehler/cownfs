@@ -611,15 +611,21 @@ Known limits: a CLOSE that comes again after a move or a restart gets `EXPIRED`;
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
+*Merged.*
+
 SQLite uses F_GETLK, and lock owners pile up otherwise.
 
-nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
+nfs/nfs4.rs, state/{locks,clients,log}.rs, server/{exec,conn,ops_open}.rs, ns_exec.rs. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records have version 7, with one for a release: without it, whoever follows or replays the log kept these locks as idle ones, which pushed older ones out of its 1,024 places that the server still had.
 
-From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` in p90_unknown_ops.rs and the list in [architecture.md](architecture.md) name them.
+An operation that depends on opens or locks belongs into `uses_locks` (server/exec.rs), also if it only reads them. Else its answer is sent after the volume has gone to another node, if an earlier change of the request is stored.
 
-From 4.7: LOCKT is `Range::asked` and `Locks::rival`, with the own lock from `Held::find(Kind::Lock, name)` and `Locks::own`. RELEASE_LOCKOWNER finds the owner in the same way, answers `NFS4ERR_LOCKS_HELD` (not in nfs4.rs yet) if one of its locks has a range, and else calls `drop_lock` for each. It needs a record of its own, and so a new `STATE_VERSION`: without one, whoever follows or replays the log keeps these locks as idle ones, and they push older ones out of its 1,024 places that this server still has. After a promotion or a restart such a state ID would be `EXPIRED`, and the client may take its locks for lost. Until then a client keeps up to 1,024 locks without a range.
+Known limits:
 
-From 4.9: both name a client ID, so they renew its lease (RFC 7530 §9.5): add them to `Session::keep_client`, with `use_client`.
+- After a move, a LOCK that names an open made with the client ID of this server, and an owner whose lock came under the old ID, is refused by that own lock. LOCKT says OK there. No client is known that does this.
+- A release between the export of a move and its end is not known to the next owner, which keeps that lock without a range until the file is closed.
+- A server drops its oldest idle lock a moment after the LOCKU that made one too many. If a CLOSE of the same client comes between the two, which are a sync apart with `--state-wal`, the server keeps a lock that whoever follows the log has dropped. So it was since 4.7; a release does not have this.
+- A release takes the lock of all client names for a moment, which LOCK, LOCKU and I/O do not. If that ever shows, a lease can list its client IDs instead.
+- Who knows a client ID and the name of an owner can release it if it has no range, as anybody can send RENEW or OPEN with a client ID. Client keys are the remedy.
 
 ### 4.9 Reads and writes renew the lease (M)
 
@@ -641,7 +647,7 @@ nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layout
 - **OPEN and LOCK look twice**: early, and again under the lock of the part of the table that has the file. Before, a late reclaim could come after the new lock of another client.
 - **A move** waits until no open is being taken back (`VolumeSlot::wait_settled`), because such an open would have no client at the next owner. Any code that decides what becomes of a reply that waits has to do so through `Ticket::decided`. A move that is given up marks the volume as changed, so the next try has a generation, and so a key, of its own.
 - **Two IDs, one lease**: by the verifier of the client, never by its name alone, and only for records that came by a move, not for those of a log.
-- The state names a file by volume, snapshot and inode. Its records have version 6.
+- The state names a file by volume, snapshot and inode. Its records have version 6 (7 since 4.8).
 
 Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
@@ -1437,6 +1443,8 @@ nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of rem
 From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
 
 From 4.7: each lock names its open (`Lock::open`), and `Opens::for_lock` gives the modes of that, so the state ID of a lock leads to the modes too.
+
+From 4.8: the state ID of a lock whose owner was released is EXPIRED, like that of an idle lock that was dropped.
 
 From 4.9: `Op::Read`, `Op::Write` and `Op::SetAttr` have the state ID. They renew the lease by it and check nothing: not whether it is known (EXPIRED, STALE_STATEID or BAD_STATEID), nor its number (OLD_STATEID), its file, or the mode of its open (OPENMODE). Nor do they look at the special IDs in a grace period. To count first: `use_state` says None in `Session::keep_client` for a special ID and for one that nobody has here.
 

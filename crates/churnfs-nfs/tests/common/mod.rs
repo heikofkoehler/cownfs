@@ -354,7 +354,7 @@ pub enum Reply {
     Lock {
         stateid: [u8; 16],
     },
-    /// LOCK4denied: the conflicting lock (status NFS4ERR_DENIED).
+    /// LOCK4denied of LOCK or LOCKT: the conflicting lock (status NFS4ERR_DENIED).
     LockDenied {
         offset: u64,
         length: u64,
@@ -1099,6 +1099,23 @@ impl Ops {
         self.op();
     }
 
+    pub fn lockt(&mut self, locktype: u32, offset: u64, length: u64, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_LOCKT);
+        self.w.u32(locktype);
+        self.w.u64(offset);
+        self.w.u64(length);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
+        self.op();
+    }
+
+    pub fn release_lockowner(&mut self, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_RELEASE_LOCKOWNER);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
+        self.op();
+    }
+
     pub fn renew(&mut self, clientid: u64) {
         self.w.u32(nfs4::OP_RENEW);
         self.w.u64(clientid);
@@ -1406,7 +1423,8 @@ impl NfsClient {
         for _ in 0..n {
             let opnum = r.u32().expect("opnum");
             let status = r.u32().expect("status");
-            if opnum == nfs4::OP_LOCK && status == nfs4::NFS4ERR_DENIED {
+            let locks = [nfs4::OP_LOCK, nfs4::OP_LOCKT].contains(&opnum);
+            if locks && status == nfs4::NFS4ERR_DENIED {
                 out.push(Reply::LockDenied {
                     offset: r.u64().expect("denied offset"),
                     length: r.u64().expect("denied length"),

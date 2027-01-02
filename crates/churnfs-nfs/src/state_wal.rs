@@ -300,7 +300,9 @@ impl Drop for WalWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfs4::{StateId, WRITE_LT};
     use crate::slot::FileKey;
+    use crate::state::{LockArgs, Locker};
     use std::path::PathBuf;
 
     fn path(name: &str) -> PathBuf {
@@ -326,7 +328,7 @@ mod tests {
         (sm, cid)
     }
 
-    fn open(sm: &StateManager, cid: u64, n: u32, f: FileKey) -> crate::nfs4::StateId {
+    fn open(sm: &StateManager, cid: u64, n: u32, f: FileKey) -> StateId {
         let o = sm.open(n, cid, b"o".to_vec(), f, 3, 0, false);
         o.unwrap().stateid
     }
@@ -376,6 +378,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A release is in the file when the client hears of it. If its record is cut,
+    /// the lock without a range is back and all else is as it was.
+    #[test]
+    fn a_release_is_stored() {
+        let path = path("release");
+        let (sm, cid) = server(&path);
+        let lock = |ino| {
+            let f = file(7, ino);
+            let open = open(&sm, cid, ino as u32, f);
+            let locker = Locker::New {
+                open: &open,
+                client: None,
+                owner: &[ino as u8],
+                seqid: 0,
+            };
+            let args = LockArgs {
+                locker,
+                file: f,
+                locktype: WRITE_LT,
+                offset: 0,
+                length: 9,
+                reclaim: false,
+            };
+            sm.lock(None, args).unwrap()
+        };
+        let (held, idle) = (lock(1), lock(2));
+        sm.unlock(None, &idle, 0, 9).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        sm.release_owner(cid, &[2]).unwrap();
+        let all = std::fs::read(&path).unwrap();
+        drop(sm);
+        assert!(all.len() as u64 > before);
+        for len in before..=all.len() as u64 {
+            std::fs::write(&path, &all[..len as usize]).unwrap();
+            let (sm, _, got) = replay(&path);
+            let whole = len == all.len() as u64;
+            assert_eq!(got.records, 6 + whole as usize);
+            let locks = sm.locks_of(&[7; 16]).into_iter();
+            let mut locks: Vec<_> = locks.map(|l| (l.stateid.other, l.length)).collect();
+            locks.sort_by_key(|(_, length)| *length);
+            assert_eq!(locks.pop(), Some((held.other, 9)));
+            let left = (!whole).then_some((idle.other, 0));
+            assert_eq!(locks, Vec::from_iter(left));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn another_version_is_refused_and_left_alone() {
         let path = path("version");
@@ -385,7 +434,7 @@ mod tests {
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(
             e,
-            "open state of version 1, this build reads 6: \
+            "open state of version 1, this build reads 7: \
              delete the file or start the build that wrote it"
         );
         assert_eq!(std::fs::read(&path).unwrap(), old);

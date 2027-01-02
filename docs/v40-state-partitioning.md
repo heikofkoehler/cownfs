@@ -80,12 +80,26 @@ Built. Each table is split into 64 parts with a lock each:
   open by its ID, its next LOCKs and LOCKU the lock. All ranges of a lock owner in a file
   have one state ID.
 
+**LOCKT** (`test_lock`) says what a LOCK of the same owner would get, with the same
+conflict: also `GRACE` in a grace period, since others may still reclaim, and a client
+that has expired is removed if it is in the way. It leaves nothing behind. Own locks are
+those with the name of the owner and the lease of the client: a lock that came by a move is
+under the other client ID of its host (§4.6). It needs no open and does not look at the
+mode of the file, so whoever has the filehandle can ask who has a lock. If the volume
+leaves the node while the request runs, there is no reply, as for a LOCK.
+
+**RELEASE_LOCKOWNER** (`release_owner`) takes a lock owner out with all its locks if none
+has a range, else it gets `LOCKS_HELD` and nothing changes. It names no file, so it is for
+all volumes of the server. An owner that is not known is released already: Linux sends this
+after the CLOSE too. While a step of the owner runs, it gets `DELAY`.
+
 A million opens in 250,000 volumes by 1,000 clients take 250 bytes each. An OPEN then
 takes 1 µs, a CLOSE or a look at an open less than 0.5 µs (measured 2027-01-01, M-series
 Mac, release build, without the network and the filesystem). Opens of one file are
 looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
 0.2 ms with 100,000. A LOCK takes 1.1 µs with its step and looks only at the locks of its
-file, a LOCKU 0.8 µs, and the CLOSE of a file with a lock 1.6 µs. An owner with a lock in
+file, a LOCKU 0.8 µs, and the CLOSE of a file with a lock 1.6 µs. A LOCKT takes 0.1 µs in a file
+with one lock, and a RELEASE_LOCKOWNER 1 µs (measured 2027-01-02). An owner with a lock in
 one file takes about 600 bytes. A READ or WRITE takes 0.1 µs to renew the lease, with a
 million opens as with few. A client takes 900 bytes.
 
@@ -148,8 +162,9 @@ and this file, with which the lock goes from then on.
 state/clients.rs: 131,072 ranges in all its files and 16,384 of one owner in one file. A
 LOCK, or a LOCKU in the middle of a range, that would make more gets `RESOURCE`, which
 Linux gives to the program; `DELAY` would make it wait for ever. What makes no more ranges
-always works. Of its locks without a range the newest 1,024 stay, and the state ID of an
-older one is `EXPIRED`. The memory of ranges goes with them: what a lock keeps is at most
+always works. Of its locks without a range the newest 1,024 stay, for a client that does
+not release its owners, and the state ID of an older one is `EXPIRED`, as is that of a
+released owner. The memory of ranges goes with them: what a lock keeps is at most
 four times what its ranges need. The worst case is a client whose every range has an owner
 of its own: 90 MB, or 220 MB if each of the names has 1,024 bytes (measured like the
 numbers above). Opens are not limited and come on top.
@@ -190,15 +205,15 @@ prerequisite for any failover story.
 ### 4.3 State change log (the failover story)
 
 Every state *mutation* — client confirm, open, close, open-downgrade,
-lock, locku — appends a small ordered record (about 100 bytes: op type,
-clientid, owner, volume and file, range, stateid, number of the owner) to an
+lock, locku, release of a lock owner — appends a small ordered record (about 100
+bytes: op type, clientid, owner, volume and file, range, stateid, number of the owner) to an
 in-memory log with sequence numbers. The log is kept only with `--state-log-addr`, and holds the
 newest million records. Lease *renewals* are deliberately not logged (they're
 derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
-Both sides name the version of the records first (6 today). If they differ, each says
+Both sides name the version of the records first (7 today). If they differ, each says
 so once, and the standby stops to follow and is not promoted: it has no state
 that clients could rely on. Update the standby before the primary, and start it
 again after the primary. A standby of version 1 sees only a primary with nothing
@@ -279,8 +294,8 @@ server did.
 
 **Which requests renew.** RENEW, and as RFC 7530 §9.5 says every operation that names an
 open or a lock by its state ID (READ, WRITE, SETATTR, CLOSE, OPEN_DOWNGRADE, LOCK, LOCKU),
-and OPEN by its client ID. Also if the operation then fails: the client is alive. So a
-client that only reads or writes needs no RENEW.
+and OPEN, LOCKT and RELEASE_LOCKOWNER by their client ID. Also if the operation then
+fails: the client is alive. So a client that only reads or writes needs no RENEW.
 
 - The lease is renewed when the operation begins, and again when the reply of the request
   may be sent. **Between the two it does not end**, however long the request waits for
@@ -344,15 +359,12 @@ promotion of §4.3, and the drain in the third is not built.
 | Step | State | Tests |
 |---|---|---|
 | IDs that name the server process (§4.2) | Built | `p94_stale_clients`, `p63_failover` |
-| Tables (§4.1) | Built. The order of locks is at the top of [state/mod.rs](../crates/churnfs-nfs/src/state/mod.rs) | `p97_open_state`, `open_state_scale` |
+| Tables (§4.1) | Built. The order of locks is at the top of [state/mod.rs](../crates/churnfs-nfs/src/state/mod.rs) | `p97_open_state`, `p100_lockt`, `open_state_scale` |
 | Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
 | Leases (§4.6) | Built | `p11_state`, `p88_outage`, `p99_use_renews` |
 | Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
 | Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
-
-The state of the server is reworked again in M4 of the
-[plan](plan.md) (item 4.8).
 
 ## 8. Open questions
 

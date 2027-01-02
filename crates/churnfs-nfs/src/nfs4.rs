@@ -21,6 +21,7 @@ pub const NFS4ERR_NOFILEHANDLE: u32 = 10020;
 pub const NFS4ERR_MINOR_VERS_MISMATCH: u32 = 10021;
 pub const NFS4ERR_ATTRNOTSUPP: u32 = 10032;
 pub const NFS4ERR_BADXDR: u32 = 10036;
+pub const NFS4ERR_LOCKS_HELD: u32 = 10037;
 pub const NFS4ERR_NAMETOOLONG: u32 = 63;
 pub const NFS4ERR_BADNAME: u32 = 10041;
 pub const NFS4ERR_BADOWNER: u32 = 10039;
@@ -86,21 +87,21 @@ pub const OP_OPEN: u32 = 18;
 pub const OP_OPEN_DOWNGRADE: u32 = 21;
 pub const OP_CLOSE: u32 = 4;
 pub const OP_LOCK: u32 = 12;
+pub const OP_LOCKT: u32 = 13;
 pub const OP_LOCKU: u32 = 14;
 pub const OP_RENEW: u32 = 30;
 pub const OP_SETCLIENTID: u32 = 35;
 pub const OP_SETCLIENTID_CONFIRM: u32 = 36;
+pub const OP_RELEASE_LOCKOWNER: u32 = 39;
 pub const OP_ILLEGAL: u32 = 10044;
 // Known, but answered with NFS4ERR_NOTSUPP.
 pub const OP_DELEGPURGE: u32 = 7;
 pub const OP_DELEGRETURN: u32 = 8;
-pub const OP_LOCKT: u32 = 13;
 pub const OP_NVERIFY: u32 = 17;
 pub const OP_OPENATTR: u32 = 19;
 pub const OP_OPEN_CONFIRM: u32 = 20;
 pub const OP_PUTPUBFH: u32 = 23;
 pub const OP_VERIFY: u32 = 37;
-pub const OP_RELEASE_LOCKOWNER: u32 = 39;
 // NFSv4.1 session ops (RFC 5661).
 pub const OP_EXCHANGE_ID: u32 = 42;
 pub const OP_CREATE_SESSION: u32 = 43;
@@ -241,11 +242,11 @@ pub enum NfsError {
     TooManyOps,
     /// NFS status code (for state management errors).
     Status(u32),
-    /// LOCK conflicts with this lock (NFS4ERR_DENIED plus a body).
+    /// LOCK or LOCKT conflicts with this lock (NFS4ERR_DENIED plus a body).
     LockDenied(LockDenied),
 }
 
-/// The lock that made a LOCK fail (RFC 7530 LOCK4denied).
+/// The lock that made a LOCK or LOCKT fail (RFC 7530 LOCK4denied).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockDenied {
     pub offset: u64,
@@ -537,6 +538,17 @@ pub enum Op {
         stateid: StateId,
         offset: u64,
         length: u64,
+    },
+    LockT {
+        locktype: u32,
+        offset: u64,
+        length: u64,
+        clientid: u64,
+        owner: Vec<u8>,
+    },
+    ReleaseLockOwner {
+        clientid: u64,
+        owner: Vec<u8>,
     },
     Renew {
         clientid: u64,
@@ -1046,6 +1058,17 @@ impl Op {
                     length,
                 }
             }
+            OP_LOCKT => Op::LockT {
+                locktype: r.u32()?,
+                offset: r.u64()?,
+                length: r.u64()?,
+                clientid: r.u64()?,
+                owner: owner_name(r)?,
+            },
+            OP_RELEASE_LOCKOWNER => Op::ReleaseLockOwner {
+                clientid: r.u64()?,
+                owner: owner_name(r)?,
+            },
             OP_RENEW => {
                 let clientid = r.u64()?;
                 Op::Renew { clientid }
@@ -1177,10 +1200,8 @@ impl Op {
                 Op::LayoutReturn { offset, length }
             }
             OP_ILLEGAL => Op::Illegal,
-            OP_DELEGPURGE | OP_DELEGRETURN | OP_LOCKT | OP_NVERIFY | OP_OPENATTR
-            | OP_OPEN_CONFIRM | OP_PUTPUBFH | OP_VERIFY | OP_RELEASE_LOCKOWNER => {
-                return Err(NfsError::Status(NFS4ERR_NOTSUPP))
-            }
+            OP_DELEGPURGE | OP_DELEGRETURN | OP_NVERIFY | OP_OPENATTR | OP_OPEN_CONFIRM
+            | OP_PUTPUBFH | OP_VERIFY => return Err(NfsError::Status(NFS4ERR_NOTSUPP)),
             n => return Err(NfsError::BadOp(n)),
         };
         Ok(op)
@@ -1217,6 +1238,8 @@ impl Op {
             Op::OpenDowngrade { .. } => OP_OPEN_DOWNGRADE,
             Op::Lock { .. } => OP_LOCK,
             Op::LockU { .. } => OP_LOCKU,
+            Op::LockT { .. } => OP_LOCKT,
+            Op::ReleaseLockOwner { .. } => OP_RELEASE_LOCKOWNER,
             Op::Renew { .. } => OP_RENEW,
             Op::ExchangeId { .. } => OP_EXCHANGE_ID,
             Op::CreateSession { .. } => OP_CREATE_SESSION,
