@@ -248,12 +248,19 @@ jobs:
           cargo test --release -p churnfs-object --test snapshot_boundary \
             snapshots_against_whole_copies_nightly \
             -- --ignored --nocapture 2>&1 | tee -a snapshots.log
+          # 2 million names of forks in one snapshot.
+          cargo test --release -p churnfs-core --lib a_search_reads_few_nodes_nightly \
+            -- --ignored --nocapture 2>&1 | tee -a snapshots.log
           for what in "the engine" volumes; do
             if ! grep -qE "snapshot model: [1-9][0-9]* seeds of $what checked" snapshots.log; then
               echo "::error::the snapshot model checked 0 seeds of $what"
               exit 1
             fi
           done
+          if ! grep -q '^2000000 names: at most' snapshots.log; then
+            echo "::error::no search among 2 million names of forks"
+            exit 1
+          fi
 
   replay:
     name: Changes repeated from the local log (random orders)
@@ -315,6 +322,55 @@ jobs:
               exit 1
             fi
           done
+
+  local-faults:
+    name: The level local under faults (random and all short orders)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. A failure prints its seed; to repeat it, set
+      # CHURNFS_SIM_SEED and leave CHURNFS_SIM_SECS out.
+      - name: Random orders (40 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          CHURNFS_SIM_SEED: ${{ github.run_id }}000
+          CHURNFS_SIM_SECS: 2400
+        run: |
+          cargo test --release -p churnfs-nfs --test p101_local_faults random_orders_nightly \
+            -- --ignored --nocapture 2>&1 | tee local-random.log
+      # Each order of four steps comes once in seven nights.
+      - name: Every order of three steps, some of four, and no commit by the clock
+        if: success() || failure()
+        shell: bash
+        env:
+          CHURNFS_SIM_SEED: ${{ github.run_number }}
+        run: |
+          for t in every_order_nightly no_commit_by_the_clock_nightly; do
+            cargo test --release -p churnfs-nfs --test p101_local_faults $t \
+              -- --ignored --nocapture 2>&1 | tee -a local-orders.log
+          done
+      - name: The tests were not empty
+        shell: bash
+        run: |
+          for log in local-random.log local-orders.log; do
+            if grep -q '^running 0 tests' "$log" \
+              || ! grep -qE 'sim: [1-9][0-9]* (seeds|orders)' "$log"; then
+              echo "::error::$log: checked nothing"
+              exit 1
+            fi
+          done
+      - name: Upload the logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-faults-logs
+          path: |
+            local-random.log
+            local-orders.log
 
   chaos:
     name: T7 chaos (1h SIGKILL loop)

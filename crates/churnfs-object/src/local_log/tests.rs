@@ -1760,6 +1760,65 @@ fn many_threads_share_the_log() {
     assert!(log.found.volumes.iter().all(|f| f.last_seq == 600));
 }
 
+/// Tests of a whole server wait for it, and then look what was confirmed.
+#[test]
+fn a_log_says_when_it_rests() {
+    let rests = |log: &LocalLog| {
+        let begin = std::time::Instant::now();
+        while !log.rests() {
+            assert!(begin.elapsed().as_secs() < 60, "{:?}", log.status());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let asks = |log: &LocalLog, seq| {
+        log.append(volume(1), 1, seq, 0, b"x", b"").unwrap();
+        log.want(volume(1), 1, seq)
+    };
+    let disk = SimDisk::new(3);
+    let dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
+    let heard = Arc::new(Heard::default());
+    let (log, _) = dir.recover(None, heard.clone()).unwrap();
+    rests(&log);
+    // The disk has the change, but the answer hangs.
+    let told = heard.0.lock().unwrap();
+    let before = log.synced();
+    assert_eq!(asks(&log, 1), None);
+    while log.synced() == before {
+        assert!(!log.rests());
+        std::thread::yield_now();
+    }
+    assert!(!log.rests());
+    drop(told);
+    rests(&log);
+    assert_eq!(heard.take(), [(volume(1), 1, Outcome::SafeTo(1))]);
+    // There is no space, and then there is some.
+    disk.set_full(true);
+    let mut seq = 2;
+    while asks(&log, seq).is_none() {
+        rests(&log);
+        let last = heard.take().pop().expect("an answer").2;
+        if last == Outcome::Refused(Why::Full) {
+            break;
+        }
+        assert_eq!(last, Outcome::SafeTo(seq));
+        seq += 1;
+    }
+    disk.set_full(false);
+    disk.pass(Duration::from_secs(1));
+    assert_eq!(log.want(volume(1), 1, seq), None);
+    rests(&log);
+    assert_eq!(heard.take(), [(volume(1), 1, Outcome::SafeTo(seq))]);
+    // It gives up.
+    disk.trouble(0, Trouble::Fails);
+    assert_eq!(asks(&log, seq + 1), None);
+    rests(&log);
+    let refused = Outcome::Refused(Why::GivenUp);
+    assert_eq!(heard.take(), [(volume(1), 1, refused)]);
+    // Its writer has ended.
+    assert!(log.close().is_err());
+    assert!(log.rests());
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {

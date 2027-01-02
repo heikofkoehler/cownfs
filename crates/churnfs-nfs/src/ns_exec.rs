@@ -48,8 +48,8 @@ pub struct ClusterView {
     known: AtomicBool,
     /// None: other nodes' volumes are never referred (tests).
     owners: Option<Arc<Owners>>,
-    /// Change attribute of the root: bumped with the junction table.
-    change: AtomicU64,
+    /// When this node read the junctions that it has now.
+    changed_secs: AtomicU64,
     started_secs: u64,
     /// Client IDs of an earlier start that were told to look where their
     /// volumes are.
@@ -530,16 +530,13 @@ impl ClusterView {
     }
 
     pub fn new(ns_uuid: [u8; 16]) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_secs();
         Self {
             ns_uuid,
             table: RwLock::default(),
             known: AtomicBool::new(false),
             owners: None,
-            change: AtomicU64::new(now),
+            changed_secs: AtomicU64::new(now),
             started_secs: now,
             told: Mutex::default(),
             waits: OnceLock::new(),
@@ -558,8 +555,7 @@ impl ClusterView {
         }
     }
 
-    /// Replace the junction table. Clients drop what they know about the root
-    /// only if the junctions are others than before.
+    /// Replace the junction table.
     pub fn set_table(&self, table: Arc<NsTable>) {
         if Arc::ptr_eq(&table, &self.table.read().unwrap()) {
             return;
@@ -569,13 +565,22 @@ impl ClusterView {
         *cur = table;
         self.known.store(true, Ordering::Release);
         if changed {
-            self.change.fetch_add(1, Ordering::Relaxed);
+            self.changed_secs.store(now_secs(), Ordering::Relaxed);
         }
     }
 
-    /// The change attribute of the root.
+    /// The change attribute of the root: the same at every node, and after a start.
+    ///
+    /// With another value Linux looks every mounted volume up again by its name. If
+    /// this node has begun or stopped to serve one since the last time, it takes the
+    /// volume for another directory and detaches the mount: a referral has no
+    /// filehandle there.
     pub(super) fn change(&self) -> u64 {
-        self.change.load(Ordering::Relaxed)
+        self.table().ns().generation
+    }
+
+    fn changed_secs(&self) -> u64 {
+        self.changed_secs.load(Ordering::Relaxed)
     }
 
     /// Has this node read the junctions? One that has just started has not.
@@ -700,6 +705,13 @@ impl ClusterView {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn fsid_of(uuid: &[u8; 16]) -> (u64, u64) {
     (
         u64::from_be_bytes(uuid[..8].try_into().unwrap()),
@@ -708,8 +720,8 @@ fn fsid_of(uuid: &[u8; 16]) -> (u64, u64) {
 }
 
 /// The fileid of a junction in the root directory: stable, never 1
-/// (the root's own) or 0.
-fn junction_fileid(uuid: &[u8; 16]) -> u64 {
+/// (the root's own) or 0. The owner of the volume gives it as `mounted_on`.
+pub(super) fn junction_fileid(uuid: &[u8; 16]) -> u64 {
     (u64::from_be_bytes(uuid[..8].try_into().unwrap()) >> 1).max(2)
 }
 
@@ -1002,6 +1014,10 @@ impl Session {
                 OpResult::ok(OP_GETFH, w.into_bytes())
             }
             Op::GetAttr(mask) => {
+                // It has no change value yet.
+                if !cl.is_known() {
+                    return OpResult::err(OP_GETATTR, NFS4ERR_DELAY);
+                }
                 let mut w = Writer::new();
                 AttrValues::encode(mask, &self.ns_root_attrs(cl)).encode_result(&mut w);
                 OpResult::ok(OP_GETATTR, w.into_bytes())
@@ -1079,22 +1095,23 @@ impl Session {
 
     fn ns_root_attrs(&self, cl: &ClusterView) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&cl.ns_uuid);
-        let change = cl.change();
+        let table = cl.table();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
             fileid: ROOT_INO,
+            mounted_on: ROOT_INO,
             mode: 0o555,
-            nlink: 2 + cl.table().len() as u32,
+            nlink: 2 + table.len() as u32,
             fsid_major,
             fsid_minor,
             fh: ns_fh_bytes(&cl.ns_uuid).to_vec(),
             uid: 0,
             gid: 0,
             atime: cl.started_secs,
-            mtime: change,
-            ctime: change,
-            change,
+            mtime: cl.changed_secs(),
+            ctime: cl.changed_secs(),
+            change: table.ns().generation,
             space_total: 0,
             space_free: 0,
             files_total: 0,
@@ -1108,11 +1125,11 @@ impl Session {
     /// junction's fileid. `server` is where the volume is served.
     fn junction_attrs(&self, cl: &ClusterView, j: &Junction, server: Option<String>) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&j.uuid.0);
-        let change = cl.change();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
             fileid: junction_fileid(&j.uuid.0),
+            mounted_on: junction_fileid(&j.uuid.0),
             mode: 0o755,
             nlink: 2,
             fsid_major,
@@ -1127,9 +1144,9 @@ impl Session {
             uid: 0,
             gid: 0,
             atime: cl.started_secs,
-            mtime: change,
-            ctime: change,
-            change,
+            mtime: cl.changed_secs(),
+            ctime: cl.changed_secs(),
+            change: cl.change(),
             space_total: 0,
             space_free: 0,
             files_total: 0,

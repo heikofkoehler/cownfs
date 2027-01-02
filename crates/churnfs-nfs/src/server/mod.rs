@@ -55,7 +55,7 @@ mod snapshots;
 mod waiting;
 
 pub use admin::{serve_metrics, serve_metrics_until};
-pub use commit_loop::PARKED;
+pub use commit_loop::{ON_DEMAND, PARKED};
 pub use conn::{
     connections_for_files, connections_for_maps, limit_heaps, memory_maps, raise_open_files, serve,
     serve_concurrent, serve_concurrent_until, serve_listener, serve_listener_until, ConnStats,
@@ -504,7 +504,7 @@ impl Shared {
 
     /// Set the txg sync interval (milliseconds): the longest wait of a
     /// change that no client waits for. The background thread sees it within
-    /// a second. See also [`PARKED`].
+    /// a second. See also [`PARKED`] and [`ON_DEMAND`].
     pub fn set_txg_interval_ms(&self, ms: u64) {
         self.txg_interval_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);

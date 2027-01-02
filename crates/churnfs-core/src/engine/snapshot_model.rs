@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::dead_lists::{LIMITS, T_DEAD};
+use super::forks::tests::fork;
 use super::snapshots::{SnapInfo, SNAPS_END, WRONG, WRONG_LIMIT};
 use super::*;
 use crate::block::Committed;
@@ -51,7 +52,7 @@ enum Answer {
 }
 
 #[derive(Default)]
-struct Store(Mutex<Stored>);
+pub(super) struct Store(Mutex<Stored>);
 
 impl BlockDevice for Store {
     fn block_count(&self) -> u64 {
@@ -135,14 +136,14 @@ impl VolumeSink for Store {
 
 impl Store {
     /// As after a crash: a new owner opens what the last commit says.
-    fn open(self: &Arc<Self>) -> Fs {
+    pub(super) fn open(self: &Arc<Self>) -> Fs {
         let state = self.state();
         Fs::open_volume(self.clone(), Some(self.clone()), &state).unwrap()
     }
 
     /// What the trees of the last commit say of the snapshots. An open takes
     /// it from beside them.
-    fn snap_head_of_trees(self: &Arc<Self>) -> SnapHead {
+    pub(super) fn snap_head_of_trees(self: &Arc<Self>) -> SnapHead {
         let (mut meta, t) = self.last();
         meta.snaps = SnapHead {
             work: true, // look
@@ -152,18 +153,21 @@ impl Store {
         let space = space.unwrap();
         let fs = Fs::open_volume(self.clone(), None, &VolumeState { meta, space }).unwrap();
         let Newest { id, boundary } = fs.newest_before(SNAPS_END).unwrap();
+        let records = super::snapshots::snap_records(&fs.snaps).unwrap();
+        let forks = |(id, _): &(u64, _)| fs.stored_info(*id).unwrap().forks as u64;
         SnapHead {
             newest: id,
             boundary,
             work: !fs.closing.is_empty(),
+            forks: records.iter().map(forks).sum(),
         }
     }
 
-    fn last(&self) -> (VolumeMeta, SpaceTotals) {
+    pub(super) fn last(&self) -> (VolumeMeta, SpaceTotals) {
         self.0.lock().unwrap().last.clone().expect("a commit")
     }
 
-    fn state(&self) -> VolumeState {
+    pub(super) fn state(&self) -> VolumeState {
         let s = &mut *self.0.lock().unwrap();
         let (meta, t) = s.last.clone().expect("a commit");
         s.buffered.clear();
@@ -181,7 +185,7 @@ impl Store {
     }
 }
 
-fn volume() -> (Arc<Store>, Fs) {
+pub(super) fn volume() -> (Arc<Store>, Fs) {
     let store = Arc::new(Store::default());
     let fs = Fs::format_volume(store.clone(), store.clone(), [1; 16], SEGMENT, SIZE).unwrap();
     (store, fs)
@@ -282,6 +286,7 @@ fn counted(fs: &Fs, boundary: u64) -> SnapInfo {
         branches_change: fs.change_counter(),
         origin: Default::default(),
         forks: 0,
+        markers: 0,
         usage: usage.into_iter().collect(),
     }
 }
@@ -616,7 +621,7 @@ impl Extents {
 }
 
 /// Less than `n` each time.
-fn random(seed: u64) -> impl FnMut(usize) -> usize {
+pub(super) fn random(seed: u64) -> impl FnMut(usize) -> usize {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     move |n: usize| {
         x ^= x << 13;
@@ -1035,6 +1040,7 @@ fn a_wrong_answer_about_the_snapshots_is_found() {
             work: false,
             ..right
         },
+        SnapHead { forks: 1, ..right },
     ] {
         assert!(check(wrong).is_err(), "{wrong:?}");
     }
@@ -1106,7 +1112,9 @@ fn what_is_known_of_a_snapshot_is_stored() {
         assert!(info.branches_change > last);
         last = info.branches_change;
     }
-    fs.set_snapshot_forks(3, 2).unwrap();
+    for n in 1..=2 {
+        fs.fork_add(3, &fork(&[n], n.into())).unwrap();
+    }
     fs.commit().unwrap();
     let all = |fs: &Fs| (1..=10).map(|id| fs.snapshot_info(id).unwrap()).collect();
     let before: Vec<SnapInfo> = all(&fs);
@@ -1115,7 +1123,7 @@ fn what_is_known_of_a_snapshot_is_stored() {
     let mut fs = store.open();
     assert_eq!(all(&fs), before);
     assert_eq!(fs.snapshot_page(0, 100).unwrap(), page);
-    assert_eq!((page.len(), page[2].forks), (10, 2));
+    assert_eq!((page.len(), page[2].forks, fs.fork_count()), (10, 2, 2));
     assert!(!fs.snapshot_make(b"b", &origin(1)).unwrap().new);
     fs.check().unwrap();
 }

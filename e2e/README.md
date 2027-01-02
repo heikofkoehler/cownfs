@@ -32,7 +32,8 @@ The servers on a bucket run at the level [`s3`](../README.md#what-fsync-promises
 `server-entrypoint.sh` gives them no directory for a log. So a write that was confirmed has
 to be there after every takeover. Only `churnfs-obj` has a log, on the volume `obj-log`, and
 runs at the level `local`: what it confirmed has to be there when it starts again itself.
-More tests at that level come with [3.39](../docs/plan-items.md).
+Without its disk, or on another node, it may lack what was confirmed in the last 10 s, and
+nothing in between. `churnfs-obj3` has a log too, and runs only for that.
 
 Tests that need no kernel client are described
 [at the end](#tests-without-the-compose-suite).
@@ -194,7 +195,8 @@ hard mount would hang the container.
 | `nconnect` | Mounts with `nconnect=4`, writes four files at the same time and compares them after a remount, reading them at the same time. Prints the kernel version and how many connections it opened; only an I/O error or wrong data fails |
 | `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on churnfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
 | `exports <role>` | What a client may do under the `--export` rule for its address: `admin` (makes the files, so it runs first), `denied` (no rule: disconnected, no mount), `squash`, `ro` |
-| `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned. After each it renames one new empty file and deletes another, without an fsync, and notes each that had no error |
+| `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned. After each it renames one new empty file and deletes another, without an fsync, and notes each that had no error. The time of each line is in `/ledger/<tag>.at`. Ends after three failures in a row (`LEDGER_TRIES`), or if there is a file `/ledger/<tag>.end` |
+| `ledger-tail <tag>` | For a server that lost its log. Of the changes in the ledger only the last ones may be missing, and the first of these was acknowledged at most 10 s before the last one (and 1 s for its reply) |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content, every new name is there, and no old or deleted one |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
 | `shell [cmd...]` | Manual testing: an interactive bash in the mount, or one command; unmounts on exit |
@@ -246,6 +248,15 @@ Additional steps with `--object`:
 4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again, verify the tree,
    and wait until no unreferenced segments are left. Then the same 10 s into a `ledger`: the
    server must have read its log, and `ledger-verify` must pass.
+
+   Then what the level `local` promises:
+   - 20 times `kill -9` and a start under one `ledger`. Each start must prove that the
+     process before is dead, and not wait for its session to end. `ledger-verify` passes.
+   - `kill -9`, and the disk of the log is emptied. The server must refuse to start and say
+     why. With `--accept-log-loss` it starts, `ledger-tail` passes, and `/status` has the loss.
+   - The server is paused until `churnfs-obj3` has taken the volume, and then goes on. It
+     must exit with status 3, and `ledger-tail` passes. Back on the first node, nothing of
+     its old log is replayed.
 5. **Read replica**: start `churnfs-ro`, write a tree on the owner, and verify
    it through the replica (retried for up to 20 s).
 6. **Takeover and fencing**: start `churnfs-obj2` on the same volume with

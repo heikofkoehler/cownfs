@@ -1438,7 +1438,7 @@ impl NodeLease {
         )
     }
 
-    fn is_over(&self) -> io::Error {
+    pub(crate) fn is_over(&self) -> io::Error {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1448,7 +1448,7 @@ impl NodeLease {
         )
     }
 
-    fn has_stopped(&self) -> io::Error {
+    pub(crate) fn has_stopped(&self) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("node {} has stopped", self.node),
@@ -1623,7 +1623,7 @@ impl NodeLease {
     /// and that one would not know of it.
     ///
     /// Sends a beat at once. All who ask while one is under way share the next.
-    fn intend(&self, vol: VolumeId) -> io::Result<()> {
+    pub(crate) fn intend(&self, vol: VolumeId) -> io::Result<()> {
         let mine = {
             let mut list = self.list.lock().unwrap();
             if list.left.contains_key(&vol) {
@@ -1649,7 +1649,7 @@ impl NodeLease {
     }
 
     /// No takeover manifest of ours for `vol` can arrive any more.
-    fn intends_no_more(&self, vol: VolumeId) {
+    pub(crate) fn intends_no_more(&self, vol: VolumeId) {
         self.list.lock().unwrap().intended.remove(&vol);
     }
 
@@ -2435,7 +2435,13 @@ impl<'a> Waiter<'a> {
             }
             match self.look(&mut note) {
                 Ok(Look::Again) => continue,
-                Ok(Look::Wait) => {}
+                Ok(Look::Wait) => {
+                    // Perhaps another node was faster. The controller leaves a
+                    // volume with the one live node that lists it.
+                    if !self.may_be_ours() {
+                        lease.intends_no_more(vol);
+                    }
+                }
                 Err(e) => self.trouble(e, &mut note)?,
                 Ok(Look::Free(gen, why)) => match self.can_open(gen) {
                     // The head has moved on.
@@ -2933,6 +2939,39 @@ mod tests {
         lease.intends_no_more(w);
         lease.round();
         assert!(!listed().contains(&w.to_string()));
+    }
+
+    /// A node that lost a takeover waits for the winner, and does not list the volume
+    /// meanwhile.
+    #[test]
+    fn a_node_that_waits_for_an_owner_does_not_list_its_volume() {
+        let store: Arc<dyn Bucket> = Arc::new(crate::MemObjectStore::new());
+        let vol = test_id("v");
+        crate::create_volume(Arc::clone(&store), "r", vol, "mkfs", 4096).unwrap();
+        let hour = Duration::from_secs(3600);
+        let policy = LivenessPolicy {
+            interval: Duration::from_millis(1),
+            stale_after: hour,
+            margin: hour,
+        };
+        let start = |node, policy| NodeLease::start(Arc::clone(&store), "r", node, policy).unwrap();
+        let (winner, loser) = (start("n1", policy.clone()), start("n2", policy));
+        let _owned = acquire_volume(&store, "r", vol, &winner, |_| {}).unwrap();
+        loser.intend(vol).unwrap();
+        let listed = || {
+            let found = read_session(&*store, "r", "n2", loser.session()).unwrap();
+            !found.unwrap().0.unwrap().volumes.is_empty()
+        };
+        assert!(listed());
+        // Asked each time before it waits.
+        let mut looks = 0;
+        let gave_up = || {
+            loser.round();
+            looks += 1;
+            !listed() || looks == 100
+        };
+        let taken = acquire_volume_unless(&store, "r", vol, &loser, |_| {}, gave_up).unwrap();
+        assert!(taken.is_none() && !listed() && looks < 100);
     }
 
     /// Where reads are always slow, each has the look of one after an outage.

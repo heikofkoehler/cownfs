@@ -313,6 +313,8 @@ pub struct Stored {
     pub epoch: u64,
     pub owner: String,
     pub session: u64,
+    /// It tells of a loss.
+    pub loss: bool,
 }
 
 /// What becomes of a request that was held.
@@ -361,7 +363,8 @@ enum Ends {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Hold {
     No,
-    Armed(String),
+    /// For a create in one of these directories.
+    Armed(Vec<String>),
     Held,
     LetGo(Fate),
 }
@@ -374,6 +377,8 @@ pub struct Line {
     store: Arc<MemObjectStore>,
     /// Requests hold it for reading while they run.
     cut: RwLock<bool>,
+    /// See [`Self::give_up`].
+    hopeless: AtomicBool,
     ends: Mutex<Ends>,
     spoiled: Arc<Spoiled>,
     hold: Mutex<Hold>,
@@ -397,6 +402,7 @@ impl Line {
             node: node.to_string(),
             store,
             cut: RwLock::new(false),
+            hopeless: AtomicBool::new(false),
             ends: Mutex::new(Ends::No),
             spoiled,
             hold: Mutex::new(Hold::No),
@@ -419,6 +425,13 @@ impl Line {
     /// From the return on, no request of the node reaches the store.
     pub fn cut(&self) {
         *self.cut.write().unwrap() = true;
+    }
+
+    /// Cut for good, and this is no outage that somebody would wait out: the
+    /// process is to end.
+    pub fn give_up(&self) {
+        self.hopeless.store(true, SeqCst);
+        self.cut();
     }
 
     /// So many more requests pass, `fate` is that of the one after them, and then
@@ -445,11 +458,16 @@ impl Line {
     /// Stop the next create of an object in `dir`, until [`Self::let_go`]. If one
     /// is held already, that is the one: nobody could let it go otherwise.
     pub fn hold(&self, dir: &str) {
+        self.hold_in(&[dir.to_string()]);
+    }
+
+    /// The same for several directories: the first create in any of them.
+    pub fn hold_in(&self, dirs: &[String]) {
         let hold = self.hold.lock().unwrap();
         let goes = |h: &mut Hold| matches!(h, Hold::LetGo(_));
         let mut hold = self.moved.wait_while(hold, goes).unwrap();
         if *hold != Hold::Held {
-            *hold = Hold::Armed(dir.to_string());
+            *hold = Hold::Armed(dirs.to_vec());
         }
     }
 
@@ -482,7 +500,7 @@ impl Line {
     fn wait_if_held(&self, key: &str) -> Option<Fate> {
         let mut hold = self.hold.lock().unwrap();
         match &*hold {
-            Hold::Armed(dir) if under(key, dir) => *hold = Hold::Held,
+            Hold::Armed(dirs) if dirs.iter().any(|d| under(key, d)) => *hold = Hold::Held,
             _ => return None,
         }
         loop {
@@ -511,6 +529,9 @@ impl Line {
         // Under way as long as this lives.
         let line = self.cut.read().unwrap();
         let fate = self.fate(key);
+        if self.hopeless.load(SeqCst) {
+            return Err(io::Error::other("the process ends").into());
+        }
         if *line || fate == Some(Fate::Lost) {
             return Err(failed("the line is cut").into());
         }
@@ -585,6 +606,7 @@ impl Line {
                     epoch: m.epoch,
                     owner: m.owner,
                     session: m.session,
+                    loss: m.loss.is_some(),
                 });
             }
             Ok(done)
@@ -810,6 +832,7 @@ impl Rig {
     /// are on the first nodes in order, and the last nodes are free.
     pub fn new(opts: RigOptions) -> Rig {
         assert!(opts.volumes <= opts.nodes * opts.volumes_per_node);
+        assert!(opts.logs || opts.level == Level::S3, "no log confirms");
         let (volumes, nodes, first) = (opts.volumes, opts.nodes, opts.controller);
         let mut rig = Rig {
             store: Arc::new(MemObjectStore::new()),
@@ -1337,6 +1360,22 @@ impl Ledger {
         self.wrong.lock().unwrap().push(what);
     }
 
+    /// What is missing in volumes of which no manifest tells of a loss.
+    fn untold(ledgers: &[Ledger], found: &BTreeMap<Place, Vec<u8>>, rig: &Rig) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for l in ledgers {
+            let places: Vec<Place> = l.blocks.lock().unwrap().keys().cloned().collect();
+            for place in places {
+                let data = found.get(&place).map_or(&[][..], |d| d);
+                let told = || rig.stored(&rig.vols[place.0].id).iter().any(|m| m.loss);
+                if let Some(e) = l.judge(&place, data).err().filter(|_| !told()) {
+                    wrong.push(format!("lost without a word: {e}"));
+                }
+            }
+        }
+        wrong
+    }
+
     /// May `place` hold `data`?
     pub fn judge(&self, place: &Place, data: &[u8]) -> Result<(), String> {
         let blocks = self.blocks.lock().unwrap();
@@ -1489,6 +1528,9 @@ impl Ledger {
         }
         let judged = Ledger::judge_all(ledgers, &found, over_nfs);
         wrong.extend(judged.iter().map(|e| format!("over NFS: {e}")));
+        if over_nfs.is_some() {
+            wrong.extend(Ledger::untold(ledgers, &found, &rig));
+        }
         rig.assert_unhurt();
         let remade = rig.creates.lock().unwrap().remade.clone();
         assert!(

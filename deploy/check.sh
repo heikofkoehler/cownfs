@@ -272,11 +272,28 @@ goes_on() {
 for c in $clients; do
   for k in $programs; do until_ok 900 rounds_are "$c" "$c-$k" 1; done
 done
+# The kernel takes a mount away that nobody uses for some minutes.
+for c in $clients; do
+  docker exec -d "$p-$c" sh -c \
+    'cd /mnt/n2/vol1 || exit; until [ -e /tmp/stop ]; do sleep 1; done; cd /; touch /tmp/left'
+done
+# Another number: the kernel has detached the mount, and this has made a new one.
+mounts() {
+  local c n id
+  for c in $clients; do
+    for n in n1 n2; do
+      "$c" stat "/mnt/$n/vol1/." >"$tmp/out"
+      id=$("$c" findmnt -n -o ID "/mnt/$n/vol1") || return
+      echo "$c $n $id"
+    done
+  done
+}
+mounted=$(mounts)
 is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$p-$1-1")" = healthy ]; }
 # The node that took the volume last.
 owner() {
   for n in n1 n2; do
-    docker logs -t "$p-$n-1" 2>&1 | sed -n "s/ .*serving volume vol1 .*/ $n/p"
+    docker logs -t "$p-$n-1" 2>&1 | sed -n "s/ .*serving volume [0-9a-f]* at .vol1 .*/ $n/p"
   done | sort | tail -n 1 | cut -d ' ' -f 2
 }
 is_owner() { [ "$(owner)" = "$1" ]; }
@@ -285,6 +302,7 @@ for n in n1 n2; do
   compose start "$n"
   until_ok 600 is_healthy "$n"
   goes_on
+  same "the mounts after the restart of $n" "$(mounts)" "$mounted"
 done
 for i in $(seq "${MOVES:-2}"); do
   from=$(owner)
@@ -295,9 +313,11 @@ for i in $(seq "${MOVES:-2}"); do
   goes_on
   # It ends after the move, and Docker starts it again.
   until_ok 600 is_healthy "$from"
+  same "the mounts after move $i" "$(mounts)" "$mounted"
 done
 for c in $clients; do
   "$c" touch /tmp/stop
+  until_ok 300 "$c" test -e /tmp/left
   for k in $programs; do
     until_ok 900 "$c" test -e "/tmp/ended-$c-$k"
     same "errors of $c-$k" "$("$c" head -n 20 "/tmp/errors-$c-$k")" ""

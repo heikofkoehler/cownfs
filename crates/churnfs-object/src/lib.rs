@@ -34,6 +34,7 @@
 extern crate self as churnfs_object;
 
 pub mod blocks;
+pub mod branch;
 pub mod bucket;
 pub mod caslog;
 pub mod fault;
@@ -69,6 +70,7 @@ pub mod store_check;
 pub mod uri;
 pub mod volume;
 
+pub use branch::{first_use, Asked, Decision, FirstUse, ForkPath};
 pub use bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 pub use caslog::{CasError, CasLog};
 pub use fault::{BucketOp, Fault, FaultBucket};
@@ -91,8 +93,6 @@ pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheS
 pub use segment::{SegmentDevice, TableView};
 pub use store_check::check_conditional_writes;
 pub use uri::VolumeUri;
-#[doc(hidden)]
-pub use volume::debug_create_branch;
 pub use volume::{
     compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,
     open_volume_read_only, ObjectVolume, VolumeStats,

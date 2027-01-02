@@ -389,6 +389,13 @@ impl TxgCoord {
         self.settled(t);
     }
 
+    /// Is no commit under way, and does nobody wait for one? For tests.
+    #[doc(hidden)]
+    pub fn rests(&self) -> bool {
+        let t = self.state.lock().unwrap();
+        !t.wanted && t.syncing.is_none()
+    }
+
     /// The highest durable txg.
     #[doc(hidden)]
     pub fn synced(&self) -> u64 {

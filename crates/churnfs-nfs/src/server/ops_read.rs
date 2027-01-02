@@ -7,7 +7,7 @@ use churnfs_core::engine::{
     Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, MAX_FILE_SIZE, ROOT_INO,
 };
 
-use super::{fs_to_nfs, Fh, Session};
+use super::{fs_to_nfs, ns_exec::junction_fileid, Fh, Session};
 use crate::nfs4::{
     AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, FATTR4_FS_LOCATIONS,
     LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION,
@@ -203,6 +203,7 @@ impl Session {
             ftype,
             size: inode.size,
             fileid: ino,
+            mounted_on: ino,
             mode: inode.mode,
             nlink: inode.nlink,
             fsid_major: u64::from_be_bytes(fs_uuid[..8].try_into().unwrap()),
@@ -262,6 +263,9 @@ impl Session {
         };
         let fh_bytes = self.fh_attr_bytes(&fh, &inode);
         let mut fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        if fh == Fh::Live(ROOT_INO) && self.shared.cluster.is_some() {
+            fa.mounted_on = junction_fileid(&self.slot().uuid());
+        }
         if mask.wants(FATTR4_FS_LOCATIONS) && fa.fs_locations.is_none() {
             fa.fs_locations = self.own_place();
         }

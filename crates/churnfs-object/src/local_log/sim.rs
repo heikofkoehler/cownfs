@@ -499,9 +499,16 @@ impl DiskFile for SimFile {
         let inode = &mut d.inodes[self.inode];
         match now {
             Now::Work => {
-                for n in std::mem::take(&mut inode.dirty) {
-                    if n * SECTOR < inode.memory.len() {
-                        inode.flush(n);
+                let dirty = std::mem::take(&mut inode.dirty);
+                let sectors = inode.memory.len().div_ceil(SECTOR);
+                // All of it: a new segment of the log, and tests make many of those.
+                if dirty.len() == sectors && dirty.last() == sectors.checked_sub(1).as_ref() {
+                    inode.disk.clone_from(&inode.memory);
+                } else {
+                    for n in dirty {
+                        if n * SECTOR < inode.memory.len() {
+                            inode.flush(n);
+                        }
                     }
                 }
                 inode.disk.resize(inode.memory.len(), 0);

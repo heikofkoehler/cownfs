@@ -1502,6 +1502,7 @@ fn each_rule_of_the_replay_is_needed() {
         [
             (Wrong::CommitBeforeReplay, NONE, gone),
             (Wrong::DropOldOfOpen, NONE, gone),
+            (Wrong::ConfirmBeforeStored, NONE, gone),
             (Wrong::DamagedIsSound, DAMAGE, gone),
             (
                 Wrong::LoseOwn,

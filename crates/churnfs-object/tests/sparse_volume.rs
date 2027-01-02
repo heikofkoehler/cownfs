@@ -10,7 +10,8 @@
 //! ```
 //!
 //! In December 2026, on a laptop: 10 million extents in 2 minutes and 2 GB of
-//! memory, 100 million in 19 minutes and 5.3 GB.
+//! memory, 100 million in 19 minutes and 5.3 GB. They had one block each, and
+//! now up to four. The numbers below and in the variable still count blocks.
 //!
 //! For the peak memory, run the test program itself under `/usr/bin/time -l`
 //! (macOS) or `/usr/bin/time -v` (Linux).
@@ -55,8 +56,8 @@ struct Built {
     commit_time: Duration,
 }
 
-/// A volume `r/v` with `extents` extents of one block each, in files written
-/// from start to end, with a commit every `per_txg` extents. Both are
+/// A volume `r/v` with `extents` blocks of file data, in files written from
+/// start to end, with a commit every `per_txg` blocks. Both are
 /// multiples of [`WRITE`].
 fn build(store: &Arc<SparseMemStore>, extents: u64, per_txg: u64) -> Built {
     assert!(extents % WRITE == 0 && per_txg % WRITE == 0);
@@ -114,8 +115,10 @@ fn check_blocks(fs: &Fs, files: &[u64], extents: u64, n: u64) {
     }
 }
 
-/// Two sizes, reopened and read back. The bytes the store needs per extent
-/// must not grow with the volume.
+/// Two sizes, reopened and read back. The bytes the store needs per block must
+/// not grow with the volume, but for one thing: each commit, of 4,096 blocks
+/// here, stores the nodes on the way to the last extents again. That is one byte
+/// per block for each level, if they are full. It was 1.0 in all, of 10.2.
 #[test]
 fn stored_bytes_per_extent_do_not_grow() {
     let mut per_extent = Vec::new();
@@ -129,9 +132,9 @@ fn stored_bytes_per_extent_do_not_grow() {
         let (fs, _) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         check_blocks(&fs, &files, extents, 1000);
     }
-    println!("stored bytes per extent: {per_extent:?}");
-    assert!(per_extent[0] < 100.0, "{per_extent:?}");
-    assert!(per_extent[1] < per_extent[0] * 1.1, "{per_extent:?}");
+    println!("stored bytes per block: {per_extent:?}");
+    assert!(per_extent[0] < 25.0, "{per_extent:?}");
+    assert!(per_extent[1] < per_extent[0] + 2.0, "{per_extent:?}");
 }
 
 /// Not a check but a measurement, see the top of this file.

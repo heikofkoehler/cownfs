@@ -25,7 +25,7 @@ use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
 };
-use common::{establish_client, NfsClient, Ops, Reply};
+use common::{attr_raw, attr_u64, establish_client, NfsClient, Ops, Reply};
 use nodes::{config, locations, rounds, Node, ROOT};
 
 /// A bucket with one volume, `va` at the junction `a`, and its uuid.
@@ -204,6 +204,65 @@ fn a_lookup_in_a_volume_that_moved_is_no_referral() {
     n2.stop();
 }
 
+/// Linux looks a mounted volume up again when the root directory has another change
+/// value, and may detach the mount then. So no move and no restart gives another one.
+/// The number of the entry of a volume is the same at each node too.
+#[test]
+fn a_move_or_a_restart_does_not_change_the_root() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    let directory = |n: &Node| {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.getattr(&[nfs4::FATTR4_CHANGE]);
+        ops.lookup(b"a");
+        ops.getattr(&[
+            nfs4::FATTR4_FSID,
+            nfs4::FATTR4_MOUNTED_ON_FILEID,
+            nfs4::FATTR4_FS_LOCATIONS,
+        ]);
+        let (status, res) = NfsClient::connect(&n.addr).call(b"directory", ops);
+        assert_eq!(status, NFS4_OK);
+        let (Reply::Attrs(root), Reply::Attrs(a)) = (&res[1], &res[3]) else {
+            panic!("{res:?}")
+        };
+        (
+            attr_u64(root, nfs4::FATTR4_CHANGE),
+            attr_raw(a, nfs4::FATTR4_FSID).to_vec(),
+            attr_u64(a, nfs4::FATTR4_MOUNTED_ON_FILEID),
+        )
+    };
+    let served = directory(&n1);
+    assert_ne!(served.2, ROOT_INO);
+    assert_eq!(directory(&n2), served);
+    n1.agent.request_move("a", "n2").unwrap();
+    rounds(&[&n1, &n2], "va moved", || owns(&n2));
+    assert_eq!(directory(&n2), served);
+    // Its own number stays that of a root.
+    let mut ops = Ops::new();
+    ops.putfh(&va, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_FILEID]);
+    let (_, res) = NfsClient::connect(&n2.addr).call(b"own", ops);
+    let Reply::Attrs(a) = &res[1] else {
+        panic!("{res:?}")
+    };
+    assert_eq!(attr_u64(a, nfs4::FATTR4_FILEID), ROOT_INO);
+    n1.stop();
+    let n1 = Node::start(&bucket, "n1");
+    // It has not read the junctions yet, so it has no value.
+    let root = |o: &mut Ops| {
+        o.putrootfh();
+        o.getattr(&[nfs4::FATTR4_CHANGE]);
+    };
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(status(&mut c, root), NFS4ERR_DELAY);
+    drop(c);
+    n1.agent.round().unwrap();
+    assert_eq!(directory(&n1), served);
+    n1.stop();
+    n2.stop();
+}
+
 /// The old owner sends its clients to the new one, which has not taken the
 /// volume yet. If that sends them back, the client hangs: its two state
 /// managers wait for each other.
@@ -362,6 +421,45 @@ fn a_client_registers_where_it_can_reclaim() {
     assert_eq!(renew(&mut c), NFS4ERR_STALE_CLIENTID);
     drop(c);
     n1.stop();
+}
+
+fn decide(bucket: &Arc<dyn Bucket>, to: &[(&str, &str)]) {
+    let ctl = ControlLog::new(Arc::clone(bucket), ROOT).unwrap();
+    let mut next = ctl.head().unwrap().unwrap();
+    next.generation += 1;
+    let to = to.iter().map(|(v, n)| (test_id(v), n.to_string()));
+    next.assignments = to.collect();
+    assert!(ctl.append(&next).unwrap());
+}
+
+/// All nodes start at once, and two of them try to take the same volume, one by a
+/// decision that came too late. It loses, and gets the volume that is left.
+#[test]
+fn the_loser_of_a_takeover_gets_another_volume() {
+    let (bucket, _, _) = nodes::setup();
+    let (va, vb) = (Some(test_id("va")), Some(test_id("vb")));
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume() == va);
+    n1.stop();
+    // n2 has asked for va, and the store does not take its manifest.
+    decide(&bucket, &[("va", "n2")]);
+    let faults = Arc::new(FaultBucket::new(Arc::clone(&bucket)));
+    for n in 1..=1000 {
+        faults.fail_nth(BucketOp::PutCreate, "/manifest/", n, Fault::Before);
+    }
+    let n2 = Node::start(&(faults.clone() as Arc<dyn Bucket>), "n2");
+    n2.agent.round().unwrap();
+    // n1 has read an earlier decision.
+    decide(&bucket, &[("va", "n1")]);
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va taken by n1", || n1.agent.owned_volume() == va);
+    decide(&bucket, &[("va", "n2"), ("vb", "n1")]);
+    faults.heal();
+    rounds(&[&n1, &n2], "vb served", || n2.agent.owned_volume() == vb);
+    assert_eq!(n1.agent.owned_volume(), va);
+    assert!(!n1.released());
+    n1.stop();
+    n2.stop();
 }
 
 /// All nodes start at once. The first one is the controller. It does not see

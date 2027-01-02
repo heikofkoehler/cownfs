@@ -18,10 +18,10 @@ use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
-    create_volume, debug_create_branch, open_volume, open_volume_read_only, Bucket, BucketOp,
-    CreateError, ETag, Fault, FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectVolume,
-    VolumeKeys,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
+    FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::forks::{enter, first};
 use common::live_map::assert_live_map;
 
 const B: usize = 4096;
@@ -841,12 +841,12 @@ fn model(seed: u64, steps: usize, branch: bool) -> usize {
     };
     let mut parent = branch.then(|| Parent::new(&net, &mut rng));
     let (v, mut now) = (test_id("v"), World::default());
-    let (mut fs, mut volume) = match &parent {
+    let (mut fs, mut volume) = match &mut parent {
         None => create_volume(net.clone(), "r", v, "n0", 1 << 20).unwrap(),
         Some(p) => {
             now.files = p.now.snaps[&p.base].clone();
-            debug_create_branch(net.clone(), "r", test_id("p"), p.base, v, "n0", None).unwrap();
-            open_volume(net.clone(), "r", v, "n0").unwrap()
+            let f = enter(&mut p.fs, test_id("p"), p.base, v);
+            first(&(net.clone() as Arc<dyn Bucket>), "r", &f)
         }
     };
     volume.set_gc_policy(policy.clone());

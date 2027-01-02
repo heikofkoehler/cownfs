@@ -765,11 +765,12 @@ mod tests {
             let steps: Vec<Step<u64, u64>> = (0..1 + rnd(4))
                 .map(|_| {
                     let k = rnd(500);
-                    match rnd(8) {
+                    match rnd(11) {
                         0 | 1 => Step::Put(k),
                         2 => Step::PutRange(k, k + rnd(10)),
                         3 => Step::Insert(k, round),
                         4 => Step::RemoveRange(k, k + rnd(60)),
+                        5..=7 => Step::Join(k, k + rnd(6), round),
                         _ => Step::Remove(k),
                     }
                 })
@@ -809,16 +810,24 @@ mod tests {
                         Step::RemoveRange(lo, hi) => {
                             tree.remove_range(lo, hi, |_| ()).unwrap();
                         }
+                        Step::Join(lo, hi, v) => {
+                            // By one entry or more.
+                            let n = 1 + (lo * 7 + v) % 3;
+                            let new = (*lo..=*hi).take(n as usize).map(|k| (k, *v)).collect();
+                            tree.replace_range(lo, hi, new, |_| ()).unwrap();
+                        }
                     }
                 }
             });
             // Keys that are put before a removal may split a node, so only
             // then may a read be missed.
-            let removes = |s: &Step<_, _>| matches!(s, Step::Remove(_) | Step::RemoveRange(..));
+            let removes = |s: &Step<_, _>| {
+                matches!(s, Step::Remove(_) | Step::RemoveRange(..) | Step::Join(..))
+            };
             let last = steps.iter().rposition(removes).unwrap_or(0);
             let exact = !steps[..last]
                 .iter()
-                .any(|s| matches!(s, Step::Put(_) | Step::PutRange(..)));
+                .any(|s| matches!(s, Step::Put(_) | Step::PutRange(..) | Step::Join(..)));
             if exact {
                 assert_eq!(w.late(), 0, "seed {seed}, round {round}");
                 assert_eq!(tiers.asked(), asked);

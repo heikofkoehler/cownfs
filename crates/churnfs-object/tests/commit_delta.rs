@@ -472,14 +472,19 @@ fn the_changes_add_up_whatever_goes_wrong() {
         a.next_snap -= 12 * SNAP_STEP;
         assert_eq!(files_a, files_b, "seed {seed}");
         let tree = |r: &churnfs_object::manifest::TreeRoot| (r.len, r.live_nodes);
+        // An extent ends where a commit began a new segment, so the nodes of
+        // that tree depend on the commits. Its length is the blocks of files.
         let roots = |m: &Manifest| {
             let r = &m.roots;
-            [&r.inodes, &r.dirs, &r.extents, &r.snaps].map(tree)
+            ([&r.inodes, &r.dirs, &r.snaps].map(tree), r.extents.len)
         };
         assert_eq!(roots(&a), roots(&b), "seed {seed}");
-        // The dead lists have a row for each run of blocks that a commit let
-        // go, so they depend on the commits.
-        let blocks = |m: &Manifest| m.blocks_in_use - m.roots.more[0].1.live_nodes;
+        // So do the dead lists: they have a row for each run of blocks that a
+        // commit let go.
+        let blocks = |m: &Manifest| {
+            let nodes = m.roots.extents.live_nodes + m.roots.more[0].1.live_nodes;
+            m.blocks_in_use - nodes
+        };
         assert_eq!(blocks(&a), blocks(&b), "seed {seed}");
         assert_eq!(a.quota_usage, b.quota_usage, "seed {seed}");
         assert_eq!(

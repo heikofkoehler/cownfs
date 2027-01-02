@@ -38,6 +38,7 @@ use super::{segment_name, segment_of, write_ids, wrong, Core, Disk, DiskFile, La
 use super::{
     LogId, LogNotify, LogStatus, OpenError, Place, ReadError, Sizes, VolumeId, Wrong, ID_NEW, SPARE,
 };
+use crate::lab::{off, Rule};
 
 /// What a log holds after a start.
 #[derive(Debug)]
@@ -390,6 +391,10 @@ pub(super) fn recover(
         .unwrap_or(0)
         .max(end.segno);
     let mut earlier = 0;
+    let verdict = match off(Rule::NewId) {
+        true if verdict != Verdict::New => Verdict::Whole,
+        _ => verdict,
+    };
     match verdict {
         Verdict::Whole => {}
         Verdict::New => {
@@ -446,6 +451,8 @@ pub(super) fn recover(
         waiting: 0,
         answers: Vec::new(),
         work: false,
+        #[cfg(any(test, feature = "sparse-mem"))]
+        rests: false,
         stop: Stop::No,
         out: None,
         full: None,

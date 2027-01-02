@@ -351,6 +351,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use churnfs_core::engine::NewFork;
 
     fn t(secs: u64) -> SystemTime {
         UNIX_EPOCH + std::time::Duration::from_secs(secs)
@@ -506,7 +507,12 @@ mod tests {
         }
         let ids: Vec<u64> = (fs.snapshot_list().unwrap().iter()).map(|s| s.0).collect();
         assert_eq!(ids.len(), 5);
-        fs.set_snapshot_forks(ids[0], 1).unwrap();
+        let fork = NewFork {
+            name: b"fork",
+            uuid: [1; 16],
+            ..Default::default()
+        };
+        fs.fork_add(ids[0], &fork).unwrap();
         for deleted in [2, 0] {
             let ev = hourly(2).run_once(&mut fs, t(1_014_401)).unwrap();
             assert_eq!(ev.len(), deleted, "{ev:?}");

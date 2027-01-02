@@ -187,6 +187,25 @@ services:
               "--accept-log-loss"]
     volumes: []
 
+  churnfs-obj3:                # takes over while obj-node-1 is paused
+    <<: *objserver
+    hostname: obj-node-3
+    volumes: ["obj3-log:/var/lib/churnfs"]
+
+  # churnfs-obj after its disk was lost: the same node, started once without what was
+  # only there.
+  churnfs-obj-accept:
+    <<: *objserver
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
+              "--log-dir", "/var/lib/churnfs", "--accept-log-loss"]
+
+  obj-disk:                    # empties the disk of churnfs-obj
+    <<: *objserver
+    hostname: obj-disk
+    healthcheck: { disable: true }
+    entrypoint: ["find", "/var/lib/churnfs", "-mindepth", "1", "-delete"]
+    command: []
+
   # One-off tools (fsck) for the object volume. `compose run` of
   # churnfs-obj would answer to the name churnfs-obj, which clients mount.
   obj-tools:
@@ -353,5 +372,6 @@ volumes:
   ledger:                     # client-side record of acknowledged writes
   churnfs-data:
   obj-log:                    # the log of churnfs-obj; it outlives a kill
+  obj3-log:
   cargo-target:
   cargo-registry:

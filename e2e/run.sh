@@ -121,6 +121,7 @@ cleanup() {
   fi
   if [[ $KEEP -eq 0 ]]; then
     "${DC[@]}" --profile cluster unpause node-1 node-2 node-3 >/dev/null 2>&1 || true
+    "${DC[@]}" --profile object unpause churnfs-obj >/dev/null 2>&1 || true
     "${DC[@]}" --profile client --profile object --profile cluster --profile ns down -v --remove-orphans >/dev/null 2>&1 || true
   fi
 }
@@ -265,6 +266,100 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: it read its log" bash -c "
     ${DC[*]} --profile object logs --no-log-prefix --since $SINCE churnfs-obj | grep 'replayed [0-9]* changes from the log of this node'"
   step "obj: every acknowledged write survived" oclient client-b ledger-verify local-$RUN
+
+  # --- the level local, when more than the process fails (3.39) ----------
+  WRITER=$PROJECT-ledger
+  ologs() { "${DC[@]}" --profile object logs --no-log-prefix --since "$1" "$2"; }
+  writer() {  # writer <tag> <secs> [env]: a ledger on churnfs-obj, in the background
+    "${DC[@]}" --profile client run --rm --no-deps --name "$WRITER" -e CHURNFS_SERVER=churnfs-obj \
+      ${3:+-e "$3"} client-a ledger "$1" "$2" & WRITER_PID=$!
+  }
+  grows() {  # grows <tag>: wait until there are two more rounds of it
+    local i now from=""
+    for i in $(seq 1 240); do
+      now=$(docker exec "$WRITER" sh -c "wc -l < /ledger/$1" 2>/dev/null)
+      [[ -n "$now" ]] && { from=${from:-$now}; (( now >= from + 6 )) && return 0; }
+      sleep 0.5
+    done
+    echo "ledger $1 does not grow: ${now:-no writer}"; return 1
+  }
+  exits() {  # exits <code>: wait until churnfs-obj ends with it
+    local i st
+    for i in $(seq 1 90); do
+      st=$(ostate)
+      [[ "$st" == exited* ]] && break
+      sleep 1
+    done
+    echo "churnfs-obj: $st"; [[ "$st" == "exited $1" ]]
+  }
+
+  kills() {  # kills <tag> <n>
+    local i ok=0
+    writer "$1" 1200 LEDGER_TRIES=30
+    for i in $(seq 1 "$2"); do
+      grows "$1" && "${DC[@]}" --profile object kill -s KILL churnfs-obj \
+        && "${DC[@]}" --profile object up -d --wait churnfs-obj || { ok=1; break; }
+    done
+    grows "$1" || ok=1
+    docker exec "$WRITER" touch "/ledger/$1.end"
+    wait $WRITER_PID && return $ok
+  }
+  proved() {  # proved <since> <n>: so many starts, each of which took its own volume back
+    local lines
+    lines=$(ologs "$1" churnfs-obj | grep '^took over ')
+    echo "$lines"
+    [[ $(wc -l <<<"$lines") -eq $2 && $(grep -c '(ours already)' <<<"$lines") -eq $2 ]] || return 1
+    sed -n 's/.* epoch \([0-9]*\) .*/\1/p' <<<"$lines" \
+      | awk 'NR > 1 && $1 != last + 1 { bad = 1 } { last = $1 } END { exit bad || NR == 0 }'
+  }
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  step "obj: 20 kills under one ledger"      kills kills-$RUN 20
+  step "obj: each start proved that the one before is dead" proved "$SINCE" 20
+  step "obj: every acknowledged write survived 20 kills" oclient client-b ledger-verify kills-$RUN
+
+  disk_lost() {
+    writer disk-$RUN 600; grows disk-$RUN || return 1
+    "${DC[@]}" --profile object kill -s KILL churnfs-obj
+    wait $WRITER_PID
+    "${DC[@]}" --profile object run --rm --no-deps obj-disk
+  }
+  step "obj: kill -9 and the disk is lost"   disk_lost
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  "${DC[@]}" --profile object up -d --no-deps churnfs-obj
+  step "obj: the server does not start without its log" exits 1
+  says_why() { ologs "$SINCE" churnfs-obj | grep 'and that log cannot be used'; }
+  step "obj: it says why" says_why
+  step "obj: it starts with --accept-log-loss" \
+    "${DC[@]}" --profile object up -d --wait --no-deps churnfs-obj-accept
+  step "obj: only the last writes are lost" \
+    "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj-accept client-b ledger-tail disk-$RUN
+  has_loss() {
+    "${DC[@]}" --profile object exec -T churnfs-obj-accept curl -fsS http://127.0.0.1:3049/status | grep '^loss '
+  }
+  step "obj: /status has the loss" has_loss
+  step "obj: stop it" "${DC[@]}" --profile object stop churnfs-obj-accept
+  step "obj: the usual server is back" "${DC[@]}" --profile object up -d --wait churnfs-obj
+
+  paused() {  # longer than the lease, so another node takes the volume
+    writer pause-$RUN 600; grows pause-$RUN || return 1
+    "${DC[@]}" --profile object pause churnfs-obj
+    "${DC[@]}" --profile object up -d --wait --no-deps churnfs-obj3; local ok=$?
+    "${DC[@]}" --profile object unpause churnfs-obj
+    wait $WRITER_PID
+    return $ok
+  }
+  step "obj: another node takes over from a paused one" paused
+  step "obj: the paused one is fenced"       exits 3
+  step "obj: only the last writes are lost (pause)" \
+    "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj3 client-b ledger-tail pause-$RUN
+  step "obj: stop the other node" "${DC[@]}" --profile object stop churnfs-obj3
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  step "obj: the first node has the volume again" "${DC[@]}" --profile object up -d --wait churnfs-obj
+  no_replay() {
+    local lines; lines=$(ologs "$SINCE" churnfs-obj | grep 'took over\|replayed')
+    echo "$lines"; [[ "$lines" == *"took over"* && "$lines" != *replayed* ]]
+  }
+  step "obj: it does not replay what it had before" no_replay
 
   # --- read replica (plan 2b) -------------------------------------------
   step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps churnfs-ro

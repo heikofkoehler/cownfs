@@ -326,6 +326,9 @@ pub(crate) enum Step<K, V> {
     PutRange(K, K),
     Remove(K),
     RemoveRange(K, K),
+    /// [`BTree::replace_range`], with one entry or more in the place of these
+    /// keys.
+    Join(K, K, V),
 }
 
 /// What changes would do to the tree in `base`, which itself stays as it is:
@@ -874,11 +877,26 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         &mut self,
         lo: &K,
         hi: &K,
+        each: impl FnMut(&V),
+    ) -> Result<usize, StoreError> {
+        self.replace_range(lo, hi, Vec::new(), each)
+    }
+
+    /// [`Self::remove_range`], and put `new` there: at most three entries, in
+    /// order. No key that stays may be between two of them, or between them
+    /// and the range. This allocates at most three nodes per level, and here
+    /// too all of them before the first change.
+    pub fn replace_range(
+        &mut self,
+        lo: &K,
+        hi: &K,
+        new: Vec<(K, V)>,
         mut each: impl FnMut(&V),
     ) -> Result<usize, StoreError> {
         if lo > hi {
             return Ok(0);
         }
+        assert!(new.len() <= 3);
         let a = &*self.store;
         // Nodes taken apart: is a node ours alone, and is its parent? Ours
         // alone is one that no snapshot and no commit can reach, so that it
@@ -928,8 +946,15 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             }
             (left, right) = ((l.children[from], l_ours), (r.children[to], r_ours));
         }
-        if gone.is_empty() {
+        if gone.is_empty() && new.is_empty() {
             return Ok(0);
+        }
+        let added = new.len();
+        let leaf = &mut levels.last_mut().expect("a tree has a leaf")[0];
+        // All that stays left of them is smaller, and all right of them larger.
+        for (k, v) in new {
+            leaf.keys.push(k);
+            leaf.vals.push(v);
         }
 
         // A root without keys goes, and the level below becomes the root.
@@ -970,8 +995,10 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             .map(|&(id, _)| id)
             .collect();
 
-        // Form the new nodes, from the leaves up. Two hold all that a level
-        // can have, with a key between them for the level above.
+        // Form the new nodes, from the leaves up. Two hold all that a removal
+        // leaves of a level, with a key between them for the level above. With
+        // new entries it may take three: two full leaves, if the only key that
+        // goes was between them.
         let mut free: Vec<NodeId> = apart
             .iter()
             .filter(|(_, ours, _)| *ours)
@@ -999,14 +1026,15 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             Ok::<_, StoreError>(id)
         };
         let form_all = || {
-            // What the level below became: one node or two.
+            // What the level below became: one node, and up to two more, each
+            // with the key before it.
             let mut first: Option<NodeId> = None;
-            let mut second: Option<(K, V, NodeId)> = None;
+            let mut more: Vec<(K, V, NodeId)> = Vec::new();
             for [l, r] in levels.into_iter().rev() {
                 let ids = |side: Vec<(NodeId, bool)>| side.into_iter().map(|(id, _)| id);
                 let (mut keys, mut vals) = (l.keys, l.vals);
                 let mut children: Vec<NodeId> = ids(l.children).chain(first).collect();
-                if let Some((k, v, id)) = second.take() {
+                for (k, v, id) in more.drain(..) {
                     keys.push(k);
                     vals.push(v);
                     children.push(id);
@@ -1017,21 +1045,29 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
                 if keys.is_empty() && !children.is_empty() {
                     break; // a root that gave its last key away
                 }
-                debug_assert!(keys.len() < 4 * T);
-                if keys.len() >= 2 * T {
-                    let mid = (keys.len() - 1) / 2;
+                debug_assert!(keys.len() < 6 * T);
+                // Equal parts, the last one first.
+                for left in (1..=keys.len() / (2 * T)).rev() {
+                    let last = (keys.len() - left).div_ceil(left + 1);
+                    let mid = keys.len() - last - 1;
                     let (ks, vs) = (keys.split_off(mid + 1), vals.split_off(mid + 1));
                     let cs = children.split_off(children.len().min(mid + 1));
                     let (k, v) = (keys.pop().expect("mid"), vals.pop().expect("mid"));
-                    second = Some((k, v, form(ks, vs, cs)?));
+                    more.insert(0, (k, v, form(ks, vs, cs)?));
                 }
                 first = Some(form(keys, vals, children)?);
             }
             let first = first.expect("a tree has a leaf");
-            match second {
-                Some((k, v, id)) => form(vec![k], vec![v], vec![first, id]),
-                None => Ok(first),
+            if more.is_empty() {
+                return Ok(first);
             }
+            let (mut keys, mut vals, mut children) = (Vec::new(), Vec::new(), vec![first]);
+            for (k, v, id) in more {
+                keys.push(k);
+                vals.push(v);
+                children.push(id);
+            }
+            form(keys, vals, children)
         };
         let new_root = match form_all() {
             Ok(id) => id,
@@ -1082,7 +1118,7 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             a.take(id)?;
         }
         self.root = new_root;
-        self.len -= removed;
+        self.len = self.len + added - removed;
         self.grow(grown);
         Ok(removed)
     }
@@ -1098,14 +1134,17 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         for step in steps {
             let seen = match step {
                 Step::Put(k) | Step::Insert(k, _) | Step::Remove(k) => self.get(k).map(drop),
-                Step::PutRange(lo, hi) | Step::RemoveRange(lo, hi) => self.touch_range(lo, hi),
+                Step::PutRange(lo, hi) | Step::RemoveRange(lo, hi) | Step::Join(lo, hi, _) => {
+                    self.touch_range(lo, hi)
+                }
             };
             missing |= only_missing(seen)?;
         }
         // An insert reads no more than the way to its key, also after other
         // inserts. A removal also reads neighbours and moves keys to other
         // nodes. The same code on a copy finds out which.
-        let removes = |s: &Step<K, V>| matches!(s, Step::Remove(_) | Step::RemoveRange(..));
+        let removes =
+            |s: &Step<K, V>| matches!(s, Step::Remove(_) | Step::RemoveRange(..) | Step::Join(..));
         if missing || !steps.iter().any(removes) {
             return Ok(());
         }
@@ -1125,6 +1164,9 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
                 Step::PutRange(lo, hi) => trial.touch_range(lo, hi),
                 Step::Remove(k) => trial.remove(k).map(drop),
                 Step::RemoveRange(lo, hi) => trial.remove_range(lo, hi, |_| ()).map(drop),
+                Step::Join(lo, hi, v) => trial
+                    .replace_range(lo, hi, vec![(lo.clone(), v.clone())], |_| ())
+                    .map(drop),
             };
             if only_missing(done)? {
                 break; // the copy is half changed

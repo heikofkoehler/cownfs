@@ -113,10 +113,11 @@ fn kill(rig: &mut Rig, names: &[&str]) {
 
 /// The decision, whatever the controller thinks of it: an operator moves these.
 fn assign(rig: &Rig, to: &[(usize, &str)]) {
-    decide(rig, to, true);
+    decide(rig, to, true)
 }
 
-fn decide(rig: &Rig, to: &[(usize, &str)], moving: bool) {
+/// `moved`: an operator wants it. Otherwise the nodes were away for too long.
+fn decide(rig: &Rig, to: &[(usize, &str)], moved: bool) {
     let store = Arc::clone(&rig.store) as Arc<dyn Bucket>;
     let log = ControlLog::new(store, ROOT).unwrap();
     let to = to.iter().map(|(v, n)| (id(rig, *v), n.to_string()));
@@ -127,7 +128,7 @@ fn decide(rig: &Rig, to: &[(usize, &str)], moving: bool) {
             generation: head.generation + 1,
             controller: head.controller,
             assignments: assignments.clone(),
-            moving: assignments.keys().filter(|_| moving).copied().collect(),
+            moving: assignments.keys().copied().filter(|_| moved).collect(),
         })
         .unwrap()
     });
@@ -276,6 +277,25 @@ fn two_nodes_give_each_other_their_volumes() {
     rig.start("n2");
     has(&rig, 0, "n2", &["a"]);
     has(&rig, 1, "n1", &["b"]);
+}
+
+/// The same without an operator: the nodes were away when the controller decided.
+/// Wherever the volumes end, each has one owner, and nothing is lost.
+#[test]
+fn volumes_that_were_assigned_elsewhere_are_served() {
+    let mut rig = rig(2, 3);
+    confirm(&rig, 0, &["a"]);
+    confirm(&rig, 1, &["b"]);
+    kill(&mut rig, &["n1", "n2"]);
+    decide(&rig, &[(0, "n2"), (1, "n1")], false);
+    rig.start("n1");
+    rig.start("n2");
+    let owners = |r: &Rig| [0, 1].map(|v| r.serving(&r.vols[v].id));
+    rig.until("both", |r| owners(r).iter().all(|o| o.len() == 1));
+    for (vol, name) in [(0, "a"), (1, "b")] {
+        let at = rig.serving(&rig.vols[vol].id).remove(0);
+        has(&rig, vol, &at, &[name]);
+    }
 }
 
 /// Nobody wants the volume any more. What the log has of it is stored, so that it

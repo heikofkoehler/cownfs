@@ -549,7 +549,8 @@ steps, and more:
 
 - *All reads come before the first step.* A change first goes through the tree
   nodes that it is about to touch, including those next to them that it may merge
-  with, without changing anything (`Fs::foresee`). Only if nothing is missing does
+  with, without changing anything (`Fs::foresee`). A WRITE needs such a neighbour only if it
+  makes one extent of several. Only if nothing is missing does
   it begin (`wanted::settle`). So a missing block never leaves half a change.
 - *The last run decides and changes under one hold of the lock.* Permissions, share
   reservations, quotas, free space and names are looked up again in every run, so
@@ -621,14 +622,32 @@ commit without it, like a client.
 
 #### Branches of a snapshot
 
-The reading and writing of a branch is built, but no server opens one yet, and nothing but
-tests makes one. What is missing is in the plan, from
+Names of forks, their first use, and the reading and writing of a branch are built. But no
+server opens one yet, and nothing that a client or an operator can call makes one. What is missing is in the plan, from
 [V4.4](plan-items.md#v44-branches-follow-the-parents-compaction-m) on.
 
 A branch is a volume of its own, with its own manifests, segments and owner. Its first
 manifest has the roots of a snapshot of the parent, so making one writes one object, whatever
 the size. Its own block numbers begin at the boundary of the snapshot, so no number means two
 things.
+
+*Names.* A fork begins as an [entry](storage-layout.md#fork-entries) in the tree of snapshots
+of its parent, and the volume is made when somebody uses it. Adding or removing one changes two
+records, in an ordinary commit. At the level `local` these two changes have no record in the log, so
+replies of the volume wait for the bucket until they are stored.
+
+- A name is found from its hash: read from that slot on, up to the first empty one. A removed
+  name in the middle of a row leaves a mark, so that a search goes on behind it. A new name takes the first
+  marked slot, but only after the search has found that it is not there further on.
+- Names and marks may fill a quarter of the slots, so a search reads a few records. With more
+  names the call is refused like one over a quota.
+- The number of entries is in the companion record, and a snapshot with any is not deleted.
+
+*First use.* `first_use` in object/branch.rs makes the volume, without the owner of the parent if
+the entry is in the bucket. The steps, and why their order is safe, are in the
+[design](volume-scale-design.md#first-use-of-a-fork). All first uses in a process share the reads of
+the parent: each read has a number, and a first use that must know what is true after its manifest 1
+takes only a read with a higher number than the last one that had begun by then.
 
 *Reading.* A segment from the first own one on is in the table of the branch. Below that, the
 [lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
@@ -637,7 +656,8 @@ never changes its number. If no table has it, it is lost, and the read gets an e
 does the read of a block that is not live in that table any more: the compaction would leave it
 out, and it would read as zeros. A snapshot that is kept has all its blocks live there.
 
-- Opening a branch asks nothing of the other volumes. Its first owner has one commit to
+- Opening a branch asks nothing of the other volumes, unless its newest manifest is number 1: then
+  the entry must still be there. Its first owner has one commit to
   make, which stores the empty tree of snapshots. The first read of a
   segment of each costs one listing and one manifest, and then the pages of its table on the
   way to the segment.
@@ -648,7 +668,8 @@ out, and it would read as zeros. A snapshot that is kept has all its blocks live
 - Names of objects are only unique within a volume. So the cache has the volume in its
   keys, and each volume its own list of the last pages.
 
-*Writing.* A branch stores and deletes only below its own prefix. When it lets go of an
+*Writing.* A branch stores and deletes only below its own prefix, but for the object of its first
+use that decides. When it lets go of an
 inherited block, and no snapshot of its own has it either, it only lowers the number of inherited
 blocks in its manifest. The parent does not learn of it. The blocks in use are
 those of the own table and the inherited ones, and a commit that does not add up is refused.
@@ -999,6 +1020,16 @@ may have to start again. What its programs had synced is not lost. This ends whe
 client need not move at all, because the address
 [moves with the volumes](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m).
 
+If the `change` value of a directory is another one than before, Linux looks up every
+volume mounted in it again. It gets a filehandle from the node that serves the volume,
+and a referral without one from any other node. So if a node has begun or stopped to
+serve the volume since the last look, Linux takes it for another directory and detaches
+the mount. Programs in it go on, and the next access by the path mounts it again. That
+is why the `change` of the root directory is the generation of the junction table: it is
+the same at every node and after a restart. A volume that is added to the root or
+removed there still has this effect, once for each volume that has changed its node
+([what ends it](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m)).
+
 ### Who a node is
 
 A node is one process with a node ID (`--node-id`), which has to be a name that
@@ -1138,7 +1169,10 @@ nodes start again, the first one may assign a volume before it sees that the
 owner is back; the controller then corrects itself. Only the move of an operator
 takes a volume away from a live owner. The decision has a mark for each such
 volume, and the owner hands it off only if it sees the mark. The mark goes when
-the new owner, and nobody else, lists the volume in its session.
+the new owner, and nobody else, lists the volume in its session. A node that lost a
+takeover does not list the volume while it waits for the winner. One that comes back
+[with its log](#replies-from-the-log) gives a volume of that log away without a mark, if
+it was assigned to another node meanwhile.
 
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
