@@ -175,6 +175,10 @@ fn open(clientid: u64, createmode: u32, name: &[u8], size: Option<u64>) -> Op {
 
 fn write(offset: u64, len: usize) -> Op {
     Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
         offset,
         stable: UNSTABLE4,
         data: vec![9; len],

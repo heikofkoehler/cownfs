@@ -97,6 +97,7 @@ use churnfs_core::checksum::checksum32;
 use churnfs_core::health::{missing, missing_object, MissingObject};
 use churnfs_core::{Block, BLOCK_SIZE};
 
+use crate::blocks::Blocks;
 use crate::bucket::{object_name, Bucket, CreateError};
 use crate::keys::VolumeKeys;
 use crate::manifest::Manifest;
@@ -190,17 +191,27 @@ pub fn encode_segment(segno: u64, epoch: u64, blocks: &[u8]) -> Vec<u8> {
     assert!(blocks.len() % BLOCK_SIZE == 0);
     let mut out = Vec::with_capacity(blocks.len() + TRAILER_LEN);
     out.extend_from_slice(blocks);
+    end_segment(segno, epoch, &mut out, 0);
+    out
+}
+
+/// Append the trailer to the blocks that `out` has from `start` on.
+fn end_segment(segno: u64, epoch: u64, out: &mut Vec<u8>, start: usize) {
+    let (crc, blocks) = (checksum32(&out[start..]), (out.len() - start) / BLOCK_SIZE);
     out.extend_from_slice(&SEGMENT_MAGIC.to_le_bytes());
     out.extend_from_slice(&segno.to_le_bytes());
     out.extend_from_slice(&epoch.to_le_bytes());
-    out.extend_from_slice(&checksum32(blocks).to_le_bytes());
-    out.extend_from_slice(&((blocks.len() / BLOCK_SIZE) as u32).to_le_bytes());
-    out
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(blocks as u32).to_le_bytes());
 }
 
 /// Verify a segment object and return its block payload. `epoch` is the one
 /// it must have been written under, if known.
 pub fn decode_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<u8>> {
+    Ok(check_segment(raw, segno, epoch)?.to_vec())
+}
+
+fn check_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<&[u8]> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     if raw.len() < TRAILER_LEN || (raw.len() - TRAILER_LEN) % BLOCK_SIZE != 0 {
         return Err(bad(format!("segment {segno:#x}: bad length {}", raw.len())));
@@ -231,7 +242,7 @@ pub fn decode_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<
     if u32_at(24) != checksum32(blocks) {
         return Err(bad(format!("segment {segno:#x}: checksum mismatch")));
     }
-    Ok(blocks.to_vec())
+    Ok(blocks)
 }
 
 /// Encode a compacted segment: of `payload` (offsets `0..high`), only
@@ -360,6 +371,14 @@ pub fn decode_any(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<
     Ok(payload)
 }
 
+/// [`decode_any`] into memory for the cache ([`crate::blocks`]).
+pub fn decode_blocks(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Blocks> {
+    if !is_sparse(raw) {
+        return Ok(Blocks::of(check_segment(raw, segno, epoch)?));
+    }
+    Ok(Blocks::of(&decode_any(raw, segno, epoch)?))
+}
+
 /// [`decode_any`] with the blocks that the object holds.
 pub(crate) fn decode_held(raw: &[u8], segno: u64, epoch: u64) -> io::Result<(Vec<u8>, Live)> {
     let payload = decode_any(raw, segno, Some(epoch))?;
@@ -410,14 +429,6 @@ pub(crate) fn segments_of_pack(raw: &[u8]) -> io::Result<Vec<PackPart>> {
     }
     parts.reverse();
     Ok(parts)
-}
-
-/// Blocks of one segment not yet uploaded.
-struct SegBuf {
-    /// `segment_blocks * BLOCK_SIZE` bytes; unwritten blocks are zero.
-    data: Vec<u8>,
-    /// One past the highest written offset.
-    high: u32,
 }
 
 /// Where segments are in a pack that the table does not know yet.
@@ -472,9 +483,9 @@ pub(crate) fn moved_bytes(blocks: u64) -> u64 {
 #[derive(Default)]
 struct WriteState {
     /// Segments still accepting writes.
-    open: BTreeMap<u64, SegBuf>,
+    open: BTreeMap<u64, Blocks>,
     /// Sealed, waiting for `sync` to upload them.
-    sealed: BTreeMap<u64, SegBuf>,
+    sealed: BTreeMap<u64, Arc<Blocks>>,
     /// Every block below this is sealed (a multiple of segment_blocks).
     sealed_below: u64,
     /// The packs of the next commit, stored or not. They stay until the
@@ -502,7 +513,7 @@ impl WriteState {
         }
         let mut packs: Vec<Vec<PackPart>> = Vec::new();
         for (&segno, b) in self.sealed.range(from..) {
-            let blocks = b.high as u64;
+            let blocks = b.len() as u64;
             if blocks == segment_blocks || blocks > PACK_SEGMENT_BLOCKS {
                 continue;
             }
@@ -540,12 +551,13 @@ struct Upload {
 struct UploadPart {
     segno: u64,
     offset: u64,
-    data: Arc<Vec<u8>>,
+    data: Arc<Blocks>,
 }
 
 /// A cache for one device, with room for `segments` whole segments.
 fn private_cache(segments: usize, segment_blocks: u64) -> Arc<SegmentCache> {
-    let each = segment_blocks * BLOCK_SIZE as u64 + ENTRY_COST;
+    let block = BLOCK_SIZE + size_of::<usize>(); // and its place in the list
+    let each = segment_blocks * block as u64 + ENTRY_COST;
     SegmentCache::new(segments as u64 * each)
 }
 
@@ -725,7 +737,8 @@ impl SegmentDevice {
         let first_open = boundary / self.segment_blocks;
         let still_open = w.open.split_off(&first_open);
         let newly_sealed = std::mem::replace(&mut w.open, still_open);
-        w.sealed.extend(newly_sealed);
+        w.sealed
+            .extend(newly_sealed.into_iter().map(|(n, b)| (n, Arc::new(b))));
         w.sealed_below = boundary;
         Ok(())
     }
@@ -738,7 +751,8 @@ impl SegmentDevice {
     /// Bytes buffered in memory (open and sealed segments).
     pub fn buffered_bytes(&self) -> u64 {
         let w = self.writes.lock().unwrap();
-        (w.open.len() + w.sealed.len()) as u64 * self.segment_blocks * BLOCK_SIZE as u64
+        (w.open.values().map(Blocks::memory).sum::<usize>()
+            + w.sealed.values().map(|b| b.memory()).sum::<usize>()) as u64
     }
 
     /// How often [`BlockDevice::sync`] failed.
@@ -828,8 +842,7 @@ impl SegmentDevice {
         let mut w = self.writes.lock().unwrap();
         w.plan_packs(self.segment_blocks, self.epoch as u32, generation);
         let part = |segno: u64, offset: u64| {
-            let b = &w.sealed[&segno];
-            let data = Arc::new(b.data[..b.high as usize * BLOCK_SIZE].to_vec());
+            let data = Arc::clone(&w.sealed[&segno]);
             UploadPart {
                 segno,
                 offset,
@@ -859,11 +872,17 @@ impl SegmentDevice {
 
     /// Store one object; idempotent.
     fn upload(&self, u: &Upload) -> io::Result<()> {
-        let encode = |p: &UploadPart| encode_segment(p.segno, self.epoch, &p.data);
-        let obj = match &u.parts[..] {
-            [one] => encode(one),
-            several => several.iter().map(encode).collect::<Vec<_>>().concat(),
-        };
+        let bytes = u
+            .parts
+            .iter()
+            .map(|p| p.data.len() * BLOCK_SIZE + TRAILER_LEN)
+            .sum();
+        let mut obj = Vec::with_capacity(bytes);
+        for p in &u.parts {
+            let start = obj.len();
+            p.data.iter().for_each(|b| obj.extend_from_slice(b));
+            end_segment(p.segno, self.epoch, &mut obj, start);
+        }
         self.create(&u.key, &obj)
     }
 
@@ -908,7 +927,7 @@ impl SegmentDevice {
 
     /// The content of segment `segno`, for a reader of block `block`. None: it
     /// was never written.
-    fn fetch(&self, segno: u64, block: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
+    fn fetch(&self, segno: u64, block: u64) -> io::Result<Option<Arc<Blocks>>> {
         let found = self.with_view(|v| {
             let Some(at) = self.location(self, v, segno)? else {
                 return Ok(None);
@@ -925,8 +944,10 @@ impl SegmentDevice {
                     }
                     _ => self.bucket.get(&object)?,
                 };
-                let data = raw.map(|raw| decode_any(&raw, segno, epoch)).transpose()?;
-                Ok(data.map(Cached::from))
+                let data = raw
+                    .map(|raw| decode_blocks(&raw, segno, epoch))
+                    .transpose()?;
+                Ok(data.map(|d| Cached::Bytes(Arc::new(d))))
             })?;
             match found {
                 Some(Cached::Bytes(data)) => Ok(Some(data)),
@@ -975,7 +996,7 @@ impl SegmentDevice {
     }
 
     /// The content of segment `segno` if nothing has to be asked for it.
-    fn cached(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
+    fn cached(&self, segno: u64) -> io::Result<Option<Arc<Blocks>>> {
         let at = match self.location(&Resident(self), &self.view(), segno) {
             Err(e) if e.get_ref().is_some_and(|e| e.is::<NotResident>()) => None,
             at => at?,
@@ -1023,9 +1044,12 @@ impl SegmentDevice {
     /// Read from byte `off` of segment `segno` on if it is not uploaded yet.
     fn read_buffered(&self, segno: u64, off: usize, buf: &mut [u8]) -> bool {
         let w = self.writes.lock().unwrap();
-        let found = w.open.get(&segno).or_else(|| w.sealed.get(&segno));
-        if let Some(sb) = found {
-            buf.copy_from_slice(&sb.data[off..off + buf.len()]);
+        let found = w
+            .open
+            .get(&segno)
+            .or_else(|| w.sealed.get(&segno).map(|b| &**b));
+        if let Some(b) = found {
+            b.copy_to(off / BLOCK_SIZE, buf);
         }
         found.is_some()
     }
@@ -1054,14 +1078,6 @@ impl SegmentDevice {
 fn view_hook() {}
 #[cfg(test)]
 use tests::view_hook;
-
-/// Fill `buf` from byte `off` of a segment on. What was never written is zero.
-fn copy_from(data: Option<&Vec<u8>>, off: usize, buf: &mut [u8]) {
-    let there = data.and_then(|d| d.get(off..)).unwrap_or(&[]);
-    let len = there.len().min(buf.len());
-    buf[..len].copy_from_slice(&there[..len]);
-    buf[len..].fill(0);
-}
 
 /// The table pages that are in memory.
 struct Resident<'a>(&'a SegmentDevice);
@@ -1172,7 +1188,10 @@ impl BlockDevice for SegmentDevice {
         self.by_segment(start, buf, |segno, off, part| {
             if !self.read_buffered(segno, off, part) {
                 let block = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
-                copy_from(self.fetch(segno, block)?.as_deref(), off, part);
+                match self.fetch(segno, block)? {
+                    Some(data) => data.copy_to(off / BLOCK_SIZE, part),
+                    None => part.fill(0),
+                }
             }
             Ok(())
         })
@@ -1192,7 +1211,7 @@ impl BlockDevice for SegmentDevice {
                 return Ok(());
             }
             match self.cached(segno)? {
-                Some(data) => copy_from(Some(&data), off, part),
+                Some(data) => data.copy_to(off / BLOCK_SIZE, part),
                 None => {
                     let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
                     missing.push(first..first + (part.len() / BLOCK_SIZE) as u64);
@@ -1220,14 +1239,7 @@ impl BlockDevice for SegmentDevice {
         });
         let segno = n / self.segment_blocks;
         let idx = (n % self.segment_blocks) as u32;
-        let seg_bytes = self.segment_blocks as usize * BLOCK_SIZE;
-        let sb = w.open.entry(segno).or_insert_with(|| SegBuf {
-            data: vec![0; seg_bytes],
-            high: 0,
-        });
-        let off = idx as usize * BLOCK_SIZE;
-        sb.data[off..off + BLOCK_SIZE].copy_from_slice(buf);
-        sb.high = sb.high.max(idx + 1);
+        w.open.entry(segno).or_default().set(idx as usize, buf);
         Ok(())
     }
 
@@ -2339,7 +2351,7 @@ mod tests {
         }
     }
 
-    /// A volume that is deleted and created again has the same keys.
+    /// Two stores with the same keys. In one bucket each uuid has its own.
     #[test]
     fn volumes_with_equal_keys_do_not_mix_in_a_shared_cache() {
         let cache = SegmentCache::new(1 << 20);

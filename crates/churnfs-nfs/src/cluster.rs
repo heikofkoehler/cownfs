@@ -25,7 +25,7 @@
 //! old volume outlives it.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, RwLockWriteGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ use churnfs_object::{
 
 use crate::server::{ClusterView, Owners, Shared};
 use crate::slot::VolumeSlot;
-use crate::state::{StateLogRecord, StateManager, STATE_VERSION};
+use crate::state::{StateLogRecord, VolumeState, STATE_VERSION};
 
 /// How a node is set up.
 pub struct ClusterConfig {
@@ -91,12 +91,16 @@ struct Owned {
 
 const STATE_MAGIC: &[u8; 4] = b"CWST";
 
-/// NFS state as a planned move stores it in the volume (plan 5b).
-pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
+/// NFS state as a planned move stores it in the volume (docs/storage-layout.md).
+pub fn encode_state(state: &VolumeState) -> Vec<u8> {
     let mut out = STATE_MAGIC.to_vec();
-    out.push(STATE_VERSION);
-    out.extend_from_slice(&(records.len() as u32).to_be_bytes());
-    for r in records {
+    out.extend([STATE_VERSION, state.grace_due as u8]);
+    out.push(u8::try_from(state.generations.len()).expect("only the newest"));
+    for generation in &state.generations {
+        out.extend_from_slice(&generation.to_be_bytes());
+    }
+    out.extend_from_slice(&(state.records.len() as u32).to_be_bytes());
+    for r in &state.records {
         let b = r.encode();
         out.extend_from_slice(&(b.len() as u32).to_be_bytes());
         out.extend_from_slice(&b);
@@ -104,17 +108,8 @@ pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
     out
 }
 
-/// What moves with `volume`: all clients, but of opens and locks only its own.
-/// The node may have had another volume before, whose opens stay until their
-/// clients close them or are gone.
-fn state_of(state: &StateManager, volume: [u8; 16]) -> Vec<StateLogRecord> {
-    let mut records = state.export_records();
-    records.retain(|r| r.file().is_none_or(|f| f.volume == volume));
-    records
-}
-
 /// The state that moves with `volume`. Files of another one are an error.
-pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLogRecord>> {
+pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<VolumeState> {
     let bad = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -134,6 +129,14 @@ pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLo
             ),
         ));
     }
+    let (&flags, rest) = rest.split_first().ok_or_else(bad)?;
+    if flags > 1 {
+        return Err(bad());
+    }
+    let (&n, rest) = rest.split_first().ok_or_else(bad)?;
+    let (generations, rest) = rest.split_at_checked(8 * n as usize).ok_or_else(bad)?;
+    let generations = generations.chunks_exact(8);
+    let generations = generations.map(|g| u64::from_be_bytes(g.try_into().unwrap()));
     let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap());
     let mut rest = &rest[4..];
     let mut out = Vec::new();
@@ -150,7 +153,11 @@ pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLo
     if !rest.is_empty() {
         return Err(bad());
     }
-    Ok(out)
+    Ok(VolumeState {
+        grace_due: flags == 1,
+        generations: generations.collect(),
+        records: out,
+    })
 }
 
 /// A volume that could not be taken over.
@@ -399,6 +406,7 @@ impl ClusterAgent {
         if self.is_done() {
             return Ok(());
         }
+        self.shared.state.end_grace_periods();
         if let Some(o) = self.owned.lock().unwrap().as_ref() {
             // The last commit of a move, retried in the background after
             // an unknown outcome, went through.
@@ -599,6 +607,8 @@ impl ClusterAgent {
             sink.set_gc_policy(p.clone());
         }
         sink.start_gc_thread();
+        // Of an earlier time here, before another node had the volume.
+        self.forget_state(vol.0);
         // A planned move hands its NFS state over: clients keep their
         // opens and locks, and nobody needs a grace period to reclaim.
         let mut handed_over = None;
@@ -611,16 +621,27 @@ impl ClusterAgent {
             }
         }
         let slot = self.shared.make_slot(fs, Some(Arc::clone(&sink)));
-        if let Some(n) = handed_over {
+        // Changes that clients had been told of may be gone, and since then no
+        // grace period is complete. Then somebody may still not know that it
+        // lost its locks.
+        let loss = sink.loss().is_some_and(|l| l.open);
+        let needs_grace = loss || handed_over.is_none_or(|(_, grace_due)| grace_due);
+        if needs_grace {
+            self.shared.begin_grace_of(&sink, self.cfg.grace, loss);
+        }
+        if let Some((n, _)) = handed_over {
+            let grace = match needs_grace && !self.cfg.grace.is_zero() {
+                true => "a grace period, because the last one was not over",
+                false => "no grace period",
+            };
             (self.events)(AgentEvent::Note(format!(
-                "volume {vol}: took over {n} state records, no grace period"
+                "volume {vol}: took over {n} state records, {grace}"
             )));
-        } else if !self.cfg.grace.is_zero() {
-            self.shared.enter_grace_period_for(self.cfg.grace);
         }
         // Only now can a request reach the volume: the grace period is on.
         if let Err(slot) = self.shared.slots.insert(Arc::clone(&slot)) {
             slot.close_gate();
+            self.forget_state(vol.0);
             if self.is_done() {
                 // The volume belongs to this session, which will say that it
                 // has stopped. So others need not wait.
@@ -646,17 +667,23 @@ impl ClusterAgent {
         Ok(())
     }
 
-    /// Import the state a planned move stored under generation `gen`;
-    /// `None` if there is none.
-    fn take_state(&self, vol: VolumeId, gen: u64) -> std::io::Result<Option<usize>> {
+    /// Import the state a planned move stored under generation `gen`: how many
+    /// records, and whether a grace period was not over. `None` if there is none.
+    fn take_state(&self, vol: VolumeId, gen: u64) -> std::io::Result<Option<(usize, bool)>> {
         let key = VolumeKeys::new(&self.cfg.root, vol)?.handoff_state(gen);
         let Some(raw) = self.cfg.bucket.get(&key)? else {
             return Ok(None);
         };
-        let records = decode_state(&raw, vol.0)?;
-        let n = self.shared.state.import_records(&records);
+        let state = decode_state(&raw, vol.0)?;
+        let n = self.shared.state.import_volume(&vol.0, &state);
         let _ = self.cfg.bucket.delete(&key);
-        Ok(Some(n))
+        Ok(Some((n, state.grace_due)))
+    }
+
+    /// The opens, locks and layouts of a volume that is not served here.
+    fn forget_state(&self, volume: [u8; 16]) {
+        self.shared.state.drop_volume(&volume);
+        self.shared.layouts.lock().unwrap().drop_volume(&volume);
     }
 
     fn hand_off(&self, vol: VolumeId, to: &str) {
@@ -664,7 +691,11 @@ impl ClusterAgent {
             Some(o) => (Arc::clone(&o.slot), Arc::clone(&o.sink)),
             None => return,
         };
+        let (state, volume) = (&self.shared.state, slot.uuid());
         let mut fs = slot.fs.write().unwrap();
+        // One that is over by now is not repeated, and a loss that it ends is
+        // in the last commit.
+        state.end_grace_periods();
         // Commit first: a commit left by a failed upload must not be the
         // one that names the successor, because nothing can follow it.
         // Under the write lock nothing new can be staged before the last
@@ -686,32 +717,50 @@ impl ClusterAgent {
         // Stop serving the volume (clients get NFS4ERR_DELAY until they
         // follow it), so the state written below is final.
         slot.close_gate();
+        // All OPENs so far are in the commit above, and those that had failed
+        // before it are taken back after this.
+        slot.wait_settled();
+        // Nor does the grace period end any more: the clients cannot reclaim.
+        let grace_due = state.freeze_grace(&volume);
         let gen = sink.last_manifest().generation + 1;
-        let state = encode_state(&state_of(&self.shared.state, slot.uuid()));
-        let stored = VolumeKeys::new(&self.cfg.root, vol)
-            .and_then(|k| self.cfg.bucket.put(&k.handoff_state(gen), state));
+        let blob = encode_state(&state.export_volume(&volume, grace_due));
+        let key = VolumeKeys::new(&self.cfg.root, vol).map(|k| k.handoff_state(gen));
+        let put = |key: &String| self.cfg.bucket.put(key, blob).map_err(|e| e.to_string());
+        let stored = key.as_ref().map_err(|e| e.to_string()).and_then(put);
         if let Err(e) = stored {
             // Not fatal: the successor runs a grace period instead.
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: state not stored ({e}); clients will reclaim"
             )));
         }
-        if let Err(e) = sink.begin_handoff(to) {
+        // No manifest names a successor for `gen` now, and none will.
+        let serve_again = |fs: RwLockWriteGuard<Fs>| {
+            // The next try needs another generation: if it cannot store the
+            // state then, its successor must not find this one. Deleting it is
+            // not enough, since that can fail and the PUT can arrive late.
+            fs.mark_txg_dirty();
+            state.thaw_grace(&volume);
             slot.open_gate();
+            drop(fs);
+            if let Ok(key) = &key {
+                let _ = self.cfg.bucket.delete(key);
+            }
+        };
+        if let Err(e) = sink.begin_handoff(to) {
+            serve_again(fs);
             (self.events)(AgentEvent::Note(format!("hand off {vol} to {to}: {e}")));
             return;
         }
         if let Err(e) = fs.commit() {
-            let state = if sink.cancel_handoff() {
+            let outcome = if sink.cancel_handoff() {
+                serve_again(fs);
                 ""
             } else {
+                // The slot stays, so its sync thread retries the commit.
                 "; the move may already be visible: not serving, retrying"
             };
-            // After a refused cancel the sink itself still says no. The slot
-            // stays, so its sync thread retries the commit.
-            slot.open_gate();
             (self.events)(AgentEvent::Note(format!(
-                "hand off {vol} to {to}: commit failed: {e:?}{state}"
+                "hand off {vol} to {to}: commit failed: {e:?}{outcome}"
             )));
             return;
         }
@@ -733,6 +782,7 @@ impl ClusterAgent {
     fn close(&self, slot: &VolumeSlot) {
         slot.close_gate();
         self.shared.slots.remove(&slot.uuid());
+        self.forget_state(slot.uuid());
     }
 
     fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
@@ -743,82 +793,78 @@ impl ClusterAgent {
 }
 
 #[cfg(test)]
+mod moves;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use churnfs_object::keys::test_id;
 
-    #[test]
-    fn state_blob_roundtrip() {
-        let recs = vec![
-            StateLogRecord::ClientConfirmed {
-                clientid: 7,
-                verifier: [3; 8],
-                name: b"n".to_vec(),
-            },
-            StateLogRecord::Close {
-                stateid: crate::nfs4::StateId {
-                    seqid: 2,
-                    other: [9; 12],
+    const VOL: [u8; 16] = [9; 16];
+
+    fn blob(volume: [u8; 16]) -> Vec<u8> {
+        let stateid = crate::nfs4::StateId {
+            seqid: 0,
+            other: [1; 12],
+        };
+        encode_state(&VolumeState {
+            grace_due: true,
+            generations: vec![7, 8],
+            records: vec![
+                StateLogRecord::ClientConfirmed {
+                    clientid: 1,
+                    verifier: [3; 8],
+                    name: b"n".to_vec(),
                 },
-                seqid: 3,
-            },
-        ];
-        let raw = encode_state(&recs);
-        let volume = [9; 16];
-        let back = decode_state(&raw, volume).unwrap();
-        assert_eq!(format!("{back:?}"), format!("{recs:?}"));
-        assert!(decode_state(&raw[..raw.len() - 1], volume).is_err());
-        assert!(decode_state(b"nope", volume).is_err());
+                StateLogRecord::Open {
+                    clientid: 1,
+                    owner: vec![1],
+                    file: crate::slot::FileKey::live(volume, 5),
+                    modes: crate::state::Modes::of(1, 0),
+                    stateid,
+                    seqid: 1,
+                    answer: None,
+                },
+            ],
+        })
     }
 
     #[test]
-    fn a_volume_moves_without_the_opens_of_another() {
-        let sm = StateManager::new();
-        let (cid, confirm) = sm.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
-        sm.confirm(cid, confirm, 0).unwrap();
-        let open = |n, volume| {
-            let file = crate::slot::FileKey { volume, ino: 5 };
-            let o = sm.open(n, cid, b"o".to_vec(), file, 3, 0, false);
-            o.unwrap().stateid
-        };
-        let (gone, moves) = (open(1, [8; 16]), open(2, [9; 16]));
-        let gone = sm.open_downgrade(&gone, 3, 3, 0).unwrap();
-        let raw = encode_state(&state_of(&sm, [9; 16]));
-        let next = StateManager::new();
-        next.import_records(&decode_state(&raw, [9; 16]).unwrap());
-        assert!(next.find_open(&moves).is_some());
-        assert!(next.find_open(&gone).is_none() && !next.has_opens(&[8; 16]));
-        next.close(&moves, 4).unwrap();
+    fn state_blob_roundtrip() {
+        let raw = blob(VOL);
+        let back = decode_state(&raw, VOL).unwrap();
+        assert!(back.grace_due && back.generations == [7, 8] && back.records.len() == 2);
+        assert_eq!(encode_state(&back), raw);
+        let empty = encode_state(&VolumeState::default());
+        assert_eq!(empty, b"CWST\x07\0\0\0\0\0\0");
+        let back = decode_state(&empty, VOL).unwrap();
+        assert!(!back.grace_due && back.generations.is_empty() && back.records.is_empty());
     }
 
     /// The next owner then runs a grace period, as without any state.
     #[test]
-    fn state_of_another_version_or_volume_is_refused() {
-        let error = |raw: &[u8]| decode_state(raw, [9; 16]).unwrap_err().to_string();
+    fn state_that_this_build_does_not_read_is_refused() {
+        let error = |raw: &[u8]| decode_state(raw, VOL).unwrap_err().to_string();
         let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
-        let text = "open state of version 1, this build reads 5";
+        let text = "open state of version 1, this build reads 7";
         assert_eq!(error(old), text);
         assert_eq!(error(b"CWST\0\0\0\0"), text);
-        assert!(error(b"CWST\x03\0\0\0\0").contains("version 3"));
-        assert!(error(b"CWST").contains("malformed"));
-        assert!(error(b"CWST\x05\xff\xff\xff\xff").contains("malformed"));
-
-        let open = |volume| {
-            encode_state(&[StateLogRecord::Open {
-                clientid: 1,
-                owner: vec![1],
-                file: crate::slot::FileKey { volume, ino: 5 },
-                modes: crate::state::Modes::of(1, 0),
-                stateid: crate::nfs4::StateId {
-                    seqid: 0,
-                    other: [1; 12],
-                },
-                seqid: 1,
-                answer: None,
-            }])
+        assert!(error(b"CWST\x06\0\0\0\0").contains("version 6"));
+        let raw = blob(VOL);
+        for len in 0..raw.len() {
+            assert!(error(&raw[..len]).contains("malformed"), "{len} bytes");
+        }
+        let with = |at: usize, byte| {
+            let mut raw = raw.clone();
+            raw[at] = byte;
+            error(&raw)
         };
-        assert_eq!(decode_state(&open([9; 16]), [9; 16]).unwrap().len(), 1);
-        assert!(error(&open([8; 16])).contains("malformed"));
+        for (at, byte) in [(0, b'D'), (5, 2), (5, 3), (6, 1), (6, 0xff), (23, 0xff)] {
+            assert!(with(at, byte).contains("malformed"), "{byte} at {at}");
+        }
+        let longer = [&raw[..], b"\0"].concat();
+        assert!(error(&longer).contains("malformed"));
+        assert!(error(&blob([8; 16])).contains("malformed"));
     }
 
     /// The table has room for one volume. Another one that finds it full is

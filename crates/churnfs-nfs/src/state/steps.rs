@@ -282,7 +282,7 @@ impl StateManager {
             Turn::Refused => return Begun::Refused,
             // Not an answer with the ID of an open that was taken back.
             Turn::Again(answer) if !self.is_outdated(held, &answer) => {
-                client.lease_expiry = Instant::now() + self.lease();
+                client.lease.renew(self.lease());
                 drop(b);
                 // The first one may not be stored yet.
                 self.logged_so_far().wait();
@@ -354,7 +354,8 @@ impl StateManager {
         reclaim: bool,
     ) -> Result<OpenRecord, NfsError> {
         let args = [access as u8, deny as u8, reclaim as u8];
-        let args = [&file.volume[..], &file.ino.to_be_bytes(), &args].concat();
+        let (snap, ino) = (file.snap.to_be_bytes(), file.ino.to_be_bytes());
+        let args = [&file.volume[..], &snap, &ino, &args].concat();
         let request = request_id(&args);
         let who = StepOwner::Name {
             client,
@@ -366,7 +367,7 @@ impl StateManager {
                 Err(Answer::Open(o)) => o.0.id,
                 Err(answer) => panic!("{answer:?} for an OPEN"),
                 Ok(step) => {
-                    self.check_open(client, reclaim)?;
+                    self.check_open(client, &file.volume, reclaim)?;
                     let args = OpenArgs {
                         client,
                         owner: &owner,

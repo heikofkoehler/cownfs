@@ -1,6 +1,10 @@
 //! Reliability: lease races, checksum on snapshots, backup corruption.
 
+#[path = "common/image.rs"]
+mod image;
+
 use churnfs_core::engine::{Fs, ROOT_INO};
+use image::close_image;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -10,7 +14,7 @@ fn lease_concurrent_acquire() {
     let dir = std::env::temp_dir();
     let img = dir.join(format!("churnfs-lease-race-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    Fs::format(&img, 256).unwrap();
+    close_image(Fs::format(&img, 256).unwrap(), &img);
 
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut handles = vec![];
@@ -52,7 +56,7 @@ fn checksum_verified_on_snapshot_read() {
     fs.write(ino, 0, &data).unwrap();
     let snap = fs.snapshot_create(b"snap1").unwrap();
     fs.commit().unwrap();
-    drop(fs);
+    close_image(fs, &img);
 
     // Corrupt the data block.
     let mut img_data = std::fs::read(&img).unwrap();
@@ -89,7 +93,7 @@ fn backup_verify_detects_corruption() {
     let ino = fs.create(ROOT_INO, b"f", 0o644, 1000, 1000).unwrap();
     fs.write(ino, 0, &[0xEEu8; 100]).unwrap();
     fs.commit().unwrap();
-    drop(fs);
+    close_image(fs, &img);
 
     // churnfs-backup is built by the churnfs-nfs package.
     let bin = workspace_bin("churnfs-backup");

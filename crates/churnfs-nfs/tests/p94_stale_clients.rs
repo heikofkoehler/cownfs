@@ -79,7 +79,7 @@ impl Image {
         let create = |f: &&str| fs.create(ROOT_INO, f.as_bytes(), 0o666, 0, 0).unwrap();
         let files = files.iter().map(create).collect();
         fs.commit().unwrap();
-        let uuid = fs.uuid();
+        let uuid = common::close_image(fs, &img);
         Image {
             dir,
             img,
@@ -369,7 +369,7 @@ fn a_standby_that_connects_again_goes_on() {
         conn.set_nonblocking(false).unwrap();
         let mut hello = [0; 13];
         conn.read_exact(&mut hello).unwrap();
-        assert_eq!(&hello[..5], b"CWTL\x05");
+        assert_eq!(&hello[..5], b"CWTL\x07");
         assert_eq!(hello[5..], seq.to_be_bytes());
         let record = StateLogRecord::ClientConfirmed {
             clientid: seq,
@@ -377,7 +377,7 @@ fn a_standby_that_connects_again_goes_on() {
             name: seq.to_be_bytes().to_vec(),
         }
         .encode();
-        let mut out = b"\x01CWTL\x05\0\0\0".to_vec();
+        let mut out = b"\x01CWTL\x07\0\0\0".to_vec();
         out.extend(seq.to_be_bytes());
         out.extend((record.len() as u32).to_be_bytes());
         out.extend(record);
