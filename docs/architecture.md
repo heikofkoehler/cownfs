@@ -799,9 +799,11 @@ never trims; the logs then grow until one runs longer.
   crashed node keeps retrying it and may have to remount through another node.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
-- A planned move hands over opens and locks, but whether a mounted Linux client
-  follows it without an error is not guaranteed yet. A CLOSE or LOCK that is
-  already running when the move starts may be missing from what is handed over.
+- A planned move hands over opens and locks, and a mounted Linux client follows
+  it ([tried](plan-items.md#answers-of-411a) with a fake server). Two volumes of
+  one host that change places can hang that host, and how long the state that
+  was handed over lives is open ([what is left](plan-items.md#what-411a-changes)).
+  A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes
