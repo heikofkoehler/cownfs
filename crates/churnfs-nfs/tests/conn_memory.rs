@@ -145,6 +145,11 @@ fn container() -> String {
     })
 }
 
+/// The memory maps of this process, of which Linux allows only so many.
+fn maps() -> usize {
+    std::fs::read_to_string("/proc/self/maps").map_or(0, |s| s.lines().count())
+}
+
 /// `wanted`, or as many as this system has threads for.
 fn threads_for(wanted: usize) -> usize {
     #[cfg(target_os = "macos")]
@@ -190,7 +195,7 @@ fn ten_thousand_connections() {
         use_once(&srv, ino, &warm, 16);
     }
     std::thread::sleep(Duration::from_secs(2));
-    let (before, all_before) = (resident(), container());
+    let (before, all_before, maps_before) = (resident(), container(), maps());
 
     let begin = Instant::now();
     let conns = heap::connect(&srv.addr, n);
@@ -209,6 +214,10 @@ fn ten_thousand_connections() {
         container()
     );
     assert!(small && each() < 100_000, "{} bytes each", each());
+    // `connections_for_maps` counts on 4 for each, and a few for the heaps.
+    let maps = maps().saturating_sub(maps_before);
+    println!("{:.3} memory maps each", maps as f64 / n as f64);
+    assert!(maps <= 4 * n + 1000, "{maps} memory maps");
 
     // Each connection is that of another client. They register only now, so
     // that no lease ends while the others send.

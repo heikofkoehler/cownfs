@@ -54,8 +54,8 @@ mod waiting;
 pub use admin::{serve_metrics, serve_metrics_until};
 pub use commit_loop::PARKED;
 pub use conn::{
-    connections_that_fit, limit_heaps, raise_open_files, serve, serve_concurrent,
-    serve_concurrent_until, serve_listener, serve_listener_until, ConnStats,
+    connections_for_files, connections_for_maps, limit_heaps, memory_maps, raise_open_files, serve,
+    serve_concurrent, serve_concurrent_until, serve_listener, serve_listener_until, ConnStats,
     DEFAULT_MAX_CONNECTIONS,
 };
 

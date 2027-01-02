@@ -83,7 +83,7 @@ unless a flag sets them, and all work with `--cluster`:
 | WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE. One that only waits for its commit does not count |
 | [Replies that wait](#replies-that-wait), per connection | 64, or 4 MiB | The next request begins once one of them is sent |
 | Replies that wait, in all | 65,536, and 64 MiB | The request keeps its connection while it waits |
-| Connections | 20,000, or fewer if the process may not open that many files | The connection is closed at once |
+| Connections | 20,000, or fewer if the process may not have that many [files or memory maps](../README.md) | The connection is closed at once |
 | [Memory](#memory-of-a-connection) of requests of more than 16 KiB, and again of such replies | 256 MiB, of which an address gets 32 MiB | It waits for its turn. Who holds memory that somebody waits for, and neither sends nor reads 256 KiB in 5 s, loses the connection |
 | Data of READ, READDIR and READLINK in the reply to one COMPOUND | 2 MiB | The operation returns less, and `NFS4ERR_RESOURCE` once nothing is left |
 | Size of one RPC record | 8 MiB | The connection is closed |
@@ -198,6 +198,11 @@ its kernel takes. The [cache of replies](#server-churnfs-nfs) has a limit for th
 and adds nothing per connection. The buffers of the sockets are empty at rest. In use,
 Linux lets one grow to 6 MB for receiving and 4 MB for sending (`tcp_rmem`, `tcp_wmem`),
 and only `tcp_mem` bounds them, for the whole machine.
+
+On Linux a connection also takes four memory maps: the stack, a small one for signals,
+and a guard page for each. A process may have `vm.max_map_count` of them, and a thread
+that starts when there are none left aborts it. So churnfs-server reads that limit at its
+start, and serves no more connections than fit.
 
 Large requests and replies take memory from two budgets for the whole process
 ([budget.rs](../crates/churnfs-nfs/src/server/budget.rs)):

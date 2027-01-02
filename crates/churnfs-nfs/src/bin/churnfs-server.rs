@@ -387,10 +387,8 @@ fn main() {
             std::process::exit(2);
         })
     });
-    if let Some(files) = server::raise_open_files() {
-        if let Some(warning) = limits.fit(files) {
-            eprintln!("{warning}");
-        }
+    for warning in limits.fit(server::raise_open_files(), server::memory_maps()) {
+        eprintln!("{warning}");
     }
     eprintln!("{limits}");
     if cluster || churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
@@ -1018,19 +1016,38 @@ struct Limits {
 }
 
 impl Limits {
-    /// Lower the number of connections to what `files` open files allow.
-    /// Returns a warning if it is less than what was asked for.
-    fn fit(&mut self, files: u64) -> Option<String> {
+    /// Lower the number of connections to what `files` open files and `maps`
+    /// memory maps allow (None: any number). Returns a warning for each of
+    /// them that allows fewer than were asked for.
+    fn fit(&mut self, files: Option<u64>, maps: Option<u64>) -> Vec<String> {
         let wanted = self.max_connections;
-        self.max_connections = server::connections_that_fit(wanted, files);
-        (self.max_connections < wanted).then(|| {
-            format!(
-                "warning: at most {} connections instead of {wanted}: this process may open only \
-                 {files} files, and it has raised its limit as far as it may (see ulimit -Hn, or \
-                 LimitNOFILE in systemd)",
-                self.max_connections
-            )
-        })
+        let files = files.map(|n| {
+            let why = format!(
+                "this process may open only {n} files, and it has raised its limit as far as it \
+                 may (see ulimit -Hn, or LimitNOFILE in systemd)"
+            );
+            (server::connections_for_files(n), why)
+        });
+        let maps = maps.map(|n| {
+            let why = format!(
+                "this process may have only {n} memory maps, and each connection takes 4 (see \
+                 sysctl vm.max_map_count)"
+            );
+            (server::connections_for_maps(n), why)
+        });
+        let mut warnings = Vec::new();
+        for (room, why) in files.into_iter().chain(maps) {
+            if wanted > room {
+                warnings.push(format!(
+                    "warning: at most {room} connections instead of {wanted}: {why}"
+                ));
+            }
+            self.max_connections = match self.max_connections {
+                0 => room,
+                n => n.min(room),
+            };
+        }
+        warnings
     }
 
     /// Use these in `shared`. Call it before serving.
@@ -1345,8 +1362,8 @@ mod tests {
         let fit = |wanted: usize, files: u64| {
             let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
             let mut l = parse_limits(&args).unwrap();
-            let warning = l.fit(files);
-            if let Some(w) = &warning {
+            let warnings = l.fit(Some(files), None);
+            if let [w] = &warnings[..] {
                 let begin = format!(
                     "warning: at most {} connections instead of {wanted}: this process may open \
                      only {files} files, and it has raised its limit as far as it may",
@@ -1354,7 +1371,7 @@ mod tests {
                 );
                 assert!(w.starts_with(&begin), "{w}");
             }
-            (l.max_connections, warning.is_some())
+            (l.max_connections, !warnings.is_empty())
         };
         assert_eq!(fit(20_000, 1 << 20), (20_000, false));
         assert_eq!(fit(20_000, 20_256), (20_000, false));
@@ -1366,6 +1383,36 @@ mod tests {
         assert_eq!(fit(0, 1024), (768, false));
         // 0 would mean no limit.
         assert_eq!(fit(20_000, 0), (1, true));
+    }
+
+    #[test]
+    fn connections_fit_into_the_memory_maps() {
+        let fit = |wanted: usize, files: Option<u64>, maps: u64| {
+            let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
+            let mut l = parse_limits(&args).unwrap();
+            let warnings = l.fit(files, Some(maps));
+            for w in &warnings {
+                assert!(w.contains(&format!("instead of {wanted}: ")), "{w}");
+            }
+            let about_maps = |w: &String| w.contains("sysctl vm.max_map_count");
+            let maps = warnings.last().is_some_and(about_maps);
+            (l.max_connections, warnings.len(), maps)
+        };
+        // The default of Linux, and what the README names.
+        assert_eq!(fit(20_000, None, 65_530), (15_358, 1, true));
+        assert_eq!(fit(20_000, Some(1 << 20), 262_144), (20_000, 0, false));
+        assert_eq!(fit(20_000, None, 84_096), (20_000, 0, false));
+        assert_eq!(fit(20_000, None, 84_095), (19_999, 1, true));
+        // The lower limit counts, and both are named.
+        assert_eq!(fit(20_000, Some(1024), 65_530), (768, 2, true));
+        assert_eq!(fit(20_000, Some(16_256), 65_530), (15_358, 2, true));
+        assert_eq!(fit(10_000, None, 65_530), (10_000, 0, false));
+        assert_eq!(fit(0, None, 65_530), (15_358, 0, false));
+        assert_eq!(fit(20_000, None, 0), (1, 1, true));
+        assert_eq!(
+            churnfs_nfs::server::memory_maps().is_some(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

@@ -109,17 +109,37 @@ pub fn raise_open_files() -> Option<u64> {
     (l.rlim_cur != libc::RLIM_INFINITY).then_some(l.rlim_cur)
 }
 
-/// How many connections to serve if `wanted` are asked for (0: any number)
-/// and the process may have `files` open. Each connection takes one. If they
-/// ran out, the server could not reach its store any more, or answer
-/// `/healthz`.
-pub fn connections_that_fit(wanted: usize, files: u64) -> usize {
+/// How many connections fit if the process may have `files` open. Each takes
+/// one. If they ran out, the server could not reach its store any more, or
+/// answer `/healthz`.
+pub fn connections_for_files(files: u64) -> usize {
     let room = files - RESERVED_FILES.min(files / 2);
-    let room = usize::try_from(room).unwrap_or(usize::MAX).max(1);
-    match wanted {
-        0 => room,
-        n => n.min(room),
+    usize::try_from(room).unwrap_or(usize::MAX).max(1)
+}
+
+/// Memory maps of a connection on Linux: its thread has a stack and a small
+/// one for signals, and each of them a guard page.
+const MAPS_EACH: u64 = 4;
+/// Maps kept back for the heaps, large buffers, libraries and about 1,000
+/// other threads.
+const RESERVED_MAPS: u64 = 4096;
+
+/// How many memory maps this process may have. None: any number.
+pub fn memory_maps() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
     }
+    let set = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok();
+    // The default of the kernel.
+    Some(set.and_then(|n| n.trim().parse().ok()).unwrap_or(65_530))
+}
+
+/// How many connections fit into `maps` memory maps. If they ran out, the
+/// next thread could start but not get its stack for signals, and that aborts
+/// the process.
+pub fn connections_for_maps(maps: u64) -> usize {
+    let room = (maps - RESERVED_MAPS.min(maps / 2)) / MAPS_EACH;
+    usize::try_from(room).unwrap_or(usize::MAX).max(1)
 }
 
 /// The connections of a server, for its limit, the metrics and the stop.
