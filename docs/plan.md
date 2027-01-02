@@ -641,7 +641,7 @@ the volumes switched off where there are more than 4,000.
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data or with the mark of the local log (changed in the last minute). 10,000 of them take under 30 s at 80 ms per request (estimate) | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
-| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 85 KB, and up to 2 MB after a large request | 4.4, 4.20 |
+| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 65 KB on Linux after 1 MiB in each direction | 4.4, 4.20 |
 
 In the PR checks: 10,000 volumes on the in-memory store, counted threads, requests
 and bytes, in under a minute. Nightly: 250,000. On RustFS: 10,000 in 4.17, 50,000

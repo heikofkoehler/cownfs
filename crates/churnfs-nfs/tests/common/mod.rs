@@ -1129,14 +1129,19 @@ impl NfsClient {
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set read timeout");
-        Ok(NfsClient {
+        Ok(Self::over(stream))
+    }
+
+    /// Go on with a connection on which no reply is under way.
+    pub fn over(stream: TcpStream) -> Self {
+        NfsClient {
             stream,
             rr: RecordReader::new(),
             xid: NEXT_XID.fetch_add(1 << 16, Ordering::Relaxed),
             cred: Some((0, 0, vec![])),
             changes: Vec::new(),
             verifier: [0; 8],
-        })
+        }
     }
 
     /// Send the following calls as this user (the default is root).

@@ -659,6 +659,16 @@ impl<'a> Compound<'a> {
     }
 }
 
+/// The name of a client or of the owner of an open or a lock, which has at
+/// most NFS4_OPAQUE_LIMIT bytes (RFC 7531). The server keeps it, and
+/// sends that of a lock to everybody whom the lock keeps out.
+fn owner_name(r: &mut Reader) -> Result<Vec<u8>, NfsError> {
+    match r.opaque()? {
+        name if name.len() <= 1024 => Ok(name.to_vec()),
+        _ => Err(XdrError::OutOfRange.into()),
+    }
+}
+
 /// Parse an fattr4 (bitmap + attr values) into (attrnum, raw XDR value) pairs.
 pub fn parse_fattr(r: &mut Reader) -> Result<Vec<(u32, Vec<u8>)>, NfsError> {
     let mask = AttrMask::decode(r)?;
@@ -825,7 +835,7 @@ impl Op {
                 let share_access = r.u32()?;
                 let share_deny = r.u32()?;
                 let clientid = r.u64()?;
-                let owner = r.opaque()?.to_vec();
+                let owner = owner_name(r)?;
                 let opentype = r.u32()?;
                 if opentype > OPEN4_CREATE {
                     return Err(NfsError::Xdr(XdrError::Invalid("opentype")));
@@ -931,7 +941,7 @@ impl Op {
                 let v = r.opaque_fixed(8)?;
                 let mut verifier = [0u8; 8];
                 verifier.copy_from_slice(v);
-                let client_name = r.opaque()?.to_vec();
+                let client_name = owner_name(r)?;
                 // cb_client4: program + location (netid, addr)
                 let callback_prog = r.u32()?;
                 let netid = String::from_utf8_lossy(r.string()?).to_string();
@@ -982,7 +992,7 @@ impl Op {
                         let ost = StateId::decode(r)?;
                         let ls = r.u32()?;
                         let lock_clientid = r.u64()?;
-                        let owner = r.opaque()?.to_vec();
+                        let owner = owner_name(r)?;
                         (
                             os,
                             ost,
@@ -1043,7 +1053,7 @@ impl Op {
                 let verifier_bytes = r.opaque_fixed(8)?;
                 let mut verifier = [0u8; 8];
                 verifier.copy_from_slice(verifier_bytes);
-                let owner = r.opaque()?.to_vec();
+                let owner = owner_name(r)?;
                 let flags = r.u32()?;
                 // state_protect: SP4_NONE only.
                 if r.u32()? != 0 {
