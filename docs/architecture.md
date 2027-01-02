@@ -908,6 +908,8 @@ do not notice it. An open volume that is not in its grace period costs nothing f
   were registered with the same verifier, which stands for one start of the client, and
   at least one came with a move.
 - If the store does not answer while it runs, the grace period gets longer, as leases do.
+  So it does if clients are kept out of the volume meanwhile, because its owner is not
+  sure that it still has it. Who is kept out of another volume does not matter.
 
 ### Timing
 

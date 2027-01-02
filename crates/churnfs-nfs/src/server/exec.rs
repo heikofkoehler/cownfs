@@ -377,10 +377,11 @@ impl Session {
     /// because the namespace root needs no volume.
     fn gate(&mut self, compound: &Compound) -> Option<OpResult> {
         let first = compound.ops.first()?.number();
-        if self.shared.cluster.is_some() || self.shared.slots.only().is_none_or(|s| s.serving()) {
+        if self.shared.cluster.is_some() {
             return None;
         }
-        self.shared.state.health().touch();
+        let slot = self.shared.slots.only().filter(|s| !s.serving())?;
+        self.shared.state.keep_out(&slot.uuid());
         self.refused = true;
         Some(OpResult::err(first, NFS4ERR_DELAY))
     }

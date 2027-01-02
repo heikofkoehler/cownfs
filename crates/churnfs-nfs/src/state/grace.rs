@@ -75,12 +75,22 @@ impl Graces {
     fn change<R>(&self, f: impl FnOnce(&mut Table) -> R) -> R {
         let mut table = self.table.write().unwrap();
         let done = f(&mut table);
+        if table.by_volume.is_empty() {
+            // It had room for all volumes of the node if they came together.
+            table.by_volume = HashMap::new();
+        }
         self.count.store(table.by_volume.len(), Ordering::SeqCst);
         done
     }
 
     fn is_empty(&self) -> bool {
         self.count.load(Ordering::SeqCst) == 0
+    }
+
+    /// For how many volumes the table has memory.
+    #[cfg(test)]
+    pub(super) fn room(&self) -> usize {
+        self.table.read().unwrap().by_volume.capacity()
     }
 
     #[cfg(test)]
@@ -163,7 +173,8 @@ impl StateManager {
 
     /// Takes a period out if it is over, and returns what to call then. Like a
     /// lease it does not end while the store does not answer, nor for its whole
-    /// length after that: the clients could not reclaim.
+    /// length after that: the clients could not reclaim. See also
+    /// [`Self::keep_out`].
     fn end_if_due(
         &self,
         table: &mut Table,
@@ -171,7 +182,7 @@ impl StateManager {
         now: Instant,
     ) -> Option<Option<Ended>> {
         let period = table.by_volume.get_mut(volume)?;
-        let end = self.health.lease_end(period.until, now, period.length);
+        let end = self.health.grace_end(period.until, now, period.length);
         if period.frozen.is_some() {
             return None;
         }
@@ -182,6 +193,29 @@ impl StateManager {
             return None;
         }
         table.take(volume).map(|period| period.ended)
+    }
+
+    /// A client was kept out of this volume, which is not served now. It keeps
+    /// its lease, and if the volume is in its grace period, that lasts for its
+    /// whole length from now on.
+    pub fn keep_out(&self, volume: &Volume) {
+        self.health.keep_out();
+        // One that is over is not taken up again.
+        if !self.in_grace(volume) {
+            return;
+        }
+        self.graces.change(|table| {
+            let Some(period) = table.by_volume.get_mut(volume) else {
+                return;
+            };
+            // That of a frozen one is made longer when it goes on.
+            let end = Instant::now() + period.length;
+            if period.frozen.is_none() && end > period.until {
+                table.by_end.remove(&(period.until, *volume));
+                table.by_end.insert((end, *volume));
+                period.until = end;
+            }
+        });
     }
 
     /// May a client get this now?

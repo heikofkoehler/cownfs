@@ -706,6 +706,12 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 
 From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
 
+The same happens to more clients once the process goes on after a move: node A hands a volume to B, B crashes, and A takes it back. Every state ID that A itself has issued for the volume then gets `EXPIRED` in the grace period, also on a new connection, and RENEW is answered with OK while the lease at A lives. So nobody reclaims, and all locks of the volume are lost although nobody else can have them. That is safe, but with two or three nodes it is the usual way back. A possible repair: while a volume is in a grace period that began with a crash, answer `STALE_STATEID` for state IDs of its earlier time here (`missing_state`), unless the client is known on this connection.
+
+A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
+
+Not repaired, and older than 4.10: a single server on `s3://` with `--state-wal` replays its file also if another node had the volume meanwhile, and may have given the locks to others. Tie the file to the epoch of the volume, or refuse the option for a volume in a bucket, as `--cluster` does.
+
 ### 4.14 Losing or moving one volume does not end the process (M)
 
 One bad volume must not take the others down.

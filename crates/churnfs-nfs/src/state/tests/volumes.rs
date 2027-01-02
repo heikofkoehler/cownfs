@@ -193,6 +193,42 @@ fn a_grace_period_is_longer_after_an_outage() {
     }
 }
 
+/// Clients that ask for a volume whose gate is closed keep their leases. Only
+/// the grace period of that volume gets longer: with one move after the other,
+/// those of the others would never end.
+#[test]
+fn a_closed_gate_holds_up_no_other_volume() {
+    let sm = StateManager::new();
+    let soon = Duration::from_secs(600);
+    let begin = |volume| {
+        sm.begin_grace(volume, LONG, false, None);
+        sm.set_grace_end(volume, Instant::now() + soon);
+    };
+    begin(&VOL);
+    begin(&OTHER);
+    let whole = Instant::now() + LONG;
+    sm.keep_out(&VOL);
+    // That of OTHER comes first and is the earlier one still.
+    assert!(sm.next_grace_end().unwrap() < whole);
+    sm.set_grace_end(&OTHER, Instant::now());
+    sm.end_grace_periods();
+    assert!(!sm.in_grace(&OTHER) && sm.in_grace(&VOL));
+    assert!(sm.next_grace_end().unwrap() >= whole);
+    let now = Instant::now();
+    assert!(sm.health().lease_end(now, now, LONG) >= whole);
+    // In a move it has no end, and gets one when it goes on.
+    begin(&VOL);
+    assert!(sm.freeze_grace(&VOL));
+    sm.keep_out(&VOL);
+    assert!(sm.next_grace_end().is_none());
+    sm.thaw_grace(&VOL);
+    assert!(sm.next_grace_end().unwrap() < whole);
+    // One that is over stays over.
+    sm.set_grace_end(&VOL, Instant::now());
+    sm.keep_out(&VOL);
+    assert!(!sm.in_grace(&VOL));
+}
+
 #[test]
 fn what_follows_a_grace_period_runs_once() {
     let sm = StateManager::new();
@@ -276,6 +312,7 @@ fn the_end_of_grace_periods_costs_what_ends() {
     assert_eq!(looked(), 250_000 - 7);
     assert_eq!(looked(), 0);
     assert!(sm.next_grace_end().is_none());
+    assert_eq!(sm.graces.room(), 0);
 }
 
 /// Clients without anything in the volume do not move, nor an open that its
