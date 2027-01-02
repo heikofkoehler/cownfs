@@ -14,8 +14,12 @@
 #   run-client.sh ledger <tag> <secs>  write numbered records, each fsynced,
 #                                  for <secs> or until the server is gone;
 #                                  every acknowledged record goes to
-#                                  /ledger/<tag> (a volume shared by runs)
+#                                  /ledger/<tag> (a volume shared by runs),
+#                                  and the time to /ledger/<tag>.at; it ends
+#                                  early if there is a file /ledger/<tag>.end
 #   run-client.sh ledger-verify <tag>  every acknowledged record is present
+#   run-client.sh ledger-tail <tag>    only the last ones are missing, of at
+#                                  most 10 s
 #   run-client.sh probe-stale <tag>    a server that may be stale or gone must
 #                                  not answer without xclient/<tag> (written
 #                                  on the new owner): errors are fine
@@ -38,6 +42,7 @@
 #                                  on exit. See e2e/client-shell.sh.
 #
 # Env: CHURNFS_SERVER (default churnfs), CHURNFS_PORT (2049), MOUNT_OPTS (extra),
+# LEDGER_TRIES: so many failures in a row end `ledger` (3),
 # CHURNFS_SUBDIR: work under this directory of the mount (a junction of a
 # cluster namespace, possibly served by another node: a referral).
 set -uo pipefail
@@ -246,21 +251,22 @@ grace() {
 ledger() {
   local tag=$1 secs=$2 D="$BASE/ledger/$1" L="/ledger/$1" n=0 fails=0
   mkdir -p "$D" || { log "mkdir failed"; exit 1; }
-  : > "$L"
+  rm -f "$L.end"; : > "$L"; : > "$L.at"
+  acknowledged() { echo "$*" >> "$L"; date +%s%3N >> "$L.at"; }
   local end=$((SECONDS + secs))
-  while (( SECONDS < end )); do
+  while (( SECONDS < end )) && [[ ! -e "$L.end" ]]; do
     n=$((n + 1))
     local body; body="$tag $n $(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     if timeout -k 2 15 dd of="$D/rec-$n" conv=fsync status=none <<<"$body" 2>/dev/null; then
-      echo "$n $(sha256sum <<<"$body" | cut -d' ' -f1)" >> "$L"
+      acknowledged "$n $(sha256sum <<<"$body" | cut -d' ' -f1)"
       fails=0
       timeout -k 2 15 bash -c 'touch "$1/old-$2" && mv "$1/old-$2" "$1/new-$2"' - "$D" "$n" 2>/dev/null \
-        && echo "$n renamed" >> "$L"
+        && acknowledged "$n renamed"
       timeout -k 2 15 bash -c 'touch "$1/gone-$2" && rm "$1/gone-$2"' - "$D" "$n" 2>/dev/null \
-        && echo "$n deleted" >> "$L"
+        && acknowledged "$n deleted"
     else
       fails=$((fails + 1))
-      (( fails >= 3 )) && break   # the server is gone
+      (( fails >= ${LEDGER_TRIES:-3} )) && break   # the server is gone
     fi
   done
   log "ledger $tag: $(wc -l < "$L") changes acknowledged, $n rounds"
@@ -268,18 +274,42 @@ ledger() {
   [[ -s "$L" ]]; exit $?
 }
 
+kept() {  # kept <directory> <n> <what the ledger says>
+  case "$3" in
+    renamed) [[ -e "$1/new-$2" && ! -e "$1/old-$2" ]] ;;
+    deleted) [[ -d "$1" && ! -e "$1/gone-$2" ]] ;;
+    *) [[ "$(sha256sum < "$1/rec-$2" 2>/dev/null | cut -d' ' -f1)" == "$3" ]] ;;
+  esac
+}
+
 ledger_verify() {
   local tag=$1 D="$BASE/ledger/$1" L="/ledger/$1" bad=0 n=0
   [[ -s "$L" ]] || { fail "ledger $tag is empty"; finish; }
   while read -r i sum; do
     n=$((n + 1))
-    case "$sum" in
-      renamed) [[ -e "$D/new-$i" && ! -e "$D/old-$i" ]] ;;
-      deleted) [[ -d "$D" && ! -e "$D/gone-$i" ]] ;;
-      *) [[ "$(sha256sum < "$D/rec-$i" 2>/dev/null | cut -d' ' -f1)" == "$sum" ]] ;;
-    esac || { bad=$((bad + 1)); log "record $i lost: $sum"; }
+    kept "$D" "$i" "$sum" || { bad=$((bad + 1)); log "record $i lost: $sum"; }
   done < "$L"
   check "all $n acknowledged changes of ledger $tag present ($bad lost)" test "$bad" -eq 0
+}
+
+# What a takeover without the log of the owner may lose: of the changes that were
+# acknowledged one after the other, only the last ones are missing, and the first of
+# these was acknowledged at most 10 s before the last one (and 1 s for its reply).
+ledger_tail() {
+  local tag=$1 D="$BASE/ledger/$1" L="/ledger/$1" n=0 lost=0 holes=0 first="" last="" took=0
+  [[ -s "$L" ]] || { fail "ledger $tag is empty"; finish; }
+  while read -r i sum at; do
+    n=$((n + 1)); last=$at
+    if ! kept "$D" "$i" "$sum"; then
+      lost=$((lost + 1)); first=${first:-$at}
+    elif [[ -n "$first" && "$sum" != deleted ]]; then   # one that never came is gone too
+      holes=$((holes + 1)); log "change $i is there, but not an earlier one: $sum"
+    fi
+  done < <(paste -d' ' "$L" "$L.at")
+  [[ -z "$first" ]] || took=$((last - first))
+  log "ledger $tag: $lost of $n acknowledged changes are missing, of $took ms"
+  check "no change is there without all earlier ones" test "$holes" -eq 0
+  check "what is missing was acknowledged within 10 s" test "$took" -le 11000
 }
 
 # The namespace root lists exactly the given junctions, and each is the
@@ -529,6 +559,7 @@ case "${1:-smoke}" in
   grace)  grace "${2:?tag}" ;;
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
+  ledger-tail) ledger_tail "${2:?tag}" ;;
   users)  users ;;
   nconnect) nconnect ;;
   exports) case "${2:-}" in
