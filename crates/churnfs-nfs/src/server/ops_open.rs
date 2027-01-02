@@ -1,4 +1,5 @@
-//! Open state and locks: OPEN, CLOSE, OPEN_DOWNGRADE, LOCK and LOCKU.
+//! Open state and locks: OPEN, CLOSE, OPEN_DOWNGRADE, LOCK, LOCKT, LOCKU and
+//! RELEASE_LOCKOWNER.
 
 use std::sync::Arc;
 
@@ -6,11 +7,11 @@ use churnfs_core::engine::{check_new_size, Fs, SetAttrs, FTYPE_DIR, FTYPE_FILE};
 
 use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
-    base_lock_type, AttrMask, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
+    base_lock_type, AttrMask, LockDenied, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
     FATTR4_TIME_ACCESS, FATTR4_TIME_MODIFY, GUARDED4, NFS4ERR_ACCESS, NFS4ERR_DENIED,
     NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP,
     NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE_STATEID, OPEN4_CREATE, OP_CLOSE, OP_LOCK,
-    OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
+    OP_LOCKT, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE, OP_RELEASE_LOCKOWNER,
 };
 use crate::perm;
 use crate::slot::FileKey;
@@ -515,15 +516,7 @@ impl Session {
         };
         match self.shared.state.lock(step, args) {
             Ok(stateid) => Self::encode_lock_response(&stateid),
-            Err(NfsError::LockDenied(d)) => {
-                let mut w = Writer::new();
-                d.encode(&mut w);
-                OpResult {
-                    opnum: OP_LOCK,
-                    status: NFS4ERR_DENIED,
-                    body: w.into_bytes(),
-                }
-            }
+            Err(NfsError::LockDenied(denied)) => Self::denied(OP_LOCK, &denied),
             Err(NfsError::Status(s)) => {
                 let named = if new_lock_owner {
                     open_stateid
@@ -533,6 +526,61 @@ impl Session {
                 OpResult::err(OP_LOCK, self.state_error(s, named))
             }
             Err(_) => OpResult::err(OP_LOCK, NFS4ERR_SERVERFAULT),
+        }
+    }
+
+    /// The result of a LOCK or LOCKT that this lock is in the way of.
+    fn denied(opnum: u32, lock: &LockDenied) -> OpResult {
+        let mut w = Writer::new();
+        lock.encode(&mut w);
+        OpResult {
+            opnum,
+            status: NFS4ERR_DENIED,
+            body: w.into_bytes(),
+        }
+    }
+
+    /// Needs no open, so the type of the file is checked here, and its mode does not
+    /// count: a program may ask for a file that it can no longer open. Nobody has a
+    /// lock on a file in a snapshot.
+    pub(super) fn op_lockt(
+        &self,
+        locktype: u32,
+        offset: u64,
+        length: u64,
+        clientid: u64,
+        owner: &[u8],
+    ) -> OpResult {
+        let fh = match self.current(OP_LOCKT) {
+            Ok(fh) => fh,
+            Err(r) => return r,
+        };
+        let file = self.look(|fs| match Self::inode_of(fs, fh)?.ftype {
+            FTYPE_FILE => self.state_key(fh),
+            FTYPE_DIR => Err(NFS4ERR_ISDIR),
+            _ => Err(NFS4ERR_INVAL),
+        });
+        let file = match file {
+            Ok(file) => file,
+            Err(st) => return OpResult::err(OP_LOCKT, st),
+        };
+        let Some(locktype) = base_lock_type(locktype) else {
+            return OpResult::err(OP_LOCKT, NFS4ERR_INVAL);
+        };
+        let state = &self.shared.state;
+        match state.test_lock(clientid, owner, file, locktype, offset, length) {
+            Ok(()) => OpResult::ok(OP_LOCKT, Vec::new()),
+            Err(NfsError::LockDenied(denied)) => Self::denied(OP_LOCKT, &denied),
+            Err(NfsError::Status(s)) => OpResult::err(OP_LOCKT, s),
+            Err(_) => OpResult::err(OP_LOCKT, NFS4ERR_SERVERFAULT),
+        }
+    }
+
+    pub(super) fn op_release_lockowner(&self, clientid: u64, owner: &[u8]) -> OpResult {
+        match self.shared.state.release_owner(clientid, owner) {
+            Ok(()) => OpResult::ok(OP_RELEASE_LOCKOWNER, Vec::new()),
+            Err(NfsError::Status(s)) => OpResult::err(OP_RELEASE_LOCKOWNER, s),
+            Err(_) => OpResult::err(OP_RELEASE_LOCKOWNER, NFS4ERR_SERVERFAULT),
         }
     }
 

@@ -14,6 +14,7 @@ use std::time::Duration;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::STEPS;
 use churnfs_object::keys::test_id;
+use churnfs_object::segment::{encode_index, encode_segment};
 use churnfs_object::segtable::{Location, ObjectName};
 use churnfs_object::{
     create_volume, open_replica, open_volume, open_volume_read_only, Bucket, BucketOp, Fault,
@@ -119,7 +120,8 @@ fn sparse_segments_are_compacted_on_each_store() {
             sum += len as usize;
         }
         let pack = bucket().get(&now.moved()[0].1).unwrap().unwrap();
-        assert_eq!(pack.len(), sum);
+        // And the index.
+        assert_eq!(pack.len(), sum + 12 * n + 32);
         let (ino, data) = &files[1];
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
@@ -355,17 +357,18 @@ fn read_all(fs: &Fs) -> BTreeMap<String, Vec<u8>> {
     names.iter().filter_map(read).collect()
 }
 
-/// A volume with three sparse segments, one of which is in the pack of a
-/// commit, and nothing else to do.
+/// A volume with three sparse segments and nothing else to do. That of `a`
+/// has an object of its own, the others are in packs of commits.
 fn three_sparse(bucket: Arc<dyn Bucket>) -> (Fs, Arc<ObjectVolume>) {
     let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", SIZE).unwrap();
     sink.wait_gc();
     sink.set_gc_policy(GcPolicy::eager());
-    for (i, name) in ["a", "b"].into_iter().enumerate() {
-        write(&mut fs, name, 90, 1 + i as u8);
-        fs.commit().unwrap();
-    }
-    // Two short segments of one commit.
+    // Too much for the segment of the tree nodes to fit beside it.
+    write(&mut fs, "a", 510, 1);
+    fs.commit().unwrap();
+    write(&mut fs, "b", 90, 2);
+    fs.commit().unwrap();
+    // More short segments in one commit.
     write(&mut fs, "c", 40, 3);
     fs.debug_close_segment();
     write(&mut fs, "d", 30, 4);
@@ -380,6 +383,12 @@ fn three_sparse(bucket: Arc<dyn Bucket>) -> (Fs, Arc<ObjectVolume>) {
     (fs, sink)
 }
 
+/// The segment of the last block of a file.
+fn segment_of(fs: &Fs, name: &str) -> u64 {
+    let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap();
+    fs.debug_extent_blocks(ino).unwrap().last().unwrap() / 512
+}
+
 /// Where the compaction can move a segment out of: one in a pack leaves the
 /// others behind, and the pack goes when the last one left.
 #[test]
@@ -388,10 +397,8 @@ fn a_sparse_segment_leaves_its_pack() {
     let (mut fs, sink) = three_sparse(store.clone());
     let files = read_all(&fs);
     let pack_of = |name: &str, fs: &Fs| -> Option<ObjectName> {
-        let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap();
-        let block = *fs.debug_extent_blocks(ino).unwrap().last().unwrap();
         let t = table(store.as_ref(), "r", &sink);
-        match t.segments[&(block / 512)].at {
+        match t.segments[&segment_of(fs, name)].at {
             Location::Pack { name, .. } => Some(name),
             _ => None,
         }
@@ -464,6 +471,7 @@ fn changes_while_a_pack_is_made() {
     {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let (mut fs, sink) = three_sparse(store.clone());
+        let old_a = segment_of(&fs, "a");
         // What the old generation needs must stay for the late pass.
         let keep = |compact_live_percent| GcPolicy {
             min_delay: Duration::from_secs(3600),
@@ -485,7 +493,7 @@ fn changes_while_a_pack_is_made() {
         let expect = match i {
             // The segments of the files died, or that of the old `a`.
             1 => now.moved().len() < 3,
-            3 => now.moved().len() == 2,
+            3 => now.moved().len() >= 2 && now.moved().iter().all(|m| m.0 != old_a),
             _ => now.moved().len() >= 3,
         };
         assert!(expect, "case {i}: {:?}", now.moved());
@@ -651,8 +659,7 @@ fn a_damaged_object_is_left_alone() {
     for gone in [false, true] {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let (mut fs, sink) = three_sparse(store.clone());
-        let (ino, _) = fs.lookup(ROOT_INO, b"a").unwrap().unwrap();
-        let segno = fs.debug_extent_blocks(ino).unwrap().last().unwrap() / 512;
+        let segno = segment_of(&fs, "a");
         let key = VolumeKeys::new("r", test_id("v"))
             .unwrap()
             .segment(1, segno);
@@ -683,16 +690,96 @@ fn a_damaged_object_is_left_alone() {
     }
 }
 
-/// An orphan that is no pack at all says nothing, so it stays for fsck.
+/// Only the index says what is in a pack. One without it stays, others are
+/// moved all the same, and nothing that can be read is lost.
+#[test]
+fn a_pack_with_a_damaged_index_is_left_alone_on_each_store() {
+    let compact_step = STEPS.iter().position(|s| *s == "compact").unwrap();
+    on_each_store("compact-index", |bucket, base| {
+        for cut in [false, true] {
+            let (store, root) = (bucket(), &format!("{base}/{cut}"));
+            let (mut fs, sink) =
+                create_volume(store.clone(), root, test_id("v"), "n1", SIZE).unwrap();
+            sink.wait_gc();
+            sink.set_gc_policy(GcPolicy::eager());
+            // Two packs, and then one segment of each in use.
+            for names in [["a", "b", "c"], ["d", "late", "other"]] {
+                for name in names {
+                    write(&mut fs, name, 8, 1);
+                    fs.debug_close_segment();
+                }
+                fs.commit().unwrap();
+            }
+            let packs = (store.list_after(
+                &VolumeKeys::new(root, test_id("v")).unwrap().pack_root(),
+                None,
+            ))
+            .unwrap();
+            assert_eq!(packs.len(), 2);
+            for name in ["a", "b", "d", "late"] {
+                write(&mut fs, name, 8, 2);
+            }
+            settle(&mut fs, &sink);
+            let files = read_all(&fs);
+            let good = store.get(&packs[0]).unwrap().unwrap();
+            let mut bad = good.clone();
+            match cut {
+                true => bad.truncate(good.len() - 40),
+                false => bad[good.len() - 40] ^= 1,
+            }
+            store.put(&packs[0], bad.clone()).unwrap();
+
+            // First the sparse segments leave the packs, then the last ones.
+            let passes = |fs: &mut Fs| {
+                for _ in 0..2 {
+                    sink.set_gc_policy(compacting());
+                    compact(store.clone(), root, &sink);
+                    sink.set_gc_policy(GcPolicy::eager());
+                    settle(fs, &sink);
+                }
+            };
+            passes(&mut fs);
+            // Once for each pass that has something new to look at.
+            assert_eq!(sink.stats().gc_errors[compact_step], 2);
+            assert!(store.get(&packs[0]).unwrap() == Some(bad));
+            assert_eq!(store.get(&packs[1]).unwrap(), None);
+            sink.device().set_cache_segments(0);
+            assert!(read_all(&fs) == files);
+            fs.check().unwrap();
+
+            // A later pass moves it, if it can.
+            store.put(&packs[0], good).unwrap();
+            write(&mut fs, "gone", 1, 1);
+            settle(&mut fs, &sink);
+            passes(&mut fs);
+            assert_eq!(store.get(&packs[0]).unwrap(), None);
+            assert!(read_all(&fs).len() == files.len() + 1);
+            assert_clean(store.clone(), root, "v", &sink);
+        }
+    });
+}
+
+/// An orphan whose index cannot be read says nothing, so it stays for fsck.
 #[test]
 fn a_pack_that_cannot_be_read_is_left_for_fsck() {
+    let segment = encode_segment(1 << 30, 1, &[5; B]);
+    let index = encode_index(1, [(1 << 30, segment.len() as u32)].into_iter());
+    let mut damaged = [segment, index].concat();
+    let at = damaged.len() - 33;
+    damaged[at] ^= 1;
+    for object in [vec![7; 100], damaged] {
+        an_unreadable_orphan_stays(object);
+    }
+}
+
+fn an_unreadable_orphan_stays(object: Vec<u8>) {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (fs, sink) = three_sparse(store.clone());
     let m = sink.last_manifest();
     let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let (epoch, gen, n) = (m.epoch as u32, m.generation, ObjectName::COMPACTION + 9);
     let key = keys.pack(&ObjectName { epoch, gen, n });
-    store.put_create(&key, vec![7; 100]).unwrap();
+    store.put_create(&key, object).unwrap();
     drop((fs, sink));
     let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.wait_gc();

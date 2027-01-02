@@ -44,11 +44,11 @@ pub(super) fn sample_record(volume: u8, epoch: u64, seq: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A log with three segments, and the place of its last frame but one. Volume 1
+/// A log with three segments, and what a beat says after each of its frames. Volume 1
 /// has an earlier epoch, volume 2 a commit in between, volume 3 nothing that
 /// is still needed.
-pub(super) fn sample() -> &'static (Copy, Place, Place) {
-    static SAMPLE: OnceLock<(Copy, Place, Place)> = OnceLock::new();
+pub(super) fn sample() -> &'static (Copy, Vec<LastBeat>) {
+    static SAMPLE: OnceLock<(Copy, Vec<LastBeat>)> = OnceLock::new();
     SAMPLE.get_or_init(|| {
         let disk = SimDisk::new(1);
         let ids = Ids {
@@ -57,19 +57,16 @@ pub(super) fn sample() -> &'static (Copy, Place, Place) {
             past: vec![PAST_ID],
         };
         disk.set_content(ID, Some(ids.encode()));
-        let dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
-        let beat = LastBeat {
-            log: SAMPLE_ID,
-            synced: Place::default(),
-            crc: 0,
-        };
-        let (mut writer, _) = recover::recover(dir, Some(beat), Arc::new(Silent)).unwrap();
+        let mut dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
+        // It keeps its ID.
+        dir.fresh = true;
+        let (mut writer, _) = recover::recover(dir, None, Arc::new(Silent)).unwrap();
         writer.prepare();
         let log = LocalLog {
             core: writer.core.clone(),
             thread: Default::default(),
         };
-        let (mut before, mut end) = (Place::default(), Place::default());
+        let mut beats = Vec::new();
         for round in 1..=ROUNDS {
             for volume in 1..=3u8 {
                 let (epoch, seq) = if volume == 1 && round > 4 {
@@ -84,14 +81,15 @@ pub(super) fn sample() -> &'static (Copy, Place, Place) {
                 assert_eq!(log.want(id, epoch, seq), None);
             }
             while writer.step() {}
-            (before, end) = (end, log.synced());
+            beats.push(log.end_for_test());
             if round == 5 {
                 log.committed([2; 16], 1, 3);
             }
             log.committed([3; 16], 1, round);
         }
+        let end = log.synced();
         assert!(end.segno == 3 && end.pos == 3 * ALIGN as u32, "{end:?}");
-        (disk.copy(), before, end)
+        (disk.copy(), beats)
     })
 }
 
@@ -199,12 +197,8 @@ pub fn fuzz(data: &[u8]) {
         Err(OpenError::OtherVersion { .. }) => return,
         Err(e) => panic!("{e}"),
     };
-    let last = LastBeat {
-        log: SAMPLE_ID,
-        synced: Place::default(),
-        crc: 0,
-    };
-    let (mut writer, found) = match recover::recover(dir, Some(last), Arc::new(Silent)) {
+    let last = sample().1.last().copied();
+    let (mut writer, found) = match recover::recover(dir, last, Arc::new(Silent)) {
         Ok(r) => r,
         Err(e) => panic!("{e}"),
     };

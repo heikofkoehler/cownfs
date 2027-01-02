@@ -190,8 +190,8 @@ fn stress(cached_segments: usize) {
                         let (ino, file) = w.files.iter().nth(pick % w.files.len()).unwrap();
                         let got = w.fs.read(*ino, pos, n * BLOCK)?;
                         assert!(got == expected(*ino, file, at..at + n), "file {ino}");
-                        let listed = w.fs.readdir_paged(ROOT_INO, None, 100)?.0;
-                        let mut inos: Vec<u64> = listed.iter().map(|e| e.1).collect();
+                        let listed = w.fs.readdir_paged(ROOT_INO, 0, 100)?.0;
+                        let mut inos: Vec<u64> = listed.iter().map(|e| e.ino).collect();
                         inos.sort_unstable();
                         assert!(inos.iter().eq(w.files.keys()), "{inos:?}");
                         Ok(())

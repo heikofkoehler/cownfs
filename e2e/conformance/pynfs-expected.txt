@@ -1,22 +1,6 @@
 # pynfs: the tests that fail, and why. Form: see compare.py. The names are the
 # codes of its tests; run "testserver.py --showcodes" for the full list.
-# at least 410
-
-# Locks
-LOCK1 both 4.8 no LOCKT
-LKT1 both 4.8 no LOCKT
-LKT2a both 4.8 no LOCKT
-LKT2d both 4.8 no LOCKT
-LKT3 both 4.8 no LOCKT
-LKT4 both 4.8 no LOCKT
-LKT6 both 4.8 no LOCKT
-LKT7 both 4.8 no LOCKT
-LKT8 both 4.8 no LOCKT
-LKT9 both 4.8 no LOCKT
-LKTOVER both 4.8 no LOCKT
-RLOWN1 both 4.8 no RELEASE_LOCKOWNER
-RLOWN2 both 4.8 no RELEASE_LOCKOWNER
-RLOWN3 both 4.8 no RELEASE_LOCKOWNER
+# at least 417
 
 # State IDs
 RD10 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode

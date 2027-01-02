@@ -486,7 +486,7 @@ impl ClusterView {
     }
 
     /// Has this node read the junctions? One that has just started has not.
-    fn is_known(&self) -> bool {
+    pub(super) fn is_known(&self) -> bool {
         self.known.load(Ordering::Acquire)
     }
 
@@ -505,7 +505,7 @@ impl ClusterView {
 
     /// Is there a volume with this uuid, in the table of junctions or not?
     /// None: not known now, ask again.
-    fn exists(&self, uuid: &[u8; 16]) -> Option<bool> {
+    pub(super) fn exists(&self, uuid: &[u8; 16]) -> Option<bool> {
         if self.by_uuid(uuid).is_some() {
             return Some(true);
         }
@@ -527,6 +527,15 @@ impl ClusterView {
     fn locate_again(&self, j: &Junction) -> Option<String> {
         let owners = self.owners.as_ref()?;
         owners.locate(j.uuid, is_listed(j), owners.fresh * 2)
+    }
+
+    /// The address of the node that serves the volume `uuid`, for a call from node
+    /// to node. By an answer of the store that is not older than `max_age`, if
+    /// that is given.
+    pub(super) fn served_at(&self, uuid: &[u8; 16], max_age: Option<Duration>) -> Option<String> {
+        let owners = self.owners.as_ref()?;
+        let listed = self.by_uuid(uuid).is_some();
+        owners.locate(VolumeId(*uuid), listed, max_age.unwrap_or(owners.fresh))
     }
 
     /// The same for a listing: only what is remembered.
@@ -676,6 +685,7 @@ impl Session {
             Op::SetClientId { .. }
             | Op::SetClientIdConfirm { .. }
             | Op::Renew { .. }
+            | Op::ReleaseLockOwner { .. }
             | Op::Illegal
             | Op::Bad { .. }
             | Op::ExchangeId { .. }
@@ -792,7 +802,7 @@ impl Session {
             Op::Read { .. } | Op::Write { .. } | Op::Commit { .. } => {
                 OpResult::err(opnum, NFS4ERR_ISDIR)
             }
-            Op::Open { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
+            Op::Open { .. } | Op::LockT { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
             Op::ReadLink => OpResult::err(opnum, NFS4ERR_INVAL),
             // The namespace changes only through the namespace log.
             Op::Create { .. }

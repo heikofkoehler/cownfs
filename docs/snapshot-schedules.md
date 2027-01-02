@@ -96,7 +96,7 @@ Name = {tier}-YYYYMMDD-HHMMSS
 
 The scheduler operates under strict namespace isolation:
 - **Managed snapshots:** The scheduler will only evaluate or prune snapshots that begin with `{tier}-` (e.g. `hourly-`, `daily-`).
-- **User snapshots:** Any snapshots created manually via the CLI (`churnfs-snapshot create /data/churn.img pre-upgrade-backup`) **are never deleted or modified** by the automated scheduler, even if retention limits for scheduled tiers are exceeded.
+- **User snapshots:** Any snapshots created manually via the CLI (`churnfs-snapshot create /data/churn.img pre-upgrade-backup`) or [a call](../README.md#snapshots-of-a-served-volume) **are never deleted or modified** by the automated scheduler, even if retention limits for scheduled tiers are exceeded.
 
 ---
 
@@ -112,7 +112,7 @@ flowchart TD
     
     subgraph TierEval["For Each Tier (e.g., hourly, daily, weekly)"]
         Filter["Filter snapshots matching '{tier}-'"] --> CheckDue{"Newest snapshot\n>= interval_secs old?"}
-        CheckDue -- Yes --> Create["fs.snapshot_create('{tier}-YYYYMMDD-HHMMSS')\nEmit SchedEvent::Created"]
+        CheckDue -- Yes --> Create["fs.snapshot_make('{tier}-YYYYMMDD-HHMMSS')\nEmit SchedEvent::Created"]
         CheckDue -- No --> PruneCheck
         Create --> PruneCheck{"Total tier snapshots > keep?"}
         PruneCheck -- Yes --> Prune["fs.snapshot_delete(oldest_id)\nEmit SchedEvent::Pruned"]
@@ -133,7 +133,7 @@ flowchart TD
 1. **Periodic Tick:** Every 60 seconds, the scheduler thread wakes up and takes the write lock of the filesystem, so that no request comes in between. The first tick is one minute after the start of the server; a policy without any snapshots yet makes one for each tier then.
 2. **Due Check:** For each configured tier, the scheduler locates the newest snapshot carrying the tier's prefix. If no snapshot exists or the elapsed time since the newest timestamp is at least `interval_secs`, a snapshot is created.
 3. **Collision Handling:** If a snapshot with the exact target timestamp name already exists, the creation is skipped (`SchedEvent::SkippedCollision`).
-4. **Pruning:** Snapshots for each tier are sorted by timestamp and ID. Any snapshot exceeding the configured `keep` count is pruned using `fs.snapshot_delete()`. Unparseable tier-prefixed names sort as oldest and rotate out first.
+4. **Pruning:** Snapshots for each tier are sorted by timestamp and ID. Any snapshot exceeding the configured `keep` count is pruned using `fs.snapshot_delete()`. Unparseable tier-prefixed names sort as oldest and rotate out first. A snapshot with forks (planned) stays, counts among those of its tier, and no newer one is deleted in its place.
 5. **Atomic Commit:** If any snapshot was created or deleted, the scheduler asks the background thread for a commit, as a client that syncs does, and lets go of the lock. One commit stores all changes of the pass. Requests go on meanwhile; of an image file only reads do. Blocks that only a deleted snapshot used can be used again after two commits (see [garbage-collection.md](garbage-collection.md)).
 
 ---
@@ -184,7 +184,7 @@ Snapshots viewed over NFS are strictly read-only. The server refuses every chang
 
 ## 6. Manual Snapshot Management (`churnfs-snapshot`)
 
-For administration or scripts, the `churnfs-snapshot` binary works on an image directly. Stop the server first: only one program can have an image open for writing. It does not work on object volumes (`s3://`). A name can be up to 64 bytes long.
+For administration or scripts, the `churnfs-snapshot` binary works on an image directly. Stop the server first: only one program can have an image open for writing. For a volume on object storage it [asks the server](../README.md#snapshots-of-a-served-volume) instead (`--admin`). A name can be up to 64 bytes long.
 
 ### 6.1 Create
 ```sh
@@ -221,4 +221,4 @@ ID      Name
 1. **Space Monitoring:** A new snapshot takes almost no space, but data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space on the status page (`curl http://localhost:3049/status | grep churnfs_free_blocks`).
 2. **Replication Integration:** Snapshot schedules work hand-in-hand with `churnfs-replicate`. `churnfs-replicate` sends the blocks that changed since the last transfer to another image, the snapshots included.
 3. **Read-Only Server Replicas:** If running `churnfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
-4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there.
+4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there. Until then, run `churnfs-snapshot create --admin` from cron.

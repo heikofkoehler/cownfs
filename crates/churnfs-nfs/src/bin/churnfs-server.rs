@@ -9,7 +9,8 @@
 //! is fenced). Two processes must not run under one node id on one root:
 //! the second does not start, and after a crash the next one waits as long
 //! as for another owner. `--force-takeover` skips the wait for the owner
-//! of the volume, but not that one.
+//! of the volume, but not that one. `--accept-log-loss` gives up changes that
+//! are only in a local log that is gone.
 use std::env;
 
 use churnfs_core::engine::Fs;
@@ -22,6 +23,7 @@ use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
 /// flag added later stays refused until it is wired into `run_cluster` and
 /// listed here.
 const CLUSTER_FLAGS: &[&str] = &[
+    "--accept-log-loss",
     "--cluster",
     "--node-id",
     "--server-id",
@@ -45,6 +47,7 @@ const CLUSTER_FLAGS: &[&str] = &[
 ];
 
 const SWITCHES: &[&str] = &[
+    "--accept-log-loss",
     "--cluster",
     "--force-takeover",
     "--promote-on-primary-loss",
@@ -85,12 +88,13 @@ const VALUED: &[&str] = &[
 ];
 
 /// Of these every value counts.
-const REPEATED: &[&str] = &["--export", "--quota"];
+const REPEATED: &[&str] = &["--accept-log-loss", "--export", "--quota"];
 
-const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--accept-log-loss[=<volume|uuid>]]... [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
 limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
 --metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
---segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
+--segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)
+--accept-log-loss: open volumes although changes that clients were told of are only in a local log that is gone, and lose those; for this start, and all volumes or the named ones";
 
 fn main() {
     server::limit_heaps();
@@ -226,6 +230,10 @@ fn main() {
         p
     };
     let force_takeover = opts.has("--force-takeover");
+    let accept_loss = churnfs_object::AcceptLoss {
+        all: opts.is_bare("--accept-log-loss"),
+        volumes: opts.values("--accept-log-loss").map(String::from).collect(),
+    };
     // --admin-addr <addr>: metrics/health/admin HTTP (default: the NFS
     // port + 1000 on 127.0.0.1).
     let admin_arg = opts.address("--admin-addr");
@@ -272,7 +280,7 @@ fn main() {
         std::process::exit(2);
     }
     let admin_token = admin_token_file.map(|path| {
-        read_admin_token(&path).unwrap_or_else(|e| {
+        churnfs_nfs::admin_client::read_token(&path).unwrap_or_else(|e| {
             eprintln!("error: --admin-token-file: {e}");
             std::process::exit(2);
         })
@@ -317,6 +325,7 @@ fn main() {
             node: node_id.clone(),
             liveness,
             gc_delay_secs,
+            accept_loss,
             grace_period_secs,
             txg_interval_ms,
             metadata_sync,
@@ -359,6 +368,7 @@ fn main() {
                 gc_delay_secs,
                 &liveness,
                 force_takeover,
+                accept_loss,
             );
             replica = r;
             owned = o;
@@ -606,6 +616,8 @@ fn main() {
 
     shared.exports = std::sync::Arc::new(exports);
     limits.set(&mut shared);
+    let lease = owned.as_ref().map(|(_, lease)| lease);
+    shared.lease = lease.map(std::sync::Arc::downgrade);
 
     // Metrics/health/admin HTTP endpoint.
     shared.admin_token = admin_token;
@@ -715,7 +727,7 @@ fn main() {
 /// Tell other nodes that this one has stopped, so that they need not wait.
 /// Only after a last commit that succeeded.
 fn last_beat(lease: &churnfs_object::NodeLease) {
-    match lease.stop() {
+    match lease.stop_clean() {
         Ok(()) => eprintln!("session: stopped"),
         Err(e) => eprintln!("session: the last beat failed: {e}"),
     }
@@ -749,6 +761,7 @@ fn open_object_volume(
     gc_delay_secs: Option<u64>,
     liveness: &churnfs_object::LivenessPolicy,
     force_takeover: bool,
+    accept_loss: churnfs_object::AcceptLoss,
 ) -> (
     Fs,
     Option<std::sync::Arc<churnfs_object::ReadReplica>>,
@@ -791,7 +804,15 @@ fn open_object_volume(
         .and_then(|b| {
             check_store(b.as_ref(), uri, liveness);
             let volume = find();
-            let lease = churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone())?;
+            let (policy, only) = (liveness.clone(), Some(volume));
+            let lease = churnfs_object::NodeLease::start_without_log(
+                b,
+                &uri.root,
+                &node,
+                policy,
+                only,
+                accept_loss.of_one(&uri.volume.to_string(), volume),
+            )?;
             Ok((lease, volume))
         })
         .unwrap_or_else(|e| {
@@ -910,19 +931,14 @@ fn spawn_admin(addr: String, shared: server::Shared) {
     });
 }
 
-/// The admin token in the file at `path`. Errors never show the token.
-fn read_admin_token(path: &str) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let token = text.trim();
-    if token.is_empty() {
-        return Err(format!("{path} holds no token"));
+/// The address of the admin port of another node, which is set up like this one,
+/// whose admin port is `ours`.
+fn admin_of(host: &str, ours: &str) -> String {
+    let port = ours.rsplit(':').next().unwrap_or_default();
+    match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
     }
-    if !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "the token in {path} may hold only printable ASCII characters and no spaces"
-        ));
-    }
-    Ok(token.to_string())
 }
 
 /// The `--export` rules in order. A bad one is an error, never skipped: it
@@ -1048,6 +1064,7 @@ struct ClusterArgs {
     node: String,
     liveness: churnfs_object::LivenessPolicy,
     gc_delay_secs: Option<u64>,
+    accept_loss: churnfs_object::AcceptLoss,
     grace_period_secs: u64,
     txg_interval_ms: u64,
     metadata_sync: bool,
@@ -1161,7 +1178,8 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         Arc::new(OnceLock::new());
     let cell = Arc::clone(&agent_cell);
     let id = node.clone();
-    let agent = churnfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
+    let accept = a.accept_loss.clone();
+    let events = move |ev| {
         use churnfs_nfs::cluster::AgentEvent;
         match ev {
             AgentEvent::Acquired { volume, name, why } => {
@@ -1188,11 +1206,12 @@ fn run_cluster(a: &ClusterArgs) -> ! {
                 std::process::exit(3);
             }
         }
-    })
-    .unwrap_or_else(|e| {
-        eprintln!("error: join cluster {} as '{node}': {e}", a.uri);
-        std::process::exit(1);
-    });
+    };
+    let agent = churnfs_nfs::cluster::ClusterAgent::accepting(cfg, accept, &mut shared, events)
+        .unwrap_or_else(|e| {
+            eprintln!("error: join cluster {} as '{node}': {e}", a.uri);
+            std::process::exit(1);
+        });
     let _ = agent_cell.set(Arc::clone(&agent));
     eprintln!(
         "cluster {} node '{node}': serving the namespace on {}",
@@ -1203,6 +1222,8 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     warn_metadata_sync(a.metadata_sync);
     shared.admin_token = a.admin_token.clone();
     if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
+        let ours = m.clone();
+        shared.admin_at = Some(Arc::new(move |host: &str| admin_of(host, &ours)));
         spawn_admin(m, shared.clone());
     }
     agent.spawn();
@@ -1230,7 +1251,8 @@ mod tests {
             assert!(USAGE.contains(&format!("[{flag} ")), "{flag}");
         }
         for flag in SWITCHES {
-            assert!(USAGE.contains(&format!("[{flag}]")), "{flag}");
+            let with_value = USAGE.contains(&format!("[{flag}[="));
+            assert!(USAGE.contains(&format!("[{flag}]")) || with_value, "{flag}");
         }
         for flag in super::CLUSTER_FLAGS {
             assert!(VALUED.contains(flag) || SWITCHES.contains(flag), "{flag}");
@@ -1277,6 +1299,10 @@ mod tests {
             assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
         }
         assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+        for ours in ["0.0.0.0:3049", "[::]:3049"] {
+            assert_eq!(super::admin_of("192.0.2.1", ours), "192.0.2.1:3049");
+            assert_eq!(super::admin_of("2001:db8::1", ours), "[2001:db8::1]:3049");
+        }
     }
 
     #[test]

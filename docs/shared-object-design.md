@@ -73,7 +73,7 @@ The keys of all objects are listed in
   needed, and tree pointers stay plain `u64` block numbers.
 - The allocator is a bump pointer. An object volume has no free-space
   bitmap; image files keep theirs.
-- A commit closes its last segment, however few blocks it holds, and the next
+- A commit closes its open segments, however few blocks they hold, and the next
   one starts at the next multiple of 512. Going on with an open segment would
   mean uploading it again, and no key is written twice. Numbers are plentiful:
   the limit is 2^50 blocks.
@@ -81,14 +81,12 @@ The keys of all objects are listed in
   is still uploading can never collide with the new owner's segments.
   The manifest holds a short range table (`first segno → epoch`) so a
   reader can derive any segment's key.
-- Short segments of one commit share an object, a
+- Segments of one commit that are not full share an object, a
   [pack](storage-layout.md#segments).
 - A read that misses the cache fetches the whole segment, out of a pack with a
   range GET. The cache is in memory ([architecture](architecture.md#storage-backends)).
-  Metadata and file data share segments.
-- Planned: separate segments for metadata and file data, because their lifetimes
-  differ and metadata is read far more often (item 5.6 of the
-  [plan](plan-items.md)).
+- Tree nodes and file data have separate segments, because their lifetimes
+  differ and tree nodes are read far more often.
 
 ### Manifest
 

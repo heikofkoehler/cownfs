@@ -24,7 +24,7 @@ goal, not a measurement:
 |---|---|---|
 | Volumes | Millions, then billions, in one namespace | One volume per node |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
-| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. Not available in a cluster yet |
+| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. In a cluster by [a call](#snapshots-of-a-served-volume) to any node; schedules not yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
 
 [Website](https://heikofkoehler.github.io/churnfs/) ·
@@ -156,6 +156,10 @@ object. What to know when running it:
   ([what it risks](docs/architecture.md#who-owns-a-volume)), but not the wait for
   an earlier process with the same node ID: a node that crashed is not back
   sooner with it.
+  `--accept-log-loss`, or `--accept-log-loss=<volume or uuid>`, opens volumes
+  whose last changes are only in a local log that is gone, and loses those
+  changes ([when it is needed](docs/architecture.md#a-server-without-its-log)).
+  Remove it again after that start.
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
   the old owner exits 0. From another machine this needs a token, as shown
@@ -267,6 +271,36 @@ curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
     'http://n1:3049/move?volume=b&to=n2'
 ```
 
+### Snapshots of a served volume
+
+Any node makes, lists and deletes snapshots of every volume, and so does a server alone
+for its own. Clients find them in `.snapshots`. All nodes need the same admin port and the same
+token, and must reach each other there.
+
+```sh
+churnfs-snapshot create --admin n1:3049 --token-file /etc/churnfs/admin.token b before-upgrade
+churnfs-snapshot list --admin n1:3049 --token-file /etc/churnfs/admin.token b
+churnfs-snapshot delete --admin n1:3049 --token-file /etc/churnfs/admin.token b 17
+```
+
+The volume is a name in the shared root or a uuid; leave it out for a server without
+`--cluster`. The tool repeats a call for two minutes if there is no clear answer, and that never makes a
+second snapshot ([why](docs/architecture.md#snapshots-by-a-call)). It prints the ID of the call first:
+if it gives up, run it again with `--id`. These are the calls behind it, with values
+written as in a URL (`%20` for a space):
+
+| `POST` | Answer |
+|---|---|
+| `/snapshot/create?volume=b&name=<name>&id=<32 hex digits>` | `snapshot 17`, and `new 1`, or `new 0` if the same call made it before. The ID must be a new random one for each snapshot |
+| `/snapshot/delete?volume=b&snapshot=17` | `deleted 1`, or `deleted 0` if it was gone. 409 if it has forks |
+| `/snapshot/list?volume=b[&after=<number>][&limit=<1 to 1000>]` | A line per snapshot: number, name, `schedule`, `admin`, `mkdir` or `-`, user ID, time made, expiry, forks, with tabs between them. `more <number>` at the end: go on with `after` |
+
+503 means that the same call should be sent again. A name has up to 64 bytes, and does not
+begin with `hourly-`, `daily-`, `weekly-` or `monthly-`, which belong to the
+[schedule](docs/snapshot-schedules.md).
+
+### What the store must do
+
 The store must support conditional create and replace, read-after-write listing
 and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
 also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes. `churnfs-mkfs` and
@@ -280,7 +314,7 @@ Not implemented yet:
   volume, so run one node per volume plus a spare.
 - **Failover without `--cluster`**: a standby has its own address, so clients
   must be pointed at the new owner after a takeover.
-- **Other tools**: backup, replicate, offline snapshot management and
+- **Other tools**: backup, replicate, snapshots of a volume that no server serves, and
   `churnfs-xattr` work on image files only.
 
 The reasons behind the design are in
@@ -356,7 +390,6 @@ cargo build --workspace --bins   # some tests start the programs of other crates
 cargo test --workspace
 ```
 
-`p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
 Tests that need an S3-compatible store are skipped when none is reachable;
 CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
 loom, kill -9, random faults), is in
@@ -465,7 +498,7 @@ churnfs-backup create /data/churn.img /backups/churn.bak
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
 - **Object backend**: NFS opens and locks survive a planned move in
-  cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints work
+  cluster mode but not a crash takeover. The `/move`, `/handoff` and `/snapshot` admin endpoints work
   on loopback, or with a token (`--admin-token-file`) that travels in clear
   text; keep the admin port on a private network.
 - **Scale-out**: NFSv4.0 referrals are the supported path, either through a
@@ -557,6 +590,7 @@ The tests of a crate are in its `tests/` directory.
 | `server/` | Connections, the NFS operations, the commit loop, the admin port |
 | `state`, `state_log`, `state_wal` | Opens, locks and leases of clients; how a standby or a restarted server gets them (experimental) |
 | `perm`, `exports`, `throttle` | Permission checks, `--export` rules, limits |
+| `admin_client` | Calls on the admin port, by other nodes and `churnfs-snapshot` |
 | `slot`, `cluster`, `ns_exec`, `referrals` | A served volume; a node of a cluster; the shared root; referrals from a file |
 | `snapshot_sched`, `metrics`, `log` | Scheduled snapshots, `/metrics`, log lines |
 | `sessions`, `layouts` | NFSv4.1 and pNFS, experimental |
@@ -565,7 +599,8 @@ The tests of a crate are in its `tests/` directory.
 |---|---|
 | `churnfs-mkfs`, `churnfs-fsck` | Create and check images and object volumes |
 | `churnfs-server` | The NFS server, alone or as a node of a cluster (`--cluster`) |
-| `churnfs-snapshot`, `churnfs-backup`, `churnfs-xattr` | Snapshots, backups and extended attributes of an image that is not being served |
+| `churnfs-snapshot` | Snapshots of an image that is not being served, and [of a volume that is](#snapshots-of-a-served-volume) |
+| `churnfs-backup`, `churnfs-xattr` | Backups and extended attributes of an image that is not being served |
 | `churnfs-replicate` | Copies the changes of an image to another image |
 | `churnfs-shard` | Images for a [static split of the namespace](docs/scaleout.md#shards) |
 | `churnfs-cluster` | Prepares shard images and a referral file for a static set of servers. Not used with `--cluster` |

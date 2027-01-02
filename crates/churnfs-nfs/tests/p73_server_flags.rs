@@ -8,6 +8,8 @@
 
 #[path = "common/careless_store.rs"]
 mod careless_store;
+#[path = "../../churnfs-core/tests/common/image.rs"]
+mod image_file;
 #[path = "common/port.rs"]
 mod port;
 
@@ -262,6 +264,23 @@ fn a_store_that_ignores_conditional_writes_is_refused() {
     }
 }
 
+/// Nobody loses changes by a word that was forgotten. With it both kinds of server
+/// go on, here to the missing credentials.
+#[test]
+fn the_volumes_to_give_up_are_named() {
+    for cluster in [&[][..], &["--cluster", "--node-id", "localhost"]] {
+        let with = |flag: &str| server(&[cluster, &[flag, URI, "127.0.0.1:0"]].concat());
+        let (code, err) = with("--accept-log-loss=");
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("--accept-log-loss=: needs a value"), "{err}");
+        for flag in ["--accept-log-loss", "--accept-log-loss=v"] {
+            let (code, err) = with(flag);
+            assert_eq!(code, Some(1), "{flag}: {err}");
+            assert!(err.contains("AWS_ACCESS_KEY_ID"), "{flag}: {err}");
+        }
+    }
+}
+
 /// Nobody shall believe by a typo that changes are stored, or that they are not.
 #[test]
 fn metadata_sync_is_on_or_off() {
@@ -485,9 +504,9 @@ fn admin(port: u16, path: &str) -> String {
 fn image(name: &str) -> std::path::PathBuf {
     let img = std::env::temp_dir().join(format!("p73-{}-{name}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    churnfs_core::engine::Fs::format(&img, 4096)
-        .and_then(|mut fs| fs.commit())
-        .expect("format");
+    let mut fs = churnfs_core::engine::Fs::format(&img, 4096).expect("format");
+    fs.commit().expect("commit");
+    image_file::close_image(fs, &img);
     img
 }
 

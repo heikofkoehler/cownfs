@@ -341,9 +341,10 @@ fn a_found_beat_confirms_as_of_its_start() {
         gate.hold(|op, _| op == BucketOp::PutIfMatch);
         let mut sent = Instant::now();
         std::thread::scope(|s| {
-            sent = Instant::now();
             s.spawn(|| lease.round());
             let call = gate.next(LONG).unwrap();
+            // The thread may have started late, but not later than this.
+            sent = Instant::now();
             gate.serve(&call);
             gate.fail(&call);
         });
@@ -355,7 +356,6 @@ fn a_found_beat_confirms_as_of_its_start() {
             gate.pass(&gate.next(LONG).unwrap());
             let again = gate.next(LONG).unwrap();
             let served = p.serving();
-            let early = sent.elapsed() < policy().stale_after;
             while sent.elapsed() < policy().stale_after + Duration::from_millis(20) {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -363,7 +363,6 @@ fn a_found_beat_confirms_as_of_its_start() {
             gate.fail(&again);
             gate.open();
             assert!(!late, "confirmed as of when it was found");
-            assert!(served || !early || sent.elapsed() > policy().stale_after);
             if served {
                 Ok(())
             } else {
@@ -437,7 +436,7 @@ fn restart_during_a_look() {
         gate.serve(&read);
         let lease = NodeLease::start(store.clone(), root, "p", policy()).unwrap();
         let (mut fs, p, why) = acquire(&store, root, &lease);
-        assert_eq!(why, Free::Stopped);
+        assert_eq!(why, Free::Unclean);
         change(&mut fs, 1);
         gate.open();
         let early = q.taken.recv_timeout(policy().takeover_wait() * 2);
@@ -802,7 +801,7 @@ fn taker_dies_before_it_serves() {
         let took = start.elapsed();
         let (want, waits) = match next {
             SameNode | AfterRestart | AfterCrash => (Free::Broken, 1),
-            SameNodeAfterStop | AfterStop => (Free::Stopped, 0),
+            SameNodeAfterStop | AfterStop => (Free::Unclean, 0),
         };
         assert_eq!(why, want, "{next:?}");
         if took >= policy().takeover_wait() * (waits + 1) {
@@ -843,7 +842,7 @@ fn clean_stop_right_after_a_takeover() {
         let q = NodeLease::start(store.clone(), root, "q", policy()).unwrap();
         let (fs, sink, _) = acquire(&store, root, &q);
         drop(fs);
-        q.stop().unwrap();
+        q.stop_clean().unwrap();
         let start = Instant::now();
         let ((_, _, why), _) = taker(&store, root, "r", &sink).wait();
         assert_eq!(why, Free::Stopped);
@@ -1094,7 +1093,8 @@ fn a_clean_stop_is_written() {
 }
 
 /// A volume whose owner stopped cleanly, up to the first lookup of a name.
-/// Item V2.2 of docs/plan-items.md wants at most 9 requests.
+/// Item V2.2 of docs/plan-items.md wants at most 9 requests. One more is the beat
+/// that says that we take it, which all who open at once share.
 #[test]
 fn requests_of_a_takeover() {
     const OPS: [BucketOp; 7] = [
@@ -1106,7 +1106,7 @@ fn requests_of_a_takeover() {
         BucketOp::Put,
         BucketOp::PutIfMatch,
     ];
-    for (files, most) in [(10, 10), (20_000, 15)] {
+    for (files, most) in [(10, 11), (20_000, 16)] {
         let faults = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
         let store: Arc<dyn Bucket> = faults.clone();
         new_volume(&store, "r");

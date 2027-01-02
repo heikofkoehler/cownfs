@@ -411,7 +411,9 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "move: hand off $OLD -> $TO" "${CDC[@]}" exec "$OLD" curl -fsS -X POST "http://127.0.0.1:3049/handoff?to=$TO"
   step "move: $TO serves"                    wait_owner 30 "$TO"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "move: faster than T + margin"        test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock, see the same step with --namespace.
+  step "move: $TO was named as the next owner, and did not wait" bash -c \
+    "${CDC[*]} logs --no-log-prefix $TO | grep '^took over .* (planned move)'"
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
@@ -491,10 +493,14 @@ if [[ $NS -eq 1 ]]; then
   sleep 5
   MOVED=$SECONDS
   step "ns: move /b $B_OWNER -> $FREE" \
-    "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=b&to=$FREE"
+    "${NDC[@]}" exec "$FREE" curl -fsS -X POST -H "Authorization: Bearer e2e-tests" \
+    "http://127.0.0.1:3049/move?volume=b&to=$FREE"
   step "ns: $FREE serves /b" wait_ns_owner b 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock: the old owner commits first, which takes longer on a slow
+  # machine. The new one says whether it was named, or waited T + margin.
+  step "ns: $FREE was named as the next owner, and did not wait" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep ' at /b (planned move)'"
   step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
     "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
@@ -503,6 +509,21 @@ if [[ $NS -eq 1 ]]; then
   step "ns: /b tree moved along (through $A_OWNER)" \
     nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
   B_OWNER=$FREE
+
+  # Snapshots of /b by calls to the node that serves /a, which passes them on.
+  nssnap() {  # nssnap <node> <create|list|delete> <args...>
+    local node=$1 what=$2; shift 2
+    "${NDC[@]}" exec -T "$node" churnfs-snapshot "$what" --admin 127.0.0.1:3049 --token-file /admin.token "$@"
+  }
+  step "ns: snapshot of /b through $A_OWNER, which does not serve it" nssnap "$A_OWNER" create b before
+  step "ns: write /b after the snapshot" nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-a write after-$RUN
+  step "ns: the snapshot has the tree from before" \
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b/.snapshots/before client-b verify rb-$RUN
+  step "ns: and not the one from after" \
+    nsclient "$A_OWNER" --entrypoint bash client-b -c '
+      mkdir -p /m && mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 "$CHURNFS_SERVER:/" /m &&
+      ls /m/b/xclient > /tmp/now && ls /m/b/.snapshots/before/xclient > /tmp/then &&
+      cat /tmp/now && grep -q "^after-" /tmp/now && ! grep -q "^after-" /tmp/then'
 
   # Whole-cluster restart: stop every node, start them in another order;
   # both volumes come back with their data.
@@ -514,6 +535,14 @@ if [[ $NS -eq 1 ]]; then
   step "ns: /b back" wait_ns_owner b 60
   step "ns: /a intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=a client-a verify ra-$RUN
   step "ns: /b intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
+  nssees() { nssnap "$1" list b | awk -F'\t' '$2 == "before" { f = 1 } END { exit !f }'; }
+  nslacks() { local all; all=$(nssnap "$1" list b) && ! grep before <<<"$all"; }
+  for n in "${NSNODES[@]}"; do
+    step "ns: $n lists the snapshot of /b" nssees "$n"
+  done
+  SNAP=$(nssnap ns-1 list b | awk -F'\t' '$2 == "before" { print $1 }')
+  step "ns: ns-2 deletes it" nssnap ns-2 delete b "$SNAP"
+  step "ns: ns-3 does not list it any more" nslacks ns-3
 
   # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
   # the node that is free, and reached through a referral.

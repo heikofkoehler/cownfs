@@ -132,6 +132,25 @@ fn post_works_on_loopback() {
     assert_eq!(admin.calls(), 1);
 }
 
+/// The calls for snapshots need what /move needs, and a volume in a bucket.
+#[test]
+fn an_image_has_no_snapshots_by_a_call() {
+    const LIST: &str = "POST /snapshot/list";
+    let admin = Admin::start("0.0.0.0", |_| {});
+    assert_status(&request(admin.port, LIST, ""), 403);
+    let admin = Admin::start("127.0.0.1", |_| {});
+    for (call, status) in [
+        (LIST, 409),
+        ("POST /snapshot/delete?snapshot=1", 409),
+        ("POST /snapshot/list?volume=name", 404),
+        ("POST /snapshot/list?x=1", 400),
+        ("POST /snapshot/list?after=\u{fc}", 400),
+        ("GET /snapshot/list", 404),
+    ] {
+        assert_status(&request(admin.port, call, ""), status);
+    }
+}
+
 #[test]
 fn idle_connections_do_not_block_others() {
     let admin = Admin::start("127.0.0.1", |_| {});
@@ -278,7 +297,7 @@ impl Server {
         let _ = std::fs::remove_file(&img.0);
         let mut fs = churnfs_core::engine::Fs::format(&img.0, 1024).expect("format");
         fs.commit().expect("commit");
-        drop(fs);
+        common::close_image(fs, &img.0);
         let port = free_port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
             .args(args)

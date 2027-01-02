@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::checksum::checksum32;
-use churnfs_core::engine::ROOT_INO;
+use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::txg::Synced;
 use churnfs_nfs::nfs4::{
     FATTR4_CHANGE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED,
@@ -740,20 +740,26 @@ fn with_checksum_0() -> Vec<u8> {
     block
 }
 
+/// Write so much that the next data begins a segment of its own. What fills that
+/// is in an object of its own, and the nodes are in another one.
+fn fill_up(fs: &mut Fs) {
+    fs.debug_close_segment();
+    let other = fs.create(ROOT_INO, b"other", 0o644, 0, 0).unwrap();
+    fs.write(other, 0, &[1; 8 * 4096]).unwrap();
+}
+
 /// A file whose object is missing cannot be read, at once. It never reads as
 /// zeros, all else goes on, and the operator sees it.
 #[test]
 fn a_missing_object_is_an_error() {
     let r = Rig::new(2);
     let mut c = r.client();
-    let big = with_checksum_0().repeat(100);
+    let big = with_checksum_0().repeat(512);
     let key = {
         let slot = r.srv.shared.slot();
         let mut fs = slot.fs.write().unwrap();
-        // Too much for a pack, and the nodes are in another object.
-        fs.debug_close_segment();
+        fill_up(&mut fs);
         fs.write(r.inos[0], 0, &big).unwrap();
-        fs.debug_close_segment();
         fs.commit().unwrap();
         let last = fs.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
         fs.write(last, 0, b"new").unwrap();
@@ -796,22 +802,20 @@ fn a_missing_object_is_an_error() {
 /// not asked for, so nobody gets an error for it.
 #[test]
 fn a_missing_object_ahead_of_a_reader() {
-    const PART: usize = 25 * 4096;
+    const PART: usize = 32 * 4096;
     let r = Rig::new(1);
     let mut c = r.client();
-    let content: Vec<u8> = (0..200 * 4096).map(|i| (i / 4096) as u8 + 1).collect();
+    let block = |i: usize| vec![(i % 255) as u8 + 1; 4096];
+    let content: Vec<u8> = (0..2 * 512).flat_map(block).collect();
     let (half, key) = {
         let slot = r.srv.shared.slot();
         let mut fs = slot.fs.write().unwrap();
         let half = content.len() / 2;
-        // Each half has an object of its own, and the nodes another one.
-        for (at, part) in [(0, &content[..half]), (half, &content[half..])] {
-            fs.debug_close_segment();
-            fs.write(r.inos[0], at as u64, part).unwrap();
-        }
-        fs.debug_close_segment();
+        // Each half fills a segment.
+        fill_up(&mut fs);
+        fs.write(r.inos[0], 0, &content).unwrap();
         fs.commit().unwrap();
-        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[150];
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[512 + 50];
         let name = format!("/{:016x}", block / 512);
         let found = r.objects().into_iter().find(|k| k.ends_with(&name));
         (half, found.expect("it has an object of its own"))

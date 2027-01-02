@@ -55,6 +55,7 @@ pub(super) fn only_reads(op: &Op) -> bool {
             | Op::RestoreFh
             | Op::Secinfo(_)
             | Op::Renew { .. }
+            | Op::LockT { .. }
             | Op::Illegal
             | Op::Bad { .. }
     )
@@ -336,14 +337,15 @@ fn serve_connection(
     let (fd, stream) = (stream.as_raw_fd(), Arc::new(stream));
     let outbox = Arc::new(Outbox::new(Arc::clone(&stream)));
     let _closing = Closing(Arc::clone(&outbox));
+    // The memory of a large request that is not complete. It goes back when `rr`
+    // has freed the bytes, so it is above it here: the last one is dropped first.
+    let mut held: Option<Permit> = None;
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, client_ip, export);
     session.peer = Some(fd);
     let connections = &shared.connections;
     // Nobody needs what this connection waits for.
     let gone = || connections.draining() || peer_gone(fd) || outbox.is_closed();
-    // The memory of a large request that is not complete.
-    let mut held: Option<Permit> = None;
     let finish = || {
         outbox.wait_empty(shared.drain_limit, || peer_gone(fd));
         hang_up(&stream);
@@ -388,7 +390,10 @@ fn serve_connection(
             held.moved(n);
         }
         while let Some(record) = rr.next_record()? {
-            let mut held = held.take();
+            // Both are bound anew for the order in which they are dropped: first
+            // `record`, then `held`. So the bytes are freed before others may have
+            // the memory.
+            let (mut held, record) = (held.take(), record);
             // There was room before the memory was taken, but replies can
             // grow: see `follow`.
             if let Some(held) = &mut held {
@@ -410,7 +415,7 @@ fn serve_connection(
             if debug_rpc() {
                 eprintln!("RPC> {} bytes: {}", record.len(), hex(&record));
             }
-            match handle_record(record, held, &mut session, &outbox, gone) {
+            match handle_record(held, record, &mut session, &outbox, gone) {
                 Handled::Done(reply, memory) => outbox.send(reply, memory)?,
                 Handled::Later => {}
                 Handled::NotRun => {
@@ -632,11 +637,12 @@ fn record(reply: &[u8]) -> Arc<[u8]> {
     record
 }
 
-/// Run the request in `raw`. `held` is its memory, if it is large. Who waits
-/// for the memory of the reply stops once `gone` says so.
+/// Run the request in `raw`. `held` is its memory, if it is large, and comes
+/// before it, so that it is dropped after it. Who waits for the memory of the
+/// reply stops once `gone` says so.
 fn handle_record(
-    raw: Vec<u8>,
     held: Option<Permit>,
+    raw: Vec<u8>,
     session: &mut Session,
     outbox: &Arc<Outbox>,
     gone: impl Fn() -> bool,

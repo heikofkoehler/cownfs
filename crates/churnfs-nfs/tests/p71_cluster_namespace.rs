@@ -27,8 +27,8 @@ use churnfs_object::liveness::{break_session, read_session, Break, SessionState}
 use churnfs_object::manifest::LogMark;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, CreateError, ETag, Fetched, ManifestLog, MemObjectStore, ObjectMeta,
-    VolumeKeys,
+    create_volume, AcceptLoss, Bucket, CreateError, ETag, Fetched, Manifest, ManifestLog,
+    MemObjectStore, ObjectMeta, VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{config, locations, policy, read_file, rounds, setup, write_file, Node, ROOT};
@@ -64,16 +64,8 @@ fn half_applied_hook_survives_the_takeover() {
     n1.stop();
 }
 
-/// The log of this node has changes of the volume, and this build cannot replay
-/// them. The node says so once and leaves the volume to another one.
-#[test]
-fn a_node_says_once_that_it_cannot_replay() {
-    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    drop(create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "n1", 4096).unwrap());
-    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
-    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
-    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+/// As if the last owner had a log that may hold more.
+fn mark(log: &ManifestLog) -> Manifest {
     let head = log.head(0).unwrap().unwrap();
     let mut marked = head.next();
     marked.log = Some(LogMark {
@@ -84,6 +76,43 @@ fn a_node_says_once_that_it_cannot_replay() {
         time: 1_700_000_000,
     });
     log.commit(&head, &marked).unwrap();
+    marked
+}
+
+/// What the admin port of a node says.
+fn admin(node: &Node, path: &str) -> String {
+    use std::io::{Read, Write};
+    let (addr, stop) = (common::free_port(), AtomicBool::new(false));
+    let addr = format!("127.0.0.1:{addr}");
+    let mut text = String::new();
+    std::thread::scope(|s| {
+        s.spawn(|| churnfs_nfs::server::serve_metrics_until(&addr, &node.shared, &stop));
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut conn = loop {
+            match std::net::TcpStream::connect(&addr) {
+                Ok(conn) => break conn,
+                Err(e) => assert!(Instant::now() < end, "{e}"),
+            }
+        };
+        write!(conn, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        conn.read_to_string(&mut text).unwrap();
+        stop.store(true, SeqCst);
+    });
+    text
+}
+
+/// This node has confirmed changes of the volume that are only in its log, and it
+/// was started without that. It says so once and leaves the volume to another one.
+/// The operator can find all of it, here and on the other node.
+#[test]
+fn a_node_says_once_that_its_log_is_away() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    drop(create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "n1", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    let marked = mark(&log);
 
     let n1 = Node::start(&bucket, "n1");
     let mut said = Vec::new();
@@ -96,12 +125,21 @@ fn a_node_says_once_that_it_cannot_replay() {
         }
         std::thread::sleep(policy().interval / 4);
     }
-    assert!(
-        said[0].contains("this build cannot replay them"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("mount or repair the disk"), "{said:?}");
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(log.head(0).unwrap().unwrap(), marked, "taken all the same");
+    let text = admin(&n1, "/status");
+    let refused = format!(
+        "\nrefused {}: this process was started without a log\n",
+        test_id("va")
+    );
+    assert!(text.contains(&refused), "{text}");
+    let text = admin(&n1, "/metrics");
+    assert!(
+        text.contains("\nchurnfs_log_replays_refused_total 1\n")
+            && text.contains("\nchurnfs_volume_losses_total 0\n"),
+        "{text}"
+    );
 
     let n2 = Node::start(&bucket, "n2");
     n1.agent
@@ -112,8 +150,49 @@ fn a_node_says_once_that_it_cannot_replay() {
     });
     let loss = log.head(0).unwrap().unwrap().loss.unwrap();
     assert_eq!((loss.open, &*loss.node), (true, "n1"));
+    let text = admin(&n2, "/metrics");
+    assert!(text.contains("\nchurnfs_volume_losses_total 1\n"), "{text}");
+    let text = admin(&n2, "/status");
+    let kept = "kept \"2023-11-14 22:13:20 UTC\", node n1, open 1\n";
+    let loss = format!("\nloss {}: at \"", test_id("va"));
+    assert!(text.contains(&loss) && text.contains(kept), "{text}");
     n1.stop();
     n2.stop();
+}
+
+/// The operator gives the log up, and says for which volume: by its junction.
+#[test]
+fn a_node_gives_up_what_it_is_told_to() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    drop(create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "n1", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    let marked = mark(&log);
+    let start = |vol: &str| {
+        let accept = AcceptLoss {
+            all: false,
+            volumes: vec![vol.into()],
+        };
+        Node::accepting(config(&bucket, "n1"), accept)
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    let n1 = start("b");
+    let said = loop {
+        match n1.agent.round() {
+            Err(e) => break e.to_string(),
+            Ok(()) => assert!(Instant::now() < end),
+        }
+    };
+    assert!(said.contains("start with --accept-log-loss"), "{said}");
+    assert_eq!(log.head(0).unwrap().unwrap(), marked);
+    n1.stop();
+
+    let n1 = start("a");
+    rounds(&[&n1], "va on n1", || n1.agent.owned_volume().is_some());
+    assert!(log.head(0).unwrap().unwrap().loss.is_some());
+    n1.stop();
 }
 
 #[test]
@@ -597,14 +676,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x06"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x07"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
         n3.agent.owned_volume() == Some(test_id("va"))
     });
-    assert!(n3.noted("open state of version 1, this build reads 6); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 7); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");

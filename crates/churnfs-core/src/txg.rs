@@ -329,7 +329,7 @@ impl TxgCoord {
         self.settled(t);
     }
 
-    /// The highest durable txg. Only tests and the loom models need it.
+    /// The highest durable txg.
     #[doc(hidden)]
     pub fn synced(&self) -> u64 {
         self.state.lock().unwrap().synced

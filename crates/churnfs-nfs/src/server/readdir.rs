@@ -1,6 +1,6 @@
 //! READDIR.
 
-use churnfs_core::engine::{Fs, Inode, ROOT_INO};
+use churnfs_core::engine::{Fs, Inode, Listed, ROOT_INO};
 
 use super::ops_read::Space;
 use super::{fs_to_nfs, Fh, Session};
@@ -13,9 +13,16 @@ use crate::xdr::Writer;
 
 /// What [`Session::read_page`] found.
 struct DirPage {
-    entries: Vec<(Vec<u8>, Fh, Attrs)>,
+    entries: Vec<Entry>,
     more: bool,
     space: Space,
+}
+
+struct Entry {
+    cookie: u64,
+    name: Vec<u8>,
+    fh: Fh,
+    attrs: Attrs,
 }
 
 /// The inode of an entry, or why its attributes cannot be given. An error too
@@ -39,16 +46,9 @@ impl Session {
         })
     }
 
-    /// Entries of `fh` from position `idx` on, which follow the name `after`:
-    /// at most `limit`, with the attributes of those from `start` on.
-    fn read_page(
-        &self,
-        fs: &Fs,
-        fh: Fh,
-        (idx, after): (usize, Option<&[u8]>),
-        start: usize,
-        limit: usize,
-    ) -> Result<DirPage, u32> {
+    /// At most `limit` entries of `fh` with cookies above `after`, in the
+    /// order of their cookies.
+    fn read_page(&self, fs: &Fs, fh: Fh, after: u64, limit: usize) -> Result<DirPage, u32> {
         // May the caller see more than the names?
         let search = match fh {
             Fh::SnapshotsDir => true,
@@ -57,36 +57,42 @@ impl Session {
                 perm::may(&self.cred, &dir, perm::X)
             }
         };
-        let (names, more): (Vec<(Vec<u8>, Fh)>, bool) = match fh {
+        let (names, more): (Vec<(u64, Vec<u8>, Fh)>, bool) = match fh {
             Fh::Live(ino) => {
                 let (page, more) = fs.readdir_paged(ino, after, limit).map_err(fs_to_nfs)?;
-                let child = |(name, ino, _)| (name, Fh::Live(ino));
+                let child = |e: Listed| (e.cookie, e.name, Fh::Live(e.ino));
                 (page.into_iter().map(child).collect(), more)
             }
             Fh::Snapshot { snap_id, ino } => {
                 let page = fs.snapshot_readdir_paged(snap_id as u64, ino, after, limit);
                 let (page, more) = page.map_err(fs_to_nfs)?;
-                let child = |(name, ino, _)| (name, Fh::Snapshot { snap_id, ino });
+                let child = |e: Listed| {
+                    let ino = e.ino;
+                    (e.cookie, e.name, Fh::Snapshot { snap_id, ino })
+                };
                 (page.into_iter().map(child).collect(), more)
             }
             Fh::SnapshotsDir => {
-                let snaps = fs.snapshot_list().map_err(fs_to_nfs)?;
-                let more = snaps.len() > idx.saturating_add(limit);
+                let mut snaps = fs.snapshot_list().map_err(fs_to_nfs)?;
+                // They are in the order of their numbers, which start at 1 and
+                // are never used again. So the cookie is at least 3.
+                let cookie = |id: u64| id.saturating_add(2);
+                snaps.retain(|(id, _)| cookie(*id) > after);
+                let more = snaps.len() > limit;
                 let child = |(id, name)| {
                     let snap_id = id as u32;
                     let ino = ROOT_INO;
-                    (name, Fh::Snapshot { snap_id, ino })
+                    (cookie(id), name, Fh::Snapshot { snap_id, ino })
                 };
-                let page = snaps.into_iter().skip(idx).take(limit).map(child);
-                (page.collect(), more)
+                (snaps.into_iter().take(limit).map(child).collect(), more)
             }
         };
         let mut entries = Vec::with_capacity(names.len());
-        for (i, (name, child)) in (idx..).zip(names) {
-            let inode = match search && i >= start {
+        for (cookie, name, fh) in names {
+            let attrs = match search {
                 // The caller may list the directory but not search it.
                 false => Err(NFS4ERR_ACCESS),
-                true => match Self::inode_of(fs, child) {
+                true => match Self::inode_of(fs, fh) {
                     // Not an error because the store is slow.
                     Err(NFS4ERR_DELAY) => return Err(NFS4ERR_DELAY),
                     // Damaged, or its object is missing. Also if it must be
@@ -95,7 +101,12 @@ impl Session {
                     found => found.map_err(|_| NFS4ERR_IO),
                 },
             };
-            entries.push((name, child, inode));
+            entries.push(Entry {
+                cookie,
+                name,
+                fh,
+                attrs,
+            });
         }
         Ok(DirPage {
             entries,
@@ -104,9 +115,11 @@ impl Session {
         })
     }
 
-    /// Cookies are 3-based positions in the directory (1 and 2 are reserved
-    /// per pynfs RDDR10). They stay right while the directory does not
-    /// change: a removed entry moves the later ones.
+    /// The cookie of an entry is its place in the directory, which it keeps
+    /// ([`Listed::cookie`]): what comes, goes or moves between two calls
+    /// changes nothing for the others, and it is the same on any node. A
+    /// cookie that no entry has, or has no more, is fine: the listing goes on
+    /// behind it.
     pub(super) fn op_readdir(
         &self,
         cookie: u64,
@@ -126,47 +139,36 @@ impl Session {
         if maxcount == 0 {
             return OpResult::err(OP_READDIR, NFS4ERR_TOOSMALL);
         }
-        // cookie 0 starts at the beginning; otherwise resume after the
-        // entry whose cookie matches.
-        let start = cookie.saturating_sub(2) as usize;
         let max = match self.room_for(maxcount.min(1024 * 1024) as usize) {
             Ok(n) => n as u32,
             Err(st) => return OpResult::err(OP_READDIR, st),
         };
         let mut w = Writer::new();
-        w.u64(0); // cookieverf (we don't change directories mid-read)
+        w.u64(0); // cookieverf: cookies stay valid
         let mut bytes_used: u32 = 16; // cookieverf + eof flag estimate
         let mut emitted = 0usize;
-        let mut idx = 0usize; // position in the directory
-        let mut after: Option<Vec<u8>> = None;
+        let mut after = cookie;
         // Entries are read in pages, to avoid materializing huge directories
         // in memory (C2). One page is of one moment.
         const PAGE: usize = 128;
         let eof = 'pages: loop {
-            let from = (idx, after.as_deref());
             // An entry takes at least 32 bytes: read no more inodes than can
-            // fit. Those before `start` are only counted.
+            // fit.
             let fit = (max.saturating_sub(bytes_used) / 32) as usize + 1;
-            let limit = PAGE.min(start.saturating_sub(idx).saturating_add(fit));
-            let page = match self.look(|fs| self.read_page(fs, fh, from, start, limit)) {
+            let page = match self.look(|fs| self.read_page(fs, fh, after, PAGE.min(fit))) {
                 Ok(p) => p,
                 Err(st) => return OpResult::err(OP_READDIR, st),
             };
-            after = page.entries.last().map(|(name, ..)| name.clone());
-            for (name, child, inode) in page.entries {
-                idx += 1;
-                if idx <= start {
-                    continue;
-                }
-                let vals = match inode {
+            for e in page.entries {
+                let vals = match e.attrs {
                     Ok(inode) => {
-                        let fileid = match child {
+                        let fileid = match e.fh {
                             // Use a synthetic ino for attrs (snap_id in high bits).
                             Fh::Snapshot { snap_id, ino } => (snap_id as u64) << 32 | ino,
                             Fh::Live(ino) => ino,
                             Fh::SnapshotsDir => unreachable!("it is in no list"),
                         };
-                        let fh_bytes = self.fh_attr_bytes(&child, &inode);
+                        let fh_bytes = self.fh_attr_bytes(&e.fh, &inode);
                         let fa = self.make_file_attrs(fileid, &inode, fh_bytes, page.space);
                         AttrValues::encode(mask, &fa)
                     }
@@ -177,8 +179,8 @@ impl Session {
                 };
                 // entry: cookie, name, attrs, next-entry flag
                 let mut ew = Writer::new();
-                ew.u64((idx + 2) as u64);
-                ew.opaque(&name);
+                ew.u64(e.cookie);
+                ew.opaque(&e.name);
                 vals.encode_result(&mut ew);
                 let entry_bytes = ew.bytes().len() as u32 + 4; // + value_follows
                 if bytes_used + entry_bytes > max && emitted > 0 {
@@ -189,6 +191,7 @@ impl Session {
                 w.raw(ew.bytes());
                 bytes_used += entry_bytes;
                 emitted += 1;
+                after = e.cookie;
             }
             if !page.more {
                 break true;

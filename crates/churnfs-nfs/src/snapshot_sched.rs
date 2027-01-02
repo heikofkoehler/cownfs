@@ -14,7 +14,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{Fs, FsError, MadeBy, SnapOrigin};
 use churnfs_core::txg::Synced;
 
 use crate::slot::VolumeSlot;
@@ -32,6 +32,19 @@ impl Tier {
     fn prefix(&self) -> String {
         format!("{}-", self.name)
     }
+}
+
+/// The names of all tiers that a policy may have.
+const TIERS: [&str; 4] = ["hourly", "daily", "weekly", "monthly"];
+
+/// Does a snapshot with this name belong to the scheduler? It deletes those
+/// that are too many, so nobody else may make one.
+pub fn is_scheduled(name: &[u8]) -> bool {
+    let of = |tier: &&str| name.strip_prefix(tier.as_bytes());
+    TIERS
+        .iter()
+        .filter_map(of)
+        .any(|r| r.first() == Some(&b'-'))
 }
 
 /// What the scheduler did during one [`SnapshotPolicy::run_once`] pass.
@@ -159,7 +172,8 @@ impl SnapshotPolicy {
     ///
     /// For each tier: create a snapshot if the tier is due (no snapshot
     /// yet, or the newest is at least `interval_secs` old), then delete
-    /// the tier's oldest snapshots beyond `keep`. Does not commit; the
+    /// the tier's oldest snapshots beyond `keep`. One with forks stays, and no
+    /// newer one goes in its place. Does not commit; the
     /// caller persists if the returned event list is non-empty.
     pub fn run_once(&self, fs: &mut Fs, now: SystemTime) -> Result<Vec<SchedEvent>, FsError> {
         let mut events = Vec::new();
@@ -188,19 +202,25 @@ impl SnapshotPolicy {
             if due {
                 if let Some(now_s) = now_secs {
                     let name = format!("{prefix}{}", format_stamp(now_s));
-                    if snaps.iter().any(|(_, n, _)| *n == name) {
-                        events.push(SchedEvent::SkippedCollision {
+                    let origin = SnapOrigin {
+                        by: MadeBy::Schedule,
+                        made: now_s,
+                        ..Default::default()
+                    };
+                    match fs.snapshot_make(name.as_bytes(), &origin) {
+                        Err(FsError::AlreadyExists) => events.push(SchedEvent::SkippedCollision {
                             tier: tier.name.clone(),
                             name,
-                        });
-                    } else {
-                        let id = fs.snapshot_create(name.as_bytes())?;
-                        events.push(SchedEvent::Created {
-                            tier: tier.name.clone(),
-                            name: name.clone(),
-                            id,
-                        });
-                        snaps.push((id, name, Some(now_s)));
+                        }),
+                        made => {
+                            let id = made?.id;
+                            events.push(SchedEvent::Created {
+                                tier: tier.name.clone(),
+                                name: name.clone(),
+                                id,
+                            });
+                            snaps.push((id, name, Some(now_s)));
+                        }
                     }
                 }
             }
@@ -208,9 +228,12 @@ impl SnapshotPolicy {
             // Prune: keep the newest `keep` by (timestamp, id); unparseable
             // names sort as oldest so they rotate out first.
             snaps.sort_by_key(|s| (s.2.unwrap_or(0), s.0));
-            while snaps.len() > tier.keep {
-                let (id, name, _) = snaps.remove(0);
-                fs.snapshot_delete(id)?;
+            snaps.truncate(snaps.len().saturating_sub(tier.keep));
+            for (id, name, _) in snaps {
+                match fs.snapshot_delete(id) {
+                    Err(FsError::NotEmpty) => continue,
+                    done => done?,
+                }
                 events.push(SchedEvent::Pruned {
                     tier: tier.name.clone(),
                     name,
@@ -458,5 +481,53 @@ mod tests {
             .iter()
             .any(|e| matches!(e, SchedEvent::Pruned { name, .. } if name == "hourly-handmade")));
         let _ = std::fs::remove_file(&img);
+    }
+
+    fn in_a_bucket() -> Fs {
+        let store = std::sync::Arc::new(churnfs_object::MemObjectStore::new());
+        let id = churnfs_object::keys::test_id("v");
+        let made = churnfs_object::create_volume(store, "c", id, "mkfs", 1 << 14);
+        made.unwrap().0
+    }
+
+    fn hourly(keep: usize) -> SnapshotPolicy {
+        SnapshotPolicy::parse(&format!("hourly:{keep}")).unwrap()
+    }
+
+    /// A snapshot with a fork stays. The pass goes on with the others, and does
+    /// not delete a newer one in its place.
+    #[test]
+    fn one_with_forks_stays() {
+        let mut fs = in_a_bucket();
+        for i in 0..5 {
+            hourly(5)
+                .run_once(&mut fs, t(1_000_000 + i * 3600))
+                .unwrap();
+        }
+        let ids: Vec<u64> = (fs.snapshot_list().unwrap().iter()).map(|s| s.0).collect();
+        assert_eq!(ids.len(), 5);
+        fs.set_snapshot_forks(ids[0], 1).unwrap();
+        for deleted in [2, 0] {
+            let ev = hourly(2).run_once(&mut fs, t(1_014_401)).unwrap();
+            assert_eq!(ev.len(), deleted, "{ev:?}");
+        }
+        let left: Vec<u64> = (fs.snapshot_list().unwrap().iter()).map(|s| s.0).collect();
+        assert_eq!(left, [ids[0], ids[3], ids[4]]);
+    }
+
+    #[test]
+    fn its_snapshots_say_who_made_them() {
+        let mut fs = in_a_bucket();
+        hourly(1).run_once(&mut fs, t(1_000_000)).unwrap();
+        let list = fs.snapshot_page(0, 10).unwrap();
+        let o = &list[0].origin;
+        assert_eq!((o.by, o.made, o.expiry), (MadeBy::Schedule, 1_000_000, 0));
+        assert!(is_scheduled(&list[0].name));
+        for (name, is) in [("daily-", true), ("daily", false), ("x-daily-", false)] {
+            assert_eq!(is_scheduled(name.as_bytes()), is, "{name}");
+        }
+        for tier in TIERS {
+            SnapshotPolicy::parse(tier).unwrap();
+        }
     }
 }

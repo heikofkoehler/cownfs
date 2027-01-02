@@ -22,9 +22,9 @@ use crate::segtable::Page;
 pub const ENTRY_COST: u64 = 128;
 
 /// What the bytes are: `offset` in the object `object` of the bucket, written
-/// for the volume with the uuid `volume`. The uuid is needed because a volume
-/// that is deleted and created again under its old name has the same keys with
-/// other bytes.
+/// for the volume with the uuid `volume`. The name of the object has the uuid
+/// too, and a volume that is made again under its old name gets a new one. So
+/// `volume` only tells stores apart that share one cache, as in tests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub volume: [u8; 16],
