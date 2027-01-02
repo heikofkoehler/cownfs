@@ -583,8 +583,8 @@ with no volumes, entry 0 and 0 blocks. The table may have a segment below the fi
 is such a copy, and it wins over the other volume. This build opens a volume with half of
 the copies read-only.
 
-Manifest 1 of a branch names a tree of snapshots with 0 nodes, and no other tree may have
-that. It means an empty tree, which the first commit stores.
+Manifest 1 of a branch names a tree of snapshots with 0 nodes, and no other tree and no other
+volume may have that. It means an empty tree, which the first commit stores.
 
 Nothing writes an entry yet ([V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l)): only tests make
 branches, all with slot 0.

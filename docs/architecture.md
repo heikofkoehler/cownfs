@@ -572,9 +572,12 @@ things.
 *Reading.* A segment from the first own one on is in the table of the branch. Below that, the
 [lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
 it. The table of that volume's newest manifest says where: the parent may have moved the segment, but
-never changes its number. If no table has it, it is lost, and the read gets an error.
+never changes its number. If no table has it, it is lost, and the read gets an error. So
+does the read of a block that is not live in that table any more: the compaction would leave it
+out, and it would read as zeros. A snapshot that is kept has all its blocks live there.
 
-- Opening a branch asks nothing of the other volumes. The first read of a
+- Opening a branch asks nothing of the other volumes. Its first owner has one commit to
+  make, which stores the empty tree of snapshots. The first read of a
   segment of each costs one listing and one manifest, and then the pages of its table on the
   way to the segment.
 - All branches in a process share what was read of a volume, as long as one of them is
