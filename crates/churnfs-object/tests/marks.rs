@@ -426,7 +426,7 @@ fn the_oldest_unsaved_change_counts() {
     oldest(first);
     v.net.heal();
     v.fs.commit_handle(&p).unwrap().write().unwrap();
-    v.fs.finish_sync(p);
+    v.fs.finish_sync(p).unwrap();
     oldest(third);
     assert_eq!(log.stored_to(), v.fs.last_seq().unwrap() - 1);
 
