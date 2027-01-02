@@ -794,8 +794,8 @@ the time it answers again.
 
 Every move, drain or restart that takes a volume to another node can **crash the
 kernel of a client** that has the volume mounted and is busy with it. With two clients
-of five programs each, Linux 6.8 crashed or froze once in about 15 moves, and as often
-with the server before 4.23. In some of these crashes it had freed what belongs to the
+of five programs each, Linux 6.8 crashed or froze once in about 15 moves, with and
+without the second address. In some of these crashes it had freed what belongs to the
 old node (the connection, the table of its requests) while requests still used it; the
 cause of others is not known. We have found no answer of a server that prevents this,
 and it also happened with the root of both nodes mounted on the client.
