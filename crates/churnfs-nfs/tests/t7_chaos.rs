@@ -172,6 +172,14 @@ fn chaos_loop(cycles: usize, writes_per_cycle: usize) {
 }
 
 /// PR-tier: 3 cycles, 5 writes each. Fast enough for CI.
+/// The nightly run takes more ports than there are.
+#[test]
+fn ports_do_not_run_out() {
+    for _ in 0..10_500 {
+        free_port();
+    }
+}
+
 #[test]
 fn t7_chaos_short() {
     chaos_loop(3, 5);
