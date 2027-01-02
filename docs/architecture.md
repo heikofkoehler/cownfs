@@ -159,7 +159,7 @@ close the connection. It looks only after the change was made, and again each ti
 said to wait. So a reply whose change was lost in a takeover or came after the last
 commit is never sent. If the commit fails for good, the operation that waited for it
 has the error, and what came after it in the compound is not in the reply. An open
-that this OPEN made is then taken back. Operations that change nothing run behind one
+that this OPEN made is then [taken back](v40-state-partitioning.md#41-shard-the-statemanager-itself). Operations that change nothing run behind one
 that waits. So do changes of names and attributes behind each other, and they share
 one commit; if it fails, the first of them has the error. Any other change begins once
 the one before it is durable.

@@ -268,7 +268,7 @@ mod tests {
             standby.write_all(&1u64.to_be_bytes()).unwrap();
             let mut answer = [0; 9];
             standby.read_exact(&mut answer).unwrap();
-            assert_eq!(&answer, b"\x02CWTL\x02\0\0\0");
+            assert_eq!(&answer, b"\x02CWTL\x04\0\0\0");
             let wait = Duration::from_secs(2);
             standby.set_read_timeout(Some(wait)).unwrap();
             let e = standby.read(&mut [0; 1]).unwrap_err();
@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The answers of a primary of version 1 (status, server ID, boot
-    /// generation, then records) and of a later one.
+    /// generation, then records) and of version 3.
     #[test]
     fn a_primary_of_another_version_is_not_lost() {
         for answer in [b"\x01\0\0\0\x07\0\0\0\x08", b"\x02CWTL\x03\0\0\0"] {
@@ -332,7 +332,7 @@ mod tests {
         let tailed = Arc::clone(&standby);
         std::thread::spawn(move || tail_forever(&addr, tailed, 1, || {}));
         let start = Instant::now();
-        let down = state.open_downgrade(&a.stateid, 3, 1, 0).unwrap();
+        let down = state.open_downgrade(&a.stateid, 3, 3, 0).unwrap();
         while standby.find_open(&down).is_none() {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
@@ -340,7 +340,7 @@ mod tests {
         for volume in [7, 8] {
             assert_eq!(standby.opens_of(&[volume; 16]).len(), 1);
         }
-        let again = standby.open_downgrade(&a.stateid, 3, 1, 0);
+        let again = standby.open_downgrade(&a.stateid, 3, 3, 0);
         assert_eq!(again.unwrap(), down);
         standby.close(&b.stateid, 4).unwrap();
     }

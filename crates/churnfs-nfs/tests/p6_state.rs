@@ -92,15 +92,15 @@ impl Ops {
         self.w.raw(stateid);
         self.n += 1;
     }
+    /// With a new lock owner: a step of the open owner.
     fn lock(
         &mut self,
         clientid: u64,
         locktype: u32,
         offset: u64,
         length: u64,
-        new_owner: bool,
-        open_stateid: Option<&[u8; 16]>,
-        lock_stateid: Option<&[u8; 16]>,
+        open_seqid: u32,
+        open_stateid: &[u8; 16],
         owner: &[u8],
     ) {
         self.w.u32(OP_LOCK);
@@ -108,17 +108,12 @@ impl Ops {
         self.w.bool(false); // reclaim
         self.w.u64(offset);
         self.w.u64(length);
-        self.w.bool(new_owner);
-        if new_owner {
-            self.w.u32(0); // open seqid
-            self.w.raw(open_stateid.unwrap());
-            self.w.u32(0); // lock seqid
-            self.w.u64(clientid); // lock_owner clientid
-            self.w.opaque(owner);
-        } else {
-            self.w.u32(1); // lock seqid
-            self.w.raw(lock_stateid.unwrap());
-        }
+        self.w.bool(true); // new lock owner
+        self.w.u32(open_seqid);
+        self.w.raw(open_stateid);
+        self.w.u32(0); // lock seqid
+        self.w.u64(clientid); // lock_owner clientid
+        self.w.opaque(owner);
         self.n += 1;
     }
     fn locku(&mut self, locktype: u32, stateid: &[u8; 16], offset: u64, length: u64) {
@@ -394,16 +389,7 @@ fn p6_state_gate() {
     };
     let mut ops = Ops::new();
     ops.putfh(&uuid, file_ino);
-    ops.lock(
-        cid1,
-        WRITE_LT,
-        0,
-        1000,
-        true,
-        Some(&sid1),
-        None,
-        b"lockowner1",
-    );
+    ops.lock(cid1, WRITE_LT, 0, 1000, 2, &sid1, b"lockowner1");
     let res = c.call(ops.finish());
     assert!(matches!(res[1], R::StateId(_)), "no lock stateid: {res:?}");
     println!("Client1 locked [0,1000)");
@@ -413,12 +399,12 @@ fn p6_state_gate() {
     // Client1 has DENY_WRITE, so client2 can't open for write. Let's have
     // client1 close and reopen without deny for the lock test.
     let mut ops = Ops::new();
-    ops.close(2, &sid1); // seqid 2 = next after OPEN's seqid 1
+    ops.close(3, &sid1); // after the OPEN (1) and the LOCK (2)
     c.call(ops.finish());
     // Reopen without deny.
     let mut ops = Ops::new();
     ops.putfh(&uuid, shared_ino);
-    ops.open_seqid(cid1, b"owner1", 0x03, b"file1", 3); // seqid 3 = next after CLOSE's 2
+    ops.open_seqid(cid1, b"owner1", 0x03, b"file1", 4);
     let res = c.call(ops.finish());
     let sid1b = match res[1] {
         R::StateId(s) => s,
@@ -437,16 +423,7 @@ fn p6_state_gate() {
     // Client1 locks [0,1000) WRITE.
     let mut ops = Ops::new();
     ops.putfh(&uuid, file_ino);
-    ops.lock(
-        cid1,
-        WRITE_LT,
-        0,
-        1000,
-        true,
-        Some(&sid1b),
-        None,
-        b"lockowner1",
-    );
+    ops.lock(cid1, WRITE_LT, 0, 1000, 5, &sid1b, b"lockowner1");
     let res = c.call(ops.finish());
     let lock_sid1 = match res[1] {
         R::StateId(s) => s,
@@ -456,16 +433,7 @@ fn p6_state_gate() {
     // Client2 tries to lock [500,1500) WRITE — should conflict.
     let mut ops = Ops::new();
     ops.putfh(&uuid, file_ino);
-    ops.lock(
-        cid1,
-        WRITE_LT,
-        500,
-        1000,
-        true,
-        Some(&sid2),
-        None,
-        b"lockowner2",
-    );
+    ops.lock(cid2, WRITE_LT, 500, 1000, 2, &sid2, b"lockowner2");
     let res = c.call(ops.finish());
     assert!(
         matches!(res[1], R::Err(NFS4ERR_DENIED)),
@@ -476,16 +444,7 @@ fn p6_state_gate() {
     // Client2 locks non-overlapping [2000,3000) — should succeed.
     let mut ops = Ops::new();
     ops.putfh(&uuid, file_ino);
-    ops.lock(
-        cid1,
-        WRITE_LT,
-        2000,
-        1000,
-        true,
-        Some(&sid2),
-        None,
-        b"lockowner2",
-    );
+    ops.lock(cid2, WRITE_LT, 2000, 1000, 3, &sid2, b"lockowner2");
     let res = c.call(ops.finish());
     assert!(matches!(res[1], R::StateId(_)), "lock failed: {res:?}");
     println!("Non-overlapping lock ok");
@@ -501,16 +460,7 @@ fn p6_state_gate() {
     // Now client2 can lock the previously-locked range.
     let mut ops = Ops::new();
     ops.putfh(&uuid, file_ino);
-    ops.lock(
-        cid2,
-        WRITE_LT,
-        0,
-        1000,
-        true,
-        Some(&sid2),
-        None,
-        b"lockowner2b",
-    );
+    ops.lock(cid2, WRITE_LT, 0, 1000, 4, &sid2, b"lockowner2b");
     let res = c.call(ops.finish());
     assert!(matches!(res[1], R::StateId(_)), "relock failed: {res:?}");
     println!("Lock after unlock ok");

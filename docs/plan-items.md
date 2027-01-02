@@ -240,7 +240,7 @@ core/{wanted,btree,store}.rs, core/engine/{mod,commit,files,dirs}.rs, server/{mo
 
 `Fs::foresee` runs the steps of an operation on a `Trial` of each tree, which reads what the operation will read and allocates nothing. An operation that gets another step on a tree needs it in its list too; the tests then find a read after the first step. Extended attributes and snapshots have no such list, and no NFS request needs one.
 
-Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15. `check_share` of an OPEN that truncates and the entry of its open are two steps until 4.5.
+Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
 
 ### 3.23 Remember replies across reconnects (M)
 
@@ -526,37 +526,31 @@ nfs/state/{mod,clients,opens,log}.rs, nfs/state_{log,wal}.rs, cluster.rs. How it
 
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
-A refused OPEN must not have changed the file.
+*Merged.*
 
-server/{ops_open,ops_names,exec,mod}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
+A refused OPEN could change the file, and the numbers of an open owner were hardly checked.
 
-From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
-
-From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is SHARE_DENIED.
-
-From 4.4: CLOSE and OPEN_DOWNGRADE accept every sequence number ahead of the owner's (`StateManager::step`), because steps that fail do not count yet, and OPEN accepts any. LOCK with a new lock owner is such a step too: its `open_seqid` belongs to the open owner, and `op_lock` ignores it today. It has to count here and not in 4.7, or every CLOSE after a first LOCK is refused. That repairs LOCK8b of pynfs. Count every step that RFC 7530 §9.1.7 counts, then accept the next number only, and answer a repeated OPEN with the first answer. Two things depend on today's rule: a repeated OPEN raises the state ID, so that `forget_open` of the first one does not take it away, and the test client sends 1 with every OPEN. Keep the 128 owners without an open. Three tests of pynfs fail since then, because a number far ahead is accepted: CLOSE3, OPDG4 and RPLY11.
-
-The other tests of pynfs that this item repairs are listed in `e2e/conformance/pynfs-expected.txt`: an owner that opens a file again against its own deny mode (OPEN21, OPEN25, OPEN30; RFC 7530 §9.9 makes no exception for the same owner, but p8_errors and p97_open_state expect one today), the sequence number of OPEN (OPEN31), and OPEN_DOWNGRADE to a mode that was never opened (OPDG2, OPDG3). Take their lines out.
-
-Also, found on 2027-01-01 by reading: CREATE, OPEN with create, LINK and RENAME accept the name `.snapshots`. The file is made, but LOOKUP of that name always leads to the snapshots, so nobody can open it again. Refuse the name with EXIST in every live directory, and `.branches` in the root of a volume, which decision 21 needs. REMOVE and RENAME away from these names must go on to work, so that what exists can be rescued. Test both.
+nfs/state/{steps,opens,clients,log}.rs, server/{ops_open,ops_names,exec,waiting}.rs. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 3. CREATE, OPEN with create, LINK and RENAME refuse the name `.snapshots` in every live directory, and `.branches` in the root of a volume, with EXIST.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
-An owner needs several ranges.
+*Merged.*
 
-New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
+An owner could have one range only, and LOCK looked at the locks of all clients.
 
-From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
-
-From 4.4: the order of locks is at the top of nfs/state/mod.rs. `conflict`, the lock for the check of byte-range locks, and the scans of all buckets in `lock()` and `find_lock_key()` end here: give locks a table by file like `Opens`, with the same rules (bucket of the client first, a change goes to the log before the shard is released). Another record of a lock needs another version of the records.
+nfs/state/{locks,table,clients,log}.rs. PS-11. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 4. A replay does the same with a range as the operation. `locks_of(volume)` is for 4.10, 4.14 and V2.3.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
-The second range of an owner is lost after a crash today.
+An owner that has a lock already cannot name it in a LOCK or in a reclaim.
 
 nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
+
+From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID.
+
+From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
 
 The tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
 
@@ -576,6 +570,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 
 From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
 
+From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
+
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
@@ -591,6 +587,8 @@ From 4.4: `opens_of(volume)` gives the opens of one volume without a look at oth
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 
 From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
+
+From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
 
 *Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
 
@@ -613,6 +611,8 @@ Also the questions on which checkpoints and forks by mkdir rest ([design](volume
 - After a takeover of an address, is a CREATE sent again with the same number? And with which one after DELAY?
 - Which tools open a fork by accident (`ls -l`, `du`, `find`, `cp -a`), and what do `mkdir -m` and `install -d` do?
 - Does the mount appear when a program in a container opens the fork, and can it be given to another container?
+
+From 4.5: which number do Linux and macOS send after each error of OPEN, CLOSE, OPEN_DOWNGRADE and LOCK, and after a reply that ends before the operation? The server accepts both possible ones, so a test should only find that no owner gets BAD_SEQID, also after DELAY, GRACE and a lost connection. From memory, not tried: Linux counts every error but those in the list of RFC 7530 §9.1.7, and starts a new owner after BAD_SEQID for an OPEN, but gives up on a CLOSE; macOS also does not count OLD_STATEID. And which modes does macOS name in OPEN_DOWNGRADE? Modes that were never opened together get INVAL now (§16.19).
 
 *Local log*: what does a program see that holds a lock when the reclaim is refused, and what does one see that only has the file open when the file is gone or shorter? The log design assumes an error for the first (from memory).
 
@@ -643,6 +643,8 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 One bad volume must not take the others down.
 
 nfs/{cluster,slot}.rs, binary. Close the gate, drop Fs, state, threads and cache, update the heartbeat. A half-applied change reopens the volume under a new epoch and verifier. Exit the process if the teardown exceeds its time limit.
+
+From 4.5: an owner can have opens in several volumes, and its last step may be in the one that goes. Whoever drops the opens of a volume has to set `Owner::loose`, so that the owner can go on with any number ahead.
 
 Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
 
@@ -1239,8 +1241,6 @@ A client that lost its lock can still overwrite the new holder's data.
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
 
 From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
-
-From 3.27: after an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. Do not refuse that one as old.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
