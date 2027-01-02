@@ -7,6 +7,10 @@
 # Needs Docker with privileged containers and a kernel with an NFSv4.0 client.
 # COMPOSE_PROJECT_NAME and CHURNFS_NET give a second run names and a subnet of its
 # own. All it creates has names that begin with the project, and is removed.
+#
+# MOVES=<n> moves the volume n times, not twice, with two busy clients. Run that
+# in a virtual machine of its own: it can crash the kernel of the client
+# (docs/architecture.md, "What a move can do to a Linux client").
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +30,7 @@ compose() { docker compose -f deploy/compose.yaml --env-file "$tmp/compose.env" 
 # All containers that exist now. By name: another run may have a longer project.
 containers() {
   local c
-  for c in rustfs-1 bucket-1 n1-1 n2-1 solo waiting client systemd; do
+  for c in rustfs-1 bucket-1 n1-1 n2-1 solo waiting client client2 systemd; do
     if docker container inspect "$p-$c" >/dev/null 2>&1; then echo "$p-$c"; fi
   done
 }
@@ -42,10 +46,11 @@ clean_up() {
       docker logs --tail 60 "$c" 2>&1
     done
     docker exec "$p-systemd" journalctl --no-pager -n 100
-    docker exec "$p-client" sh -c 'head -n 20 /tmp/errors; dmesg | grep -i nfs | tail -n 20'
+    for c in client client2; do docker exec "$p-$c" sh -c 'head -n 20 /tmp/errors-*'; done
+    docker exec "$p-client" sh -c 'dmesg | grep -i nfs | tail -n 20'
   fi
   # The clients first, while their servers still answer.
-  docker rm -f "$p-client" "$p-systemd" >/dev/null 2>&1
+  docker rm -f "$p-client" "$p-client2" "$p-systemd" >/dev/null 2>&1
   docker rm -f "$p-solo" "$p-waiting" "$p-help" >/dev/null 2>&1
   compose --profile tools down -v --remove-orphans >/dev/null 2>&1
   docker rmi -f "$tester" "$image" >/dev/null 2>&1
@@ -75,6 +80,7 @@ until_ok() {
 
 # A hard mount waits for ever: timeout ends the command.
 client() { docker exec "$p-client" timeout -k 5 900 "$@"; }
+client2() { docker exec "$p-client2" timeout -k 5 900 "$@"; }
 machine() { docker exec "$p-systemd" timeout -k 5 900 "$@"; }
 # write_file <where> <file>, and sum <where> <file>. Direct: what the client has
 # in its cache would prove nothing.
@@ -201,10 +207,22 @@ same "the file after the restart" "$(sum client /mnt/n1/vol1/file)" "$vol1"
 same "the file of the server alone after the restart" "$(sum client /mnt/solo/file)" "$alone"
 
 begin "restart one node after the other, with files open"
-# One file is held open and written to, one is opened by its name each time, and
-# one is held open and not used. No call may fail: the mount is hard.
-docker exec -i "$p-client" sh -c 'cat >/tmp/files.sh' <<'SCRIPT'
-cd /mnt/n1/vol1 || exit
+# Each program holds one file open and writes to it, opens one by its name each
+# time, and has one open that it does not use. No call may fail: the mount is
+# hard.
+clients=client programs=1
+if [ -n "${MOVES:-}" ]; then
+  # Many requests are on their way when the volume moves.
+  clients="client client2" programs="1 2 3"
+  docker run -d --name "$p-client2" --init --privileged --network "${p}_net" "$tester" \
+    sleep infinity
+  mount_at client2 "$net.12" /mnt/n1
+  mount_at client2 "$net.11" /mnt/n2
+fi
+for c in $clients; do
+  docker exec -i "$p-$c" sh -c 'cat >/tmp/files.sh' <<'SCRIPT'
+me=$1
+mkdir -p "/mnt/n1/vol1/$me" && cd "/mnt/n1/vol1/$me" || exit
 exec 3>used 4>idle
 n=0
 until [ -e /tmp/stop ]; do
@@ -212,20 +230,36 @@ until [ -e /tmp/stop ]; do
   echo "$n" >named
   cat named >/dev/null
   n=$((n + 1))
-  echo "$n" >/tmp/rounds.new
-  mv /tmp/rounds.new /tmp/rounds
+  echo "$n" >"/tmp/new-$me"
+  mv "/tmp/new-$me" "/tmp/rounds-$me"
   sleep 0.1
 done
 echo end | dd conv=fsync status=none >&4
 exec 3>&- 4>&-
 SCRIPT
+done
 gave_up() { client dmesg | grep -c 'migration recovery failed' || true; }
 before=$(gave_up)
-docker exec -d "$p-client" bash -c 'bash /tmp/files.sh 2>/tmp/errors; touch /tmp/ended'
-rounds_are() { [ "$(client cat /tmp/rounds)" -ge "$1" ]; }
-until_ok 900 rounds_are 1
-# The round that was under way has ended, and a whole one has followed.
-goes_on() { until_ok 900 rounds_are $(($(client cat /tmp/rounds) + 2)); }
+for c in $clients; do
+  for k in $programs; do
+    docker exec -d "$p-$c" bash -c \
+      "bash /tmp/files.sh $c-$k 2>/tmp/errors-$c-$k; touch /tmp/ended-$c-$k"
+  done
+done
+rounds_are() { [ "$("$1" cat "/tmp/rounds-$2")" -ge "$3" ]; }
+# In each program the round that was under way has ended, and a whole one has
+# followed.
+goes_on() {
+  local c k
+  for c in $clients; do
+    for k in $programs; do
+      until_ok 900 rounds_are "$c" "$c-$k" $(($("$c" cat "/tmp/rounds-$c-$k") + 2))
+    done
+  done
+}
+for c in $clients; do
+  for k in $programs; do until_ok 900 rounds_are "$c" "$c-$k" 1; done
+done
 is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$p-$1-1")" = healthy ]; }
 # The node that took the volume last.
 owner() {
@@ -240,7 +274,7 @@ for n in n1 n2; do
   until_ok 600 is_healthy "$n"
   goes_on
 done
-for i in there back; do
+for i in $(seq "${MOVES:-2}"); do
   from=$(owner)
   if [ "$from" = n1 ]; then to=n2; else to=n1; fi
   echo "move $i: $from to $to"
@@ -250,16 +284,21 @@ for i in there back; do
   # It ends after the move, and Docker starts it again.
   until_ok 600 is_healthy "$from"
 done
-client touch /tmp/stop
-until_ok 900 client test -e /tmp/ended
-same "errors of the client" "$(client head -n 20 /tmp/errors)" ""
-same "the file that was idle" "$(client cat /mnt/n2/vol1/idle)" end
+for c in $clients; do
+  "$c" touch /tmp/stop
+  for k in $programs; do
+    until_ok 900 "$c" test -e "/tmp/ended-$c-$k"
+    same "errors of $c-$k" "$("$c" head -n 20 "/tmp/errors-$c-$k")" ""
+    same "the file that was idle" "$(client cat "/mnt/n2/vol1/$c-$k/idle")" end
+  done
+done
 same "moves that the kernel gave up" "$(gave_up)" "$before"
 
 begin "check the volumes"
 client umount /mnt/solo
 client umount -R /mnt/n1
 client umount -R /mnt/n2
+if [ -n "${MOVES:-}" ]; then client2 umount -R /mnt/n1 /mnt/n2; fi
 compose stop n1 n2
 docker stop -t 90 "$p-solo"
 compose run --rm tools churnfs-fsck s3://churnfs/ns/vol1
