@@ -66,7 +66,7 @@ fn wal_replay_restores_state() {
     let uuid = {
         let mut fs = Fs::format(&img, 8192).expect("format");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
 
     let port = free_port();
@@ -144,7 +144,7 @@ fn locked_ranges_survive_a_restart() {
     let img = dir.join(format!("churnfs-wal-locks-{pid}.img"));
     let wal = dir.join(format!("churnfs-wal-locks-{pid}.wal"));
     let _ = std::fs::remove_file(&wal);
-    let uuid = Fs::format(&img, 8192).expect("format").uuid();
+    let uuid = common::close_image(Fs::format(&img, 8192).expect("format"), &img);
     let port = free_port();
     let mut server = start(&img, port, &wal);
     let addr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -248,7 +248,7 @@ fn wal_of_another_version_stops_the_start() {
     let img = dir.join(format!("churnfs-wal-old-{pid}.img"));
     let wal = dir.join(format!("churnfs-wal-old-{pid}.wal"));
     let _ = std::fs::remove_file(&img);
-    Fs::format(&img, 8192).expect("format");
+    common::close_image(Fs::format(&img, 8192).expect("format"), &img);
     let volume = std::fs::read(&img).unwrap();
     let mut old = b"CWAL\x01\0\0\0\x4d\0\0\0\x01".to_vec();
     old.resize(40, 0);
@@ -264,7 +264,7 @@ fn wal_of_another_version_stops_the_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = format!(
-        "error: state WAL {}: open state of version 1, this build reads 6: \
+        "error: state WAL {}: open state of version 1, this build reads 7: \
          delete the file or start the build that wrote it",
         wal.display()
     );

@@ -16,6 +16,7 @@ use crate::block::BlockDevice;
 use crate::btree::{Node, NodeId, NodeStore};
 use crate::checksum::checksum;
 use crate::engine::{wrong, Fate, Newest, Wrong};
+use crate::space::BlockUse;
 use crate::BLOCK_SIZE;
 
 /// Errors from the storage layer.
@@ -876,10 +877,10 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         let (block, gen) = {
             let mut shared = self.shared.lock().unwrap();
             let block = match shared.space.bump_mut().filter(|_| self.apart) {
-                Some(bump) => bump.alloc_beyond(),
+                Some(bump) => bump.alloc_beyond(BlockUse::Node),
                 None => shared
                     .space
-                    .alloc()
+                    .alloc(BlockUse::Node)
                     .map_err(StoreError::Io)?
                     .ok_or(StoreError::NoSpace)?,
             };
@@ -1257,7 +1258,9 @@ mod tests {
                     let taken: Vec<u64> = {
                         let mut sh = td.shared.lock().unwrap();
                         let n = sh.space.free_count().saturating_sub(free);
-                        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+                        (0..n)
+                            .map(|_| sh.space.alloc(BlockUse::Node).unwrap().unwrap())
+                            .collect()
                     };
                     let k = (k * 17 + seed) % 61;
                     let r = match seed % 2 {
@@ -1387,8 +1390,9 @@ mod tests {
                 let (taken, changes) = {
                     let mut sh = td.shared.lock().unwrap();
                     let n = sh.space.free_count() - free;
-                    let taken: Vec<u64> =
-                        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect();
+                    let taken: Vec<u64> = (0..n)
+                        .map(|_| sh.space.alloc(BlockUse::Node).unwrap().unwrap())
+                        .collect();
                     (taken, sh.pending_free[0].len())
                 };
                 let mut got = Vec::new();
@@ -1695,7 +1699,7 @@ mod tests {
     fn max_keys_sanity() {
         // (key size, value size, min-degree) for each engine tree.
         assert!(2 * 13 - 1 <= max_keys_per_node(8, 128)); // inodes
-        assert!(2 * 7 - 1 <= max_keys_per_node(264, 16)); // dirs
+        assert!(2 * 23 - 1 <= max_keys_per_node(17, 55)); // dirs
         assert!(2 * 42 - 1 <= max_keys_per_node(16, 16)); // extents
         assert!(2 * 14 - 1 <= max_keys_per_node(8, 124)); // snapshots
     }

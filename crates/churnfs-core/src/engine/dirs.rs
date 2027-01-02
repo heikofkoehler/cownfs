@@ -1,15 +1,230 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
+//!
+//! A directory is sorted by the hash of its names, not by the names. Where a
+//! name is follows from the key of the volume, the inode of the directory,
+//! the name, and which other names with this hash were there when it came:
+//! nothing else, and no counter. So a replay of the same changes finds the
+//! same place for each name. An entry never moves while it is there.
+//!
+//! `.` and `..` are not stored: [`Inode::parent`] says what they are.
 
 use super::{
-    check_new_size, Ahead, Change, DirEnt, DirKey, DirTree, ExtentKey, Fs, FsError, Inode, Op,
-    SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
+    check_new_size, Ahead, Change, DirEnt, DirKey, DirRecord, DirTree, ExtentKey, Fs, FsError,
+    Inode, Op, SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO, T_DIR, XATTR_FILE,
 };
 use crate::btree::Step;
+use crate::siphash::name_hash;
+use crate::store::BlockCodec;
 use crate::BLOCK_SIZE;
 
+/// Bytes of a name in its first record, and where they begin.
+const FIRST: usize = DirRecord::SIZE - NAME_AT;
+const NAME_AT: usize = 10;
+
+/// The most records of a name.
+const MAX_PARTS: usize = parts_of(255) as usize;
+
+// What is left of a node that was split takes the other records of a name
+// without another split. `Change::Names` counts on it.
+const _: () = assert!(MAX_PARTS < T_DIR - 1);
+
+/// How many records a name of `len` bytes needs.
+const fn parts_of(len: usize) -> u8 {
+    1 + len.saturating_sub(FIRST).div_ceil(DirRecord::SIZE) as u8
+}
+
+/// An entry as a listing gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The listing goes on behind this. Above 2 and below 2^63, and the same
+    /// as long as the entry is there ([`DirKey::slot`]).
+    pub cookie: u64,
+    pub name: Vec<u8>,
+    pub ino: u64,
+    pub typ: u8,
+}
+
+/// Where a name is in the tree, or where it would go.
+pub(super) struct Place {
+    dir: u64,
+    /// None: it is not there, and 256 others with its hash are.
+    slot: Option<u64>,
+    parts: u8,
+    ent: Option<DirEnt>,
+}
+
+impl Place {
+    pub(super) fn key(&self, part: u8) -> DirKey {
+        DirKey {
+            dir: self.dir,
+            slot: self.slot.expect("a change looks for room first"),
+            part,
+        }
+    }
+
+    /// There is room for the name. As with any other lack of space, nothing
+    /// was changed if not.
+    fn check_room(&self) -> Result<(), FsError> {
+        self.slot.map(drop).ok_or(FsError::NoSpace)
+    }
+
+    fn put_step(&self) -> Step<DirKey, DirRecord> {
+        Step::PutRange(self.key(0), self.key(self.parts - 1))
+    }
+
+    fn drop_step(&self) -> Step<DirKey, DirRecord> {
+        match self.parts {
+            1 => Step::Remove(self.key(0)),
+            n => Step::RemoveRange(self.key(0), self.key(n - 1)),
+        }
+    }
+}
+
+/// Look for `name` in `dir`. `.` and `..` are no names here.
+pub(super) fn place(
+    dirs: &DirTree,
+    key: &[u8; 16],
+    dir: u64,
+    name: &[u8],
+) -> Result<Place, FsError> {
+    let wrong = name.is_empty() || name.len() > 255 || name.contains(&b'/') || name.contains(&0);
+    if wrong || matches!(name, b"." | b"..") {
+        return Err(FsError::BadName);
+    }
+    let first = name_hash(key, dir, name) << 8;
+    let at = |slot, part| DirKey { dir, slot, part };
+    let group = dirs.range(&at(first, 0), &at(first | 255, u8::MAX))?;
+    let group = whole_names(&group)?;
+    let place = |slot, ent| Place {
+        dir,
+        slot,
+        parts: parts_of(name.len()),
+        ent,
+    };
+    if let Some(e) = group.iter().find(|e| e.name == name) {
+        let (ino, typ) = (e.ino, e.typ);
+        return Ok(place(Some(e.cookie), Some(DirEnt { ino, typ })));
+    }
+    // The lowest number that no other has. They are sorted.
+    let taken = group
+        .iter()
+        .zip(first..)
+        .take_while(|(e, n)| e.cookie == *n);
+    let n = taken.count() as u64;
+    Ok(place((n < 256).then_some(first | n), None))
+}
+
+/// What `name` is in the directory `ino` with this `inode`.
+pub(super) fn look_in(
+    dirs: &DirTree,
+    key: &[u8; 16],
+    ino: u64,
+    inode: &Inode,
+    name: &[u8],
+) -> Result<Option<(u64, u8)>, FsError> {
+    if inode.ftype != FTYPE_DIR {
+        return Err(FsError::NotDir);
+    }
+    match name {
+        b"." => Ok(Some((ino, FTYPE_DIR))),
+        b".." => Ok(Some((inode.parent, FTYPE_DIR))),
+        _ => Ok(place(dirs, key, ino, name)?.ent.map(|e| (e.ino, e.typ))),
+    }
+}
+
+/// The records of a name.
+fn records_of(name: &[u8], ent: DirEnt) -> impl Iterator<Item = DirRecord> + '_ {
+    let (head, rest) = name.split_at(name.len().min(FIRST));
+    let mut first = [0; DirRecord::SIZE];
+    first[..8].copy_from_slice(&ent.ino.to_le_bytes());
+    first[8] = ent.typ;
+    first[9] = name.len() as u8;
+    first[NAME_AT..NAME_AT + head.len()].copy_from_slice(head);
+    let rest = rest.chunks(DirRecord::SIZE).map(|part| {
+        let mut r = [0; DirRecord::SIZE];
+        r[..part.len()].copy_from_slice(part);
+        DirRecord(r)
+    });
+    std::iter::once(DirRecord(first)).chain(rest)
+}
+
+/// The entry with these records, which are all that the tree has of it.
+pub(super) fn whole_name(records: &[(DirKey, DirRecord)]) -> Result<Listed, FsError> {
+    let (key, first) = &records[0];
+    let len = first.0[9] as usize;
+    let parts = records.iter().map(|(k, _)| k.part);
+    if len == 0 || !parts.eq(0..parts_of(len)) {
+        let (dir, slot) = (key.dir, key.slot);
+        return Err(FsError::Corrupt(format!(
+            "directory {dir}: the name at {slot:#x} is not whole"
+        )));
+    }
+    let rest = records[1..].iter().flat_map(|(_, r)| r.0);
+    let name = first.0[NAME_AT..].iter().copied().chain(rest);
+    Ok(Listed {
+        cookie: key.slot,
+        name: name.take(len).collect(),
+        ino: u64::from_le_bytes(first.0[..8].try_into().expect("8 bytes")),
+        typ: first.0[8],
+    })
+}
+
+/// The entries with these records of one directory.
+fn whole_names(records: &[(DirKey, DirRecord)]) -> Result<Vec<Listed>, FsError> {
+    let names = records.chunk_by(|(a, _), (b, _)| a.slot == b.slot);
+    names.map(whole_name).collect()
+}
+
+/// Is it the file behind the extended attributes, which nobody sees?
+fn is_hidden(dir: u64, e: &Listed) -> bool {
+    dir == ROOT_INO && e.name == XATTR_FILE
+}
+
+/// All entries of `dir`, see [`Fs::readdir`].
+pub(super) fn names_of(dirs: &DirTree, dir: u64) -> Result<Vec<(Vec<u8>, u64, u8)>, FsError> {
+    let (lo, hi) = behind(dir, 0);
+    let names = whole_names(&dirs.range(&lo, &hi)?)?.into_iter();
+    let names = names.filter(|e| !is_hidden(dir, e));
+    let mut names: Vec<_> = names.map(|e| (e.name, e.ino, e.typ)).collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// The keys of all entries of `dir` with a cookie above `after`.
+fn behind(dir: u64, after: u64) -> (DirKey, DirKey) {
+    // No record has this part.
+    let part = u8::MAX;
+    let at = |slot| DirKey { dir, slot, part };
+    (at(after), at(u64::MAX))
+}
+
+/// A page of the directory `dir` in `dirs`, see [`Fs::readdir_paged`].
+pub(super) fn page_of(
+    dirs: &DirTree,
+    dir: u64,
+    after: u64,
+    limit: usize,
+) -> Result<(Vec<Listed>, bool), FsError> {
+    let (lo, hi) = behind(dir, after);
+    // Enough for one name that is hidden, one that is seen however long it
+    // is, and the beginning of the next one.
+    let want = limit.saturating_add(MAX_PARTS + 1);
+    let mut records = dirs.range_limit(&lo, &hi, want)?;
+    let mut more = records.len() == want;
+    if more {
+        // Of the last name there may be more than this.
+        let last = records[want - 1].0.slot;
+        records.truncate(records.partition_point(|(k, _)| k.slot < last));
+    }
+    let mut page = whole_names(&records)?;
+    page.retain(|e| !is_hidden(dir, e));
+    more |= page.len() > limit;
+    page.truncate(limit);
+    Ok((page, more))
+}
+
 impl Fs {
-    /// Create the root directory (inode, `.` and `..`) of a fresh
-    /// filesystem.
+    /// Create the root directory of a fresh filesystem.
     pub(super) fn insert_root_dir(&mut self) -> Result<(), FsError> {
         let now = self.now();
         let mut root = Inode {
@@ -29,33 +244,39 @@ impl Fs {
         };
         self.stamp(&mut root, now);
         self.inodes.insert(ROOT_INO, root)?;
-        self.dirs.insert(
-            DirKey::new(ROOT_INO, b".")?,
-            DirEnt {
-                ino: ROOT_INO,
-                typ: FTYPE_DIR,
-            },
-        )?;
-        self.dirs.insert(
-            DirKey::new(ROOT_INO, b"..")?,
-            DirEnt {
-                ino: ROOT_INO,
-                typ: FTYPE_DIR,
-            },
-        )?;
-
         Ok(())
     }
 
+    pub(super) fn place(&self, dir: u64, name: &[u8]) -> Result<Place, FsError> {
+        place(&self.dirs, &self.sb.name_key, dir, name)
+    }
+
+    /// Add a name that is not there.
+    pub(super) fn put_name(&mut self, p: &Place, name: &[u8], ent: DirEnt) -> Result<(), FsError> {
+        for (part, record) in (0..).zip(records_of(name, ent)) {
+            self.dirs.insert(p.key(part), record)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drop_name(&mut self, p: &Place) -> Result<(), FsError> {
+        match p.parts {
+            1 => drop(self.dirs.remove(&p.key(0))?),
+            n => drop(self.dirs.remove_range(&p.key(0), &p.key(n - 1), |_| ())?),
+        }
+        Ok(())
+    }
+
+    /// Has the directory no entry, not even the hidden one?
+    fn is_empty_dir(&self, ino: u64) -> Result<bool, FsError> {
+        let (lo, hi) = behind(ino, 0);
+        Ok(self.dirs.range_limit(&lo, &hi, 1)?.is_empty())
+    }
+
+    /// The inode and the type of `name`; also of `.` and `..`.
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<Option<(u64, u8)>, FsError> {
         let p = self.getattr(parent)?;
-        if p.ftype != FTYPE_DIR {
-            return Err(FsError::NotDir);
-        }
-        Ok(self
-            .dirs
-            .get(&DirKey::new(parent, name)?)?
-            .map(|e| (e.ino, e.typ)))
+        look_in(&self.dirs, &self.sb.name_key, parent, &p, name)
     }
 
     /// Of `attrs` the size and the times count.
@@ -74,10 +295,11 @@ impl Fs {
         if p.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let key = DirKey::new(parent, name)?;
-        if self.dirs.get(&key)?.is_some() {
+        let place = self.place(parent, name)?;
+        if place.ent.is_some() {
             return Err(FsError::AlreadyExists);
         }
+        place.check_room()?;
         let size = attrs.size.unwrap_or(0);
         check_new_size(0, size)?;
         // Quota: a new inode charges 1 block, and its size like any other.
@@ -85,14 +307,9 @@ impl Fs {
         self.check_quota(uid, blocks)?;
         self.check_space(Change::Names)?;
         let ino = self.next_inode_number()?;
-        let mut dirs = vec![Step::Put(key.clone())];
-        if ftype == FTYPE_DIR {
-            dirs.push(Step::Put(DirKey::new(ino, b".")?));
-            dirs.push(Step::Put(DirKey::new(ino, b"..")?));
-        }
         self.foresee(Ahead {
             inodes: vec![Step::Put(parent), Step::Put(ino)],
-            dirs,
+            dirs: vec![place.put_step()],
             ..Default::default()
         })?;
         self.next_inode += 1;
@@ -115,23 +332,7 @@ impl Fs {
         };
         self.stamp(&mut inode, now);
         self.inodes.insert(ino, inode)?;
-        self.dirs.insert(key, DirEnt { ino, typ: ftype })?;
-        if ftype == FTYPE_DIR {
-            self.dirs.insert(
-                DirKey::new(ino, b".")?,
-                DirEnt {
-                    ino,
-                    typ: FTYPE_DIR,
-                },
-            )?;
-            self.dirs.insert(
-                DirKey::new(ino, b"..")?,
-                DirEnt {
-                    ino: parent,
-                    typ: FTYPE_DIR,
-                },
-            )?;
-        }
+        self.put_name(&place, name, DirEnt { ino, typ: ftype })?;
         self.add_usage(uid, blocks);
         Ok(ino)
     }
@@ -235,10 +436,11 @@ impl Fs {
         if p.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let key = DirKey::new(parent, name)?;
-        if self.dirs.get(&key)?.is_some() {
+        let place = self.place(parent, name)?;
+        if place.ent.is_some() {
             return Err(FsError::AlreadyExists);
         }
+        place.check_room()?;
         self.check_quota(uid, Self::blocks_for_size(target.len() as u64))?;
         // The same goes for the space.
         let blocks = target.len().div_ceil(BLOCK_SIZE) as u64;
@@ -248,7 +450,7 @@ impl Fs {
         self.ensure_pinned()?;
         self.foresee(Ahead {
             inodes: vec![Step::Put(parent), Step::Put(ino)],
-            dirs: vec![Step::Put(key)],
+            dirs: vec![place.put_step()],
             extents: vec![Step::PutRange(block(0), block(blocks))],
             ..Default::default()
         })?;
@@ -272,8 +474,8 @@ impl Fs {
     }
 
     pub(super) fn do_unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        let key = DirKey::new(parent, name)?;
-        let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
+        let place = self.place(parent, name)?;
+        let ent = place.ent.ok_or(FsError::NotFound)?;
         if ent.typ == FTYPE_DIR {
             // rmdir() is the way to remove directories.
             return Err(FsError::Invalid("is a directory".into()));
@@ -285,7 +487,7 @@ impl Fs {
         self.check_space(Change::Unlink)?;
         let mut ahead = Ahead {
             inodes: vec![Step::Put(ent.ino), Step::Put(parent)],
-            dirs: vec![Step::Remove(key.clone())],
+            dirs: vec![place.drop_step()],
             ..Default::default()
         };
         ahead.drop_link(ent.ino, &inode);
@@ -293,7 +495,7 @@ impl Fs {
         let now = self.now();
         self.touch(ent.ino, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
-        self.dirs.remove(&key)?;
+        self.drop_name(&place)?;
         self.drop_link(ent.ino, inode)
     }
 
@@ -312,27 +514,23 @@ impl Fs {
         if inode.ftype == FTYPE_DIR {
             return Err(FsError::Invalid("cannot hard-link a directory".into()));
         }
-        let key = DirKey::new(parent, name)?;
-        if self.dirs.get(&key)?.is_some() {
+        let place = self.place(parent, name)?;
+        if place.ent.is_some() {
             return Err(FsError::AlreadyExists);
         }
+        place.check_room()?;
         let mut p = self.getattr_mut(parent)?;
         self.check_space(Change::Names)?;
         self.foresee(Ahead {
             inodes: vec![Step::Put(target), Step::Put(parent)],
-            dirs: vec![Step::Put(key.clone())],
+            dirs: vec![place.put_step()],
             ..Default::default()
         })?;
         let now = self.now();
         self.touch(target, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
-        self.dirs.insert(
-            key,
-            DirEnt {
-                ino: target,
-                typ: inode.ftype,
-            },
-        )?;
+        let (ino, typ) = (target, inode.ftype);
+        self.put_name(&place, name, DirEnt { ino, typ })?;
         inode.nlink += 1;
         self.inodes.replace(&target, inode)?;
         Ok(())
@@ -343,17 +541,15 @@ impl Fs {
     }
 
     pub(super) fn do_rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        let key = DirKey::new(parent, name)?;
-        let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
+        let place = self.place(parent, name)?;
+        let ent = place.ent.ok_or(FsError::NotFound)?;
         if ent.typ != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
         if ent.ino == ROOT_INO {
             return Err(FsError::Invalid("cannot remove root".into()));
         }
-        let (lo, hi) = DirKey::range_for(ent.ino);
-        // Only "." and ".." may remain. A third entry is enough to know.
-        if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
+        if !self.is_empty_dir(ent.ino)? {
             return Err(FsError::NotEmpty);
         }
         let mut p = self.getattr_mut(parent)?;
@@ -361,17 +557,15 @@ impl Fs {
         self.check_space(Change::Rmdir)?;
         let mut ahead = Ahead {
             inodes: vec![Step::Put(ent.ino), Step::Put(parent)],
+            dirs: vec![place.drop_step()],
             ..Default::default()
         };
-        ahead.drop_dir(ent.ino)?;
-        ahead.dirs.push(Step::Remove(key.clone()));
+        ahead.drop_dir(ent.ino);
         self.foresee(ahead)?;
         let now = self.now();
         self.touch(ent.ino, &mut victim, now)?;
         self.touch_dir(parent, &mut p, now)?;
-        self.dirs.remove(&DirKey::new(ent.ino, b".")?)?;
-        self.dirs.remove(&DirKey::new(ent.ino, b"..")?)?;
-        self.dirs.remove(&key)?;
+        self.drop_name(&place)?;
         // Directory nlink drops by 2 (".." of the child pointed here, plus
         // the named link); v1 keeps it simple: remove the inode directly.
         // Release quota for the directory inode.
@@ -417,14 +611,15 @@ impl Fs {
         dp: u64,
         dn: &[u8],
     ) -> Result<(), FsError> {
-        let skey = DirKey::new(sp, sn)?;
-        let ent = self.dirs.get(&skey)?.ok_or(FsError::NotFound)?;
+        let source = self.place(sp, sn)?;
+        let ent = source.ent.ok_or(FsError::NotFound)?;
         let d = self.getattr(dp)?;
         if d.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let dkey = DirKey::new(dp, dn)?;
-        if skey == dkey {
+        // While the source is still there: its number is not free yet.
+        let target = self.place(dp, dn)?;
+        if (sp, sn) == (dp, dn) {
             return Ok(()); // no-op
         }
         // Refuse to move a directory into its own subtree.
@@ -440,7 +635,7 @@ impl Fs {
                 cur = self.getattr(cur)?.parent;
             }
         }
-        let existing = self.dirs.get(&dkey)?;
+        let existing = target.ent;
         if let Some(e) = &existing {
             // Two names of one file: RFC 7530 (16.26) wants both to stay.
             if e.ino == ent.ino {
@@ -451,6 +646,7 @@ impl Fs {
                 return Err(FsError::AlreadyExists);
             }
         }
+        target.check_room()?;
         // Look at every inode that changes before the first change.
         let mut from = self.getattr_mut(sp)?;
         let mut to = self.getattr_mut(dp)?;
@@ -459,8 +655,7 @@ impl Fs {
         if let Some(existing) = existing {
             victim = Some((existing.ino, self.getattr_mut(existing.ino)?));
             if existing.typ == FTYPE_DIR {
-                let (lo, hi) = DirKey::range_for(existing.ino);
-                if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
+                if !self.is_empty_dir(existing.ino)? {
                     return Err(FsError::NotEmpty);
                 }
             } else {
@@ -479,16 +674,16 @@ impl Fs {
         if let Some((ino, inode)) = &victim {
             ahead.inodes.push(Step::Put(*ino));
             match inode.ftype {
-                FTYPE_DIR => ahead.drop_dir(*ino)?,
+                FTYPE_DIR => ahead.drop_dir(*ino),
                 _ => ahead.drop_link(*ino, inode),
             }
         }
         ahead.inodes.push(Step::Put(ent.ino));
-        ahead.dirs.push(Step::Remove(skey.clone()));
-        ahead.dirs.push(Step::Put(dkey.clone()));
-        if ent.typ == FTYPE_DIR {
-            ahead.dirs.push(Step::Put(DirKey::new(ent.ino, b"..")?));
-        }
+        ahead.dirs.push(source.drop_step());
+        ahead.dirs.push(match existing {
+            Some(_) => Step::Put(target.key(0)),
+            None => target.put_step(),
+        });
         self.foresee(ahead)?;
         let now = self.now();
         if let Some((ino, inode)) = &mut victim {
@@ -501,8 +696,6 @@ impl Fs {
         self.touch_dir(dp, &mut to, now)?;
         if let Some((ino, inode)) = victim {
             if inode.ftype == FTYPE_DIR {
-                self.dirs.remove(&DirKey::new(ino, b".")?)?;
-                self.dirs.remove(&DirKey::new(ino, b"..")?)?;
                 // T2: release the victim dir's quota (rmdir does this;
                 // rename-overwrite was leaking the block).
                 self.sub_usage(inode.uid, Self::blocks_for_size(inode.size));
@@ -511,27 +704,17 @@ impl Fs {
                 self.drop_link(ino, inode)?;
             }
         }
-        self.dirs.remove(&skey)?;
-        self.dirs.insert(
-            dkey,
-            DirEnt {
-                ino: ent.ino,
-                typ: ent.typ,
-            },
-        )?;
+        self.drop_name(&source)?;
+        if existing.is_some() {
+            // The name stays where it is and leads to another inode.
+            let first = records_of(dn, ent).next().expect("a name has records");
+            self.dirs.replace(&target.key(0), first)?;
+        } else {
+            self.put_name(&target, dn, ent)?;
+        }
         // The moved inode's parent always changes (single-parent model).
         moved.parent = dp;
         self.inodes.replace(&ent.ino, moved)?;
-        if ent.typ == FTYPE_DIR {
-            // Re-point ".." at the new parent.
-            self.dirs.replace(
-                &DirKey::new(ent.ino, b"..")?,
-                DirEnt {
-                    ino: dp,
-                    typ: FTYPE_DIR,
-                },
-            )?;
-        }
         Ok(())
     }
 
@@ -541,78 +724,34 @@ impl Fs {
         if inode.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let (lo, hi) = DirKey::range_for(ino);
-        let mut out = Vec::new();
-        for (k, e) in self.dirs.range(&lo, &hi)? {
-            let name = k.name_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            // Hide the xattr backing file.
-            if ino == ROOT_INO && name == XATTR_FILE {
-                continue;
-            }
-            out.push((name.to_vec(), e.ino, e.typ));
-        }
-        Ok(out)
+        names_of(&self.dirs, ino)
     }
 
-    /// Paged readdir for C2: returns up to `limit` entries after `start_after`
-    /// (exclusive). If `start_after` is None, starts from the beginning.
-    /// Returns (entries, has_more).
+    /// Up to `limit` (not 0) entries with a cookie above `after`, by cookie;
+    /// 0 starts at the beginning. An entry that is there from the first page to
+    /// the last comes exactly once, whatever happens to others meanwhile. Also
+    /// whether there may be more: then there is at least one here.
     pub fn readdir_paged(
         &self,
         ino: u64,
-        start_after: Option<&[u8]>,
+        after: u64,
         limit: usize,
-    ) -> Result<(Vec<(Vec<u8>, u64, u8)>, bool), FsError> {
+    ) -> Result<(Vec<Listed>, bool), FsError> {
         let inode = self.getattr(ino)?;
         if inode.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        page_of(&self.dirs, ino, start_after, limit)
+        page_of(&self.dirs, ino, after, limit)
     }
-}
-
-/// A page of the directory `ino` in `dirs`, see [`Fs::readdir_paged`].
-pub(super) fn page_of(
-    dirs: &DirTree,
-    ino: u64,
-    start_after: Option<&[u8]>,
-    limit: usize,
-) -> Result<(Vec<(Vec<u8>, u64, u8)>, bool), FsError> {
-    let (mut lo, hi) = DirKey::range_for(ino);
-    if let Some(name) = start_after {
-        lo = DirKey::new(ino, name)?;
-    }
-    // Four of them may not count: `start_after`, which may also be gone by
-    // now, ".", ".." and the xattr backing file.
-    let raw = dirs.range_limit(&lo, &hi, limit + 4)?;
-    let mut out = Vec::new();
-    for (k, e) in raw {
-        let name = k.name_bytes();
-        if Some(name) == start_after || name == b"." || name == b".." {
-            continue;
-        }
-        if ino == ROOT_INO && name == XATTR_FILE {
-            continue;
-        }
-        out.push((name.to_vec(), e.ino, e.typ));
-        if out.len() >= limit {
-            break;
-        }
-    }
-    // has_more: if we hit the limit, there might be more.
-    // This is approximate; the caller uses cookies to page.
-    let has_more = out.len() >= limit;
-    Ok((out, has_more))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tests::{fill, give_back, test_fs, test_volume, MemDevice};
-    use crate::engine::{T_DIR, T_INODE};
+    use crate::engine::tests::{fill, give_back, test_fs, test_volume, with_key, MemDevice};
+    use crate::engine::{FTYPE_FILE, T_INODE};
+    use crate::siphash::Hashes;
+    use std::sync::Arc;
 
     #[test]
     fn dirs_and_rename() {
@@ -668,6 +807,319 @@ mod tests {
             .map(|(n, _, _)| n)
             .collect();
         assert_eq!(names, vec![b"aa".to_vec(), b"mm".to_vec(), b"zz".to_vec()]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The name number `n` with `len` bytes, of any value but `/` and 0.
+    fn long_name(n: u64, len: usize) -> Vec<u8> {
+        let mut name = n.to_string().into_bytes();
+        while name.len() < len {
+            let b = (name.len() as u64 * 37 + n) as u8;
+            name.push(if b == 0 || b == b'/' { 1 } else { b });
+        }
+        name
+    }
+
+    #[test]
+    fn names_of_every_length() {
+        // Around the ends of the records, and bytes that are no UTF-8.
+        let lens = [1, 2, 44, 45, 46, 99, 100, 101, 155, 156, 210, 211, 254, 255];
+        for (len, parts) in lens.iter().zip([1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 5]) {
+            assert_eq!(parts_of(*len), parts, "{len} bytes");
+        }
+        let (mut fs, path) = test_fs(4096);
+        let d = fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+        let find = |fs: &Fs, name: &[u8]| fs.lookup(d, name).unwrap().map(|e| e.0);
+        let mut inos = Vec::new();
+        for (i, &len) in lens.iter().enumerate() {
+            let name = long_name(i as u64 % 10, len);
+            let mut other = name.clone();
+            *other.last_mut().unwrap() = 0xff;
+            let ino = fs.create(d, &name, 0o644, 0, 0).unwrap();
+            let next = fs.create(d, &other, 0o644, 0, 0);
+            let again = fs.create(d, &name, 0o644, 0, 0);
+            assert!(matches!(again, Err(FsError::AlreadyExists)));
+            assert_eq!(find(&fs, &name), Some(ino));
+            // Names of one length differ in the last byte only.
+            fs.unlink(d, &other).unwrap();
+            next.unwrap();
+            assert_eq!((find(&fs, &name), find(&fs, &other)), (Some(ino), None));
+            inos.push((name, ino));
+        }
+        for (i, j) in (0..lens.len()).flat_map(|i| (0..lens.len()).map(move |j| (i, j))) {
+            let (from, ino) = inos[i].clone();
+            let to = [&b"to"[..], &long_name(3, lens[j])].concat();
+            let to = &to[..lens[j].max(3).min(255)];
+            fs.rename(d, &from, d, to).unwrap();
+            assert_eq!((find(&fs, &from), find(&fs, to)), (None, Some(ino)));
+            fs.rename(d, to, d, &from).unwrap();
+            // Over one that is there: it stays where it is.
+            let old = fs.create(d, to, 0o644, 0, 0).unwrap();
+            let at = |fs: &Fs| fs.place(d, to).unwrap().slot;
+            let before = at(&fs);
+            fs.rename(d, &from, d, to).unwrap();
+            assert_eq!((at(&fs), find(&fs, to)), (before, Some(ino)));
+            assert!(matches!(fs.getattr(old), Err(FsError::NotFound)));
+            fs.rename(d, to, d, &from).unwrap();
+        }
+        fs.check().unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        let mut fs = Fs::open(&path).unwrap();
+        fs.check().unwrap();
+        let mut all: Vec<_> = inos
+            .iter()
+            .map(|(n, i)| (n.clone(), *i, FTYPE_FILE))
+            .collect();
+        all.sort();
+        assert_eq!(fs.readdir(d).unwrap(), all);
+        let records: usize = lens.iter().map(|&len| parts_of(len) as usize).sum();
+        assert_eq!(fs.dirs.len(), records + 1);
+        for (name, ino) in &inos {
+            assert_eq!(find(&fs, name), Some(*ino));
+            fs.unlink(d, name).unwrap();
+        }
+        fs.rmdir(ROOT_INO, b"d").unwrap();
+        assert!(fs.dirs.is_empty());
+        for bad in [&b""[..], b"a/b", b"a\0b", &[b'x'; 256]] {
+            assert!(matches!(fs.lookup(ROOT_INO, bad), Err(FsError::BadName)));
+            let made = fs.create(ROOT_INO, bad, 0o644, 0, 0);
+            assert!(matches!(made, Err(FsError::BadName)));
+        }
+        fs.check().unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn slots(fs: &Fs, dir: u64) -> std::collections::BTreeMap<Vec<u8>, u64> {
+        let (all, _) = fs.readdir_paged(dir, 0, usize::MAX).unwrap();
+        all.into_iter().map(|e| (e.name, e.cookie)).collect()
+    }
+
+    #[test]
+    fn names_with_one_hash() {
+        let _one = Hashes::only(Some(1));
+        let (mut fs, path) = test_fs(4096);
+        let d = fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+        let name = |n: u64| long_name(n, n as usize * 7 % 255);
+        let mut inos = std::collections::HashMap::new();
+        for n in 0..40 {
+            inos.insert(n, fs.create(d, &name(n), 0o644, 0, 0).unwrap());
+            assert_eq!(slots(&fs, d)[&name(n)], 256 + n);
+        }
+        let before = slots(&fs, d);
+        for n in [3, 17, 4, 39] {
+            fs.unlink(d, &name(n)).unwrap();
+            inos.remove(&n);
+        }
+        // The lowest number that is free, whatever was removed first.
+        for (n, slot) in [(50, 3), (51, 4), (52, 17), (53, 39), (54, 40)] {
+            inos.insert(n, fs.create(d, &name(n), 0o644, 0, 0).unwrap());
+            assert_eq!(slots(&fs, d)[&name(n)], 256 + slot);
+        }
+        // Its own number is not free before it is gone.
+        fs.rename(d, &name(0), d, &name(60)).unwrap();
+        let ino = inos.remove(&0).unwrap();
+        inos.insert(60, ino);
+        assert_eq!(slots(&fs, d)[&name(60)], 256 + 41);
+        fs.check().unwrap();
+        fs.commit().unwrap();
+        drop(fs);
+        let fs = Fs::open(&path).unwrap();
+        fs.check().unwrap();
+        let after = slots(&fs, d);
+        assert_eq!(after.len(), inos.len());
+        for (n, ino) in inos {
+            assert_eq!(fs.lookup(d, &name(n)).unwrap().unwrap().0, ino);
+            if (1..40).contains(&n) {
+                assert_eq!(after[&name(n)], before[&name(n)], "it has moved");
+            }
+        }
+        assert!(fs.lookup(d, &name(3)).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_full_group_refuses_one_more() {
+        let _one = Hashes::only(Some(1));
+        let mut fs = test_volume(1 << 20);
+        let d = fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+        let name = |n: u64| long_name(n, 255);
+        for n in 0..256 {
+            fs.create(d, &name(n), 0o644, 0, 0).unwrap();
+        }
+        let other = fs.create(ROOT_INO, b"other", 0o644, 0, 0).unwrap();
+        let before = (fs.change_count(), fs.roots(), fs.change_counter());
+        let new = name(999);
+        for refused in [
+            fs.create(d, &new, 0o644, 0, 0).map(drop),
+            fs.mkdir(d, &new, 0o755, 0, 0).map(drop),
+            fs.symlink(d, &new, b"to", 0, 0).map(drop),
+            fs.link(other, d, &new),
+            fs.rename(ROOT_INO, b"other", d, &new),
+            fs.rename(d, &name(7), d, &new),
+        ] {
+            assert!(matches!(refused, Err(FsError::NoSpace)), "{refused:?}");
+        }
+        let after = (fs.change_count(), fs.roots(), fs.change_counter());
+        assert!(after == before, "something was changed");
+        fs.check_writable().unwrap();
+        // A name that is there can still be replaced, and room is room.
+        fs.rename(ROOT_INO, b"other", d, &name(8)).unwrap();
+        fs.unlink(d, &name(200)).unwrap();
+        fs.create(d, &new, 0o644, 0, 0).unwrap();
+        assert_eq!(slots(&fs, d)[&new], 256 + 200);
+        fs.check().unwrap();
+        for (name, ..) in fs.readdir(d).unwrap() {
+            fs.unlink(d, &name).unwrap();
+        }
+        fs.rmdir(ROOT_INO, b"d").unwrap();
+        fs.check().unwrap();
+    }
+
+    /// An entry that is there from the first page to the last comes once, also
+    /// with an owner that opens the filesystem in between. Nobody else has to.
+    #[test]
+    fn a_listing_sees_what_stays() {
+        for seed in 0..60u64 {
+            let _few = Hashes::only([None, Some(1), Some(3)][seed as usize % 3]);
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 8) % n
+            };
+            let dev = Arc::new(MemDevice::default());
+            let mut fs = with_key(Fs::format_on(dev.clone(), 1 << 14).unwrap(), seed as u8 + 1);
+            // The root, where one file is hidden, and another directory.
+            let d = fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+            fs.setxattr(d, b"user.a", b"v").unwrap();
+            let dir = [ROOT_INO, d][seed as usize / 3 % 2];
+            let name = |n: u64| long_name(n, [3, 45, 46, 120, 255][n as usize % 5]);
+            for n in 0..60 {
+                fs.create(dir, &name(n), 0o644, 0, 0).unwrap();
+            }
+            let snap = fs.snapshot_create(b"s").unwrap();
+            let frozen = slots(&fs, dir);
+            let mut stays = slots(&fs, dir);
+            let (mut seen, mut old) = (Vec::<Listed>::new(), Vec::<Listed>::new());
+            let (mut more, mut more_old) = (true, true);
+            while more || more_old {
+                let limit = 1 + rnd(9) as usize;
+                let behind = |list: &[Listed]| list.last().map_or(0, |e| e.cookie);
+                if more {
+                    let page = fs.readdir_paged(dir, behind(&seen), limit).unwrap();
+                    assert!(page.0.len() <= limit && (!page.1 || !page.0.is_empty()));
+                    more = page.1;
+                    seen.extend(page.0);
+                }
+                if more_old {
+                    let page = fs.snapshot_readdir_paged(snap, dir, behind(&old), limit);
+                    let page = page.unwrap();
+                    more_old = page.1;
+                    old.extend(page.0);
+                }
+                for _ in 0..rnd(6) {
+                    let (a, b) = (name(rnd(90)), name(rnd(90)));
+                    match rnd(3) {
+                        0 => drop(fs.create(dir, &a, 0o644, 0, 0)),
+                        1 if fs.unlink(dir, &a).is_ok() => drop(stays.remove(&a)),
+                        2 if a != b && fs.rename(dir, &a, dir, &b).is_ok() => {
+                            stays.remove(&a);
+                            if let Some(slot) = stays.get(&b) {
+                                assert_eq!(slots(&fs, dir)[&b], *slot);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if rnd(3) == 0 {
+                    fs.commit().unwrap();
+                    fs = Fs::open_on(dev.clone()).unwrap();
+                }
+            }
+            for list in [&seen, &old] {
+                assert!(list.windows(2).all(|w| w[0].cookie < w[1].cookie));
+                let allowed = 3..i64::MAX as u64;
+                assert!(list.iter().all(|e| allowed.contains(&e.cookie)));
+                assert!(list.iter().all(|e| e.name != XATTR_FILE));
+            }
+            let seen: std::collections::BTreeMap<_, _> =
+                seen.into_iter().map(|e| (e.name, e.cookie)).collect();
+            assert!(stays.len() > 3 && stays.len() < frozen.len());
+            for (name, slot) in &stays {
+                assert_eq!(seen.get(name), Some(slot), "seed {seed}");
+            }
+            let old: std::collections::BTreeMap<_, _> =
+                old.into_iter().map(|e| (e.name, e.cookie)).collect();
+            assert_eq!(old, frozen, "the snapshot, seed {seed}");
+            fs.check().unwrap();
+        }
+    }
+
+    /// Whichever superblock counts after a crash, names are found.
+    #[test]
+    fn both_slots_have_the_key() {
+        let (mut fs, path) = test_fs(1024);
+        let (other, path_2) = test_fs(1024);
+        let key = fs.sb.name_key;
+        assert!(key != [0; 16] && key != other.sb.name_key);
+        for slot in [0, 1, 0, 1] {
+            let name = fs.generation().to_string();
+            fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+            fs.commit().unwrap();
+            let sb = crate::superblock::read_slot(&*fs.dev, slot).unwrap();
+            assert!(sb.name_key == key);
+        }
+        drop((fs, other));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path_2).unwrap();
+    }
+
+    #[test]
+    fn dots_are_not_stored() {
+        let (mut fs, path) = test_fs(1024);
+        let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
+        let b = fs.mkdir(ROOT_INO, b"b", 0o755, 0, 0).unwrap();
+        let d = fs.mkdir(a, b"d", 0o755, 0, 0).unwrap();
+        let f = fs.create(a, b"f", 0o644, 0, 0).unwrap();
+        assert_eq!(fs.dirs.len(), 4);
+        let snap = fs.snapshot_create(b"s").unwrap();
+        fs.rename(a, b"d", b, b"e").unwrap();
+        for reopen in [false, true] {
+            if reopen {
+                fs.commit().unwrap();
+                drop(fs);
+                fs = Fs::open(&path).unwrap();
+            }
+            for (dir, up, before) in [(ROOT_INO, ROOT_INO, ROOT_INO), (d, b, a)] {
+                let is = |ino| Some((ino, FTYPE_DIR));
+                assert_eq!(fs.lookup(dir, b".").unwrap(), is(dir));
+                assert_eq!(fs.lookup(dir, b"..").unwrap(), is(up));
+                let old = |name| fs.snapshot_lookup(snap, dir, name).unwrap();
+                assert_eq!((old(b"."), old(b"..")), (is(dir), is(before)));
+            }
+            assert!(matches!(fs.lookup(f, b".."), Err(FsError::NotDir)));
+            assert!(matches!(
+                fs.snapshot_lookup(snap, f, b"x"),
+                Err(FsError::NotDir)
+            ));
+            for dot in [&b"."[..], b".."] {
+                for refused in [
+                    fs.create(a, dot, 0o644, 0, 0).map(drop),
+                    fs.mkdir(a, dot, 0o755, 0, 0).map(drop),
+                    fs.symlink(a, dot, b"to", 0, 0).map(drop),
+                    fs.link(f, a, dot),
+                    fs.unlink(a, dot),
+                    fs.rmdir(a, dot),
+                    fs.rename(a, dot, a, b"x"),
+                    fs.rename(a, b"f", a, dot),
+                ] {
+                    assert!(matches!(refused, Err(FsError::BadName)), "{refused:?}");
+                }
+            }
+        }
+        fs.check().unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -772,7 +1224,10 @@ mod tests {
     fn in_memory(volume: bool, blocks: u64) -> Fs {
         match volume {
             true => test_volume(blocks),
-            false => Fs::format_on(std::sync::Arc::new(MemDevice::default()), blocks).unwrap(),
+            false => {
+                let dev = Arc::new(MemDevice::default());
+                with_key(Fs::format_on(dev, blocks).unwrap(), 1)
+            }
         }
     }
 
@@ -808,8 +1263,7 @@ mod tests {
         };
         let content = match inode.ftype {
             FTYPE_DIR => {
-                let (lo, hi) = DirKey::range_for(ino);
-                format!("{:?}", fs.dirs.range(&lo, &hi).unwrap())
+                format!("{:?}", fs.readdir_paged(ino, 0, usize::MAX).unwrap())
             }
             _ => format!("{:?}", fs.read(ino, 0, 1 << 20).unwrap()),
         };
@@ -873,6 +1327,7 @@ mod tests {
     /// more files.
     fn sweep_free_blocks(volume: bool, snapshot: bool, committed: bool, files: usize, most: u64) {
         let blocks = 2000 + files as u64;
+        let large = files > T_INODE * 10;
         let mut fs = in_memory(volume, blocks);
         let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
         let b = fs.mkdir(ROOT_INO, b"b", 0o755, 0, 0).unwrap();
@@ -881,6 +1336,7 @@ mod tests {
             let name = format!("file{i}");
             fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
         }
+        assert!(!large || fs.dirs.height().unwrap() == 3);
         let mut round = 0;
         for (name, op) in OPS {
             let mut want = None;
@@ -953,8 +1409,10 @@ mod tests {
     /// operation changes all or nothing.
     #[test]
     fn without_space_no_change_goes_unseen() {
-        for case in 0..8 {
+        // The last four with names that collide.
+        for case in 0..12 {
             let (volume, snapshot, committed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            let _few = Hashes::only((case & 8 != 0).then_some(2));
             sweep_free_blocks(volume, snapshot, committed, 3 * T_INODE, 100);
         }
     }
@@ -962,7 +1420,7 @@ mod tests {
     #[test]
     fn without_space_no_change_goes_unseen_in_large_trees() {
         for volume in [false, true] {
-            sweep_free_blocks(volume, false, true, 40 * T_DIR * T_DIR, 120);
+            sweep_free_blocks(volume, false, true, 4 * T_DIR * T_DIR, 120);
         }
     }
 

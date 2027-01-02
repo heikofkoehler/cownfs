@@ -26,9 +26,9 @@ use crate::state::{
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
-/// Does `op` change the opens or locks in a volume? They are not in its
-/// commits.
-fn changes_locks(op: &Op) -> bool {
+/// Does `op` change the opens or locks in a volume, or say what there is? They are
+/// not in its commits, so none of it counts once the volume has another owner.
+fn uses_locks(op: &Op) -> bool {
     matches!(
         op,
         Op::Open { .. }
@@ -36,6 +36,8 @@ fn changes_locks(op: &Op) -> bool {
             | Op::Close { .. }
             | Op::Lock { .. }
             | Op::LockU { .. }
+            | Op::LockT { .. }
+            | Op::ReleaseLockOwner { .. }
     )
 }
 
@@ -98,7 +100,7 @@ impl Session {
         self.settled = false;
         self.pending = None;
         let state = Arc::clone(&self.shared.state);
-        // What succeeded: a change, and one of opens or locks.
+        // What succeeded: a change, and what depends on the opens or locks.
         let (mut done, mut locks) = (false, false);
         for op in ops {
             let reads = only_reads(op);
@@ -178,7 +180,7 @@ impl Session {
                 break;
             }
             done |= !reads;
-            locks |= changes_locks(op);
+            locks |= uses_locks(op);
         }
         self.check_owner(done, locks, out);
     }
@@ -202,7 +204,9 @@ impl Session {
                 lock_stateid: stateid,
                 ..
             } => state.use_state(stateid),
-            Op::Open { clientid, .. } => state.use_client(*clientid),
+            Op::Open { clientid, .. }
+            | Op::LockT { clientid, .. }
+            | Op::ReleaseLockOwner { clientid, .. } => state.use_client(*clientid),
             _ => None,
         };
         if let Some(used) = used {
@@ -361,7 +365,7 @@ impl Session {
     /// The gate was open when the compound began. It may have closed since,
     /// for example while a read hung, and another node may have changed the
     /// volume. Decide as [`Self::run_each`] says. `done`: a change succeeded;
-    /// `locks`: one of opens or locks.
+    /// `locks`: see [`uses_locks`].
     fn check_owner(&mut self, done: bool, locks: bool, out: &mut Vec<OpResult>) {
         let ticket = self.pending.take();
         if self.close || (ticket.is_none() && self.settled && !locks) {
@@ -799,6 +803,14 @@ impl Session {
                 offset,
                 length,
             } => self.op_locku(begun, stateid, *offset, *length),
+            Op::LockT {
+                locktype,
+                offset,
+                length,
+                clientid,
+                owner,
+            } => self.op_lockt(*locktype, *offset, *length, *clientid, owner),
+            Op::ReleaseLockOwner { clientid, owner } => self.op_release_lockowner(*clientid, owner),
             Op::Renew { clientid } => self.op_renew(*clientid),
             Op::ExchangeId {
                 verifier,

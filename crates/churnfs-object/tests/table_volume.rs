@@ -198,7 +198,7 @@ fn work(bucket: Arc<dyn Bucket>, committed: &mut Vec<Files>) -> Option<()> {
     let (mut fs, sink) = open_volume(bucket, "r", test_id("v"), "n1").ok()?;
     sink.set_gc_policy(policy());
     let mut files = committed[0].clone();
-    for step in 0..14usize {
+    for step in 0..20usize {
         let i = step % 5;
         if step % 4 == 3 {
             let name = format!("f{i}");
@@ -277,7 +277,7 @@ fn crash_everywhere(batches: bool) {
                 assert!(finished && k > 60, "{k}");
                 break;
             };
-            let kind = ["manifest", "seg", "page", "cpack"];
+            let kind = ["manifest", "seg", "page", "cpack", "pack"];
             let kind = kind.iter().find(|d| key.contains(&format!("/{d}/")));
             died.insert(format!("{op:?} {}", kind.unwrap()));
 
@@ -301,7 +301,7 @@ fn crash_everywhere(batches: bool) {
         // Manifests go one by one, the lowest first.
         false => "Delete",
     };
-    let all: BTreeSet<String> = ["manifest", "seg", "page", "cpack"]
+    let all: BTreeSet<String> = ["manifest", "seg", "page", "cpack", "pack"]
         .iter()
         .flat_map(|kind| ["PutCreate", delete(*kind)].map(|op| format!("{op} {kind}")))
         .collect();

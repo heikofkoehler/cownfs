@@ -270,7 +270,8 @@ Steps with `--cluster`:
    must not change. The delay is removed and `ledger-verify` must pass.
 7. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port,
    from inside its container (the port is on loopback).
-   The standby must serve in under 6 s, the old owner must exit 0, and the
+   The standby must serve within 30 s and must log that it was named as the next
+   owner (`planned move`), so it did not wait `T` + margin. The old owner must exit 0, and the
    trees and the ledger are verified on the new owner. `users` runs there too.
 8. **Invariants**: `churnfs-fsck` must pass and report the manifest log as OK,
    and no segment may be left pending or unreferenced.
@@ -285,8 +286,8 @@ Steps with `--namespace`:
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
    `POST /move?volume=b&to=<free node>`, sent inside the free node's
    container (the port is on loopback), moves it. The new owner must serve
-   in under 6 s, must log that it took over the NFS state with no grace
-   period, and every acknowledged write must be there.
+   within 30 s, must log that it was named as the next owner and that it took over the
+   NFS state with no grace period, and every acknowledged write must be there.
 4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
    volumes come back with their trees.
 5. **Split**: a tree is written under `/a/proj`, then
@@ -623,5 +624,6 @@ CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test conformance --test 
 | The server is killed again and again for an hour, image files | `cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture` |
 
 **By hand only:** the [long run](../docs/benchmark.md#long-runs) of the engine, the
-[benchmarks](../docs/benchmark.md), and the test for parallel reads
-(`p4_parallel_reads`), which needs 16 cores to say anything.
+[benchmarks](../docs/benchmark.md), and the measurement of parallel reads
+(`p4_parallel_reads_scale`), which needs 16 cores and nothing else running to say
+anything.

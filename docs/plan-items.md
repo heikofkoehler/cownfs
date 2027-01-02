@@ -611,15 +611,21 @@ Known limits: a CLOSE that comes again after a move or a restart gets `EXPIRED`;
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
+*Merged.*
+
 SQLite uses F_GETLK, and lock owners pile up otherwise.
 
-nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
+nfs/nfs4.rs, state/{locks,clients,log}.rs, server/{exec,conn,ops_open}.rs, ns_exec.rs. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records have version 7, with one for a release: without it, whoever follows or replays the log kept these locks as idle ones, which pushed older ones out of its 1,024 places that the server still had.
 
-From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` in p90_unknown_ops.rs and the list in [architecture.md](architecture.md) name them.
+An operation that depends on opens or locks belongs into `uses_locks` (server/exec.rs), also if it only reads them. Else its answer is sent after the volume has gone to another node, if an earlier change of the request is stored.
 
-From 4.7: LOCKT is `Range::asked` and `Locks::rival`, with the own lock from `Held::find(Kind::Lock, name)` and `Locks::own`. RELEASE_LOCKOWNER finds the owner in the same way, answers `NFS4ERR_LOCKS_HELD` (not in nfs4.rs yet) if one of its locks has a range, and else calls `drop_lock` for each. It needs a record of its own, and so a new `STATE_VERSION`: without one, whoever follows or replays the log keeps these locks as idle ones, and they push older ones out of its 1,024 places that this server still has. After a promotion or a restart such a state ID would be `EXPIRED`, and the client may take its locks for lost. Until then a client keeps up to 1,024 locks without a range.
+Known limits:
 
-From 4.9: both name a client ID, so they renew its lease (RFC 7530 §9.5): add them to `Session::keep_client`, with `use_client`.
+- After a move, a LOCK that names an open made with the client ID of this server, and an owner whose lock came under the old ID, is refused by that own lock. LOCKT says OK there. No client is known that does this.
+- A release between the export of a move and its end is not known to the next owner, which keeps that lock without a range until the file is closed.
+- A server drops its oldest idle lock a moment after the LOCKU that made one too many. If a CLOSE of the same client comes between the two, which are a sync apart with `--state-wal`, the server keeps a lock that whoever follows the log has dropped. So it was since 4.7; a release does not have this.
+- A release takes the lock of all client names for a moment, which LOCK, LOCKU and I/O do not. If that ever shows, a lease can list its client IDs instead.
+- Who knows a client ID and the name of an owner can release it if it has no range, as anybody can send RENEW or OPEN with a client ID. Client keys are the remedy.
 
 ### 4.9 Reads and writes renew the lease (M)
 
@@ -641,7 +647,7 @@ nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layout
 - **OPEN and LOCK look twice**: early, and again under the lock of the part of the table that has the file. Before, a late reclaim could come after the new lock of another client.
 - **A move** waits until no open is being taken back (`VolumeSlot::wait_settled`), because such an open would have no client at the next owner. Any code that decides what becomes of a reply that waits has to do so through `Ticket::decided`. A move that is given up marks the volume as changed, so the next try has a generation, and so a key, of its own.
 - **Two IDs, one lease**: by the verifier of the client, never by its name alone, and only for records that came by a move, not for those of a log.
-- The state names a file by volume, snapshot and inode. Its records have version 6.
+- The state names a file by volume, snapshot and inode. Its records have version 6 (7 since 4.8).
 
 Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
@@ -770,7 +776,7 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
-From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, also since 5.6. [Measured](garbage-collection.md#compaction), two passes manage 770 commits of one block with 20 ms per request and 390 with 50 ms, 630 and 320 of 16 blocks (fsyncs of 64 KiB), and only 200 and 150 of 100 blocks. So two are hardly enough on a slow store, and too few for larger commits. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
 From 3.40: [cached and unsaved segments](architecture.md#memory-of-segments) take what is in use and at most 16 MiB more (`blocks::memory`). What is left to count or to limit:
 - Downloads: up to 8 for each request, each with its object and its blocks. Uploads: two copies of each object, 16 at a time for each volume.
@@ -780,6 +786,8 @@ From 3.40: [cached and unsaved segments](architecture.md#memory-of-segments) tak
 - An entry of the cache takes about 250 bytes besides its data (estimated), and `ENTRY_COST` counts 128. With segments of one block that is 3%.
 - The pool has one lock, taken once for each block that is written and once for each segment that is read from the store or freed. Split it together with that of the cache if it shows.
 - On a system with pages of more than 4 KiB, free blocks go back only in whole pages, so more can stay than the 16 MiB.
+
+From 5.6: a volume with uncommitted changes can have two open segments, one for tree nodes and one for file data, so two buffers instead of one. Each takes what was written, at most 2 MiB, and `buffered_bytes` counts that.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
@@ -1067,7 +1075,7 @@ object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All sho
 
 From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
 
-As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit with a snapshot can have two already, since a snapshot closes the open segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
+As built: a commit never adds to the pack of an earlier one, so there is at least one object per commit. Merging them is 5.5. Which segments go into a pack was changed by 5.6.
 
 For tests: a fault, a delay or a count that is meant for segment data, whatever object has it, goes on `BucketOp::SegmentRead` or `SegmentCreate` of `FaultBucket`, not on keys with `/seg/`. `Fs::debug_close_segment` makes a commit with a pack.
 
@@ -1077,8 +1085,6 @@ For tests: a fault, a delay or a count that is meant for segment data, whatever 
 
 Left for others:
 
-- *5.6*: a commit then makes two segments, and 40,000 commits more small objects to put together. `compaction_cost` must still end under 1,000.
-- *5.6*, before the freeze (5.19): random overwrites cost 2.9 GB read and about 2,100 GETs per GB of garbage, three times what was estimated, because a pack that is mostly garbage is read whole to learn which segments it has. An index at the end of a pack should save most of that. It changes the format, so 5.6 decides it.
 - *4.15, 4.17*: how much the compaction of a node gets done is fixed by its two threads.
 - *4.19*: a housekeeping pass only repeats a compaction that failed. Passes start after a commit and run in at most two threads for the process, none at rest.
 - *5.21*: the soak runs `churnfs-fsck`, which compares the live map with the trees. Tests call `common::live_map::assert_live_map` before they compact.
@@ -1088,25 +1094,47 @@ Left for others:
 
 ### 5.6 Separate segments for metadata and data (M)
 
-Check, takeover warm-up and tree walks then read only metadata objects.
+*Merged.* What is stored: [storage-layout.md](storage-layout.md#segments); why: the texts at the top of core/space.rs and object/segment.rs.
+
+Check, takeover warm-up and tree walks then read little but metadata.
 
 core/space.rs, core/engine/{commit,files}.rs, core/store.rs. Two open segments from one counter. Commit and snapshot close both, so the manifest keeps one pointer. After 5.4, or small commits would need two objects.
 
-From 5.5: decide here whether a pack gets an index of its segments at its end, since this item changes packs anyway and 5.19 freezes them. Measure it with `compaction_cost`: now 2.9 GB read and about 2,100 GETs per GB of garbage with random overwrites.
+As built. Notes for what comes next:
+
+- A commit makes no more objects than before: as many as its blocks fill segments, rounded up. object/tests/split_segments.rs counts this, and what a walk over the trees reads.
+- A walk gains most in volumes with large commits. With tiny commits it gains nothing: their few data blocks are beside the tree nodes, and the compaction does not sort them either.
+- A commit with more than 8 data blocks and less than a full segment makes three entries (two segments and a pack) in the list of changes that wait, instead of one. So the list is full sooner, and the manifests are longer: with 2,000 commits of 16 blocks each, 239 pages of the table were written instead of 41, and 25 MiB of manifests instead of 14. 4.15 and the measurements of M4 meet this.
+- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format. But they cut a run: the first 16 blocks after each commit or snapshot become 8 beside the nodes and 8 elsewhere, so two extents, and with fsyncs of 64 KiB that is every run. The allocator has to place a run as a whole, beside the nodes only if all of it fits into what is left of `FEW`.
+- *5.12*: no stored field says which segments have tree nodes. Take the places of the blocks from the trees. A check could also compare the index of each pack with the table; no check reads it yet. A segment without an object is no damage if `never_stored` (object/gc.rs) says so; the same goes for 5.13, V4.3 and V4.4.
+- *V4.3, V4.4*: a pack keeps its index when segments in it die or move, so the index never decides what is in use. In a branch it may name numbers of the parent.
+- *Compaction*: with random overwrites the requests per GB of garbage are as many as before. The object of a small commit is read once, as before, also if it is a pack: a pass takes small packs as a whole (`choose_sparse` in object/volume/compact.rs). If few objects are small and a pass has less than 4 MiB for its pack, only the sparse segment moves, and the rest needs a second request later. With a table that is merged at each commit (`merge_after` 0, not the default) the compaction so wrote 30% more with commits of 100 blocks.
+
+From 5.7: a listing with attributes and `rm -r` of a large directory visit the inodes in random order, and each miss fetches a whole segment ([figures](benchmark.md#directories)). With metadata in segments of its own, the inode tree of a million files (about 0.3 GB, calculated) should fit into the cache. Measure it with `listing_cost` of churnfs-object, before and after.
 
 ### 5.7 Directory records with a name hash (M)
 
-Names are padded to 256 bytes today: 34-58 GB of directory nodes for 100 million files.
+*Merged.* The [record](storage-layout.md#the-directory-record), [how names are found and listed](architecture.md#names-in-a-directory), the [sizes and times](benchmark.md#directories); the code: core/engine/dirs.rs. The cookie of READDIR is the place of the entry already here, not only in 5.8: entries are no longer in the order of their names, so the old cookie, a position, would have skipped more than before.
 
-core/engine/dirs.rs. Fixed 72-byte records. Key: parent, keyed hash plus 8-bit collision number, chunk. Value: inode, type, length, 38 bytes of name; longer names use more records. The hash never yields a cookie of 0, 1 or 2, which NFS reserves; use 63 bits if the kernel client has trouble with the top bit. Secret hash key per volume, so users cannot build collisions. Lookup reads all entries with the same hash and compares names. Test with forced hashes.
+Why it is so:
 
-*Local log*: a replay must give a name the same collision number. It does, because the number follows from the entries that are there and the order of changes. Keep it so; the key of the hash is in the manifest.
+- *SipHash-2-4* of our own, 50 lines: clients see cookies, so a hash without a secret key, or a weak one, could be attacked. The hasher of the standard library is either deprecated or not promised to stay the same.
+- *63 bits*: Linux keeps the cookie in a signed offset, and refuses a seek to a negative one. Linux and macOS both make up `.` and `..` with the cookies 1 and 2.
+- *The directory is in the hash*: a name has another place in each directory, and V4.5 can use numbers that are no inodes.
+- *No other version of the manifest*: one without the key is refused by its missing section.
+
+Known limits: files of a large directory are in random order for whoever follows a listing; the remedies are under 5.6 and 5.8, and [question 28](plan.md#owner-decisions) asks whether that is enough. Names of more than 210 bytes take as much room as before, or half as much more if they are not made in order. Many creates in one huge directory change a place each, so a commit writes more than before if the names are ascending ([measured](benchmark.md#directories)). The tests cannot choose the key of a volume outside of the engine, so the shape of its trees differs from run to run; tests that compare two volumes copy one (`common::copy_of`). The key cannot be changed. Whoever can read the bucket or the image can read the key; it protects speed, not data.
 
 ### 5.8 READDIR continues by name hash (S)
 
 Listing one million names is quadratic, and entries can be skipped when others change the directory.
 
-server/readdir.rs, core/engine/dirs.rs. The cookie is the stored hash value, valid on any node after a move. One page of names and attributes under one lock. Kernel-client test with large cookie values.
+server/readdir.rs, core/engine/dirs.rs. 5.7 did the larger part: the cookie is the place of the entry, and a page starts there. One page of names and attributes is read under one lock. What is left:
+
+- Tests with the kernel client: `seekdir` and `telldir` with cookies above 2³² and near 2⁶³, also in a 32-bit program; `rm -rf` and `find -delete` on 100,000 files while a second host lists them; no "readdir loop" in the kernel log; a listing across a move and a failover.
+- One million names over NFS, with the same work for each page.
+- Read no inode if the client asks only for what the directory record has (the number and the type of the file). `read_page` reads the inode of every entry today, so a plain `ls` of a large directory pays for random reads too ([figures](benchmark.md#directories)). And set a limit of segments fetched per page.
+- macOS keeps cookies as unsigned 64 bits. A `seekdir` there was not tried.
 
 ### 5.9 Extents of several blocks (1 of 2): all readers accept them (M)
 
@@ -1159,6 +1187,8 @@ The go decision depends on a tested restore.
 object/backup.rs, binary. Into an empty prefix under a new uuid. Test between two RustFS instances, since one bucket on one disk is no backup.
 
 *Local log*: a restored volume has a new uuid and no mark, so no log on any node fits it.
+
+From 5.7: it keeps the `name_key` of the original, although its uuid is new. With another key no name is found, and only `churnfs-fsck` shows it. The test looks files up by name.
 
 Fork entries (V4.5) in the restored volume lead to the forks of the original. So the restore takes them out before the volume is used, in batches, and touches neither those forks nor their decision objects. Test: a restored volume with entries, and the forks of the original still work.
 
@@ -1217,7 +1247,7 @@ docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marke
 
 After this, a format change needs a migration.
 
-Tests and docs. Merges only after 5.22 passes, and after 5.14 and 5.15, since a restore and the fuzzing can still find a fault in a format. Before it, decide whether a commit stores the last reply of each client (6.6), since that is a format. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a level and an expiry, one with the mark of a log together with that log directory, one that reports a loss, and one with a junction inode. For forks: a parent with one name that was never used, one that is used, one that is being removed, and a slot that became free; the used fork; a checkpoint made by mkdir; a volume with all settings of 5.20; a parent and a fork with allowances that a test tool wrote; and a log with the record of a new name.
+Tests and docs. Merges only after 5.22 passes, and after 5.14 and 5.15, since a restore and the fuzzing can still find a fault in a format. Before it, decide whether a commit stores the last reply of each client (6.6), since that is a format. Decide also whether tree leaves become larger (core/store.rs): a leaf of the directory tree has 16 unused bytes per entry (5.7). And [question 28](plan.md#owner-decisions), the order of listings, needs its answer: a second key for it would be a format too. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a level and an expiry, one with the mark of a log together with that log directory, one that reports a loss, and one with a junction inode. For forks: a parent with one name that was never used, one that is used, one that is being removed, and a slot that became free; the used fork; a checkpoint made by mkdir; a volume with all settings of 5.20; a parent and a fork with allowances that a test tool wrote; and a log with the record of a new name.
 
 *Access* (K3): rights on volumes come after the freeze, as a section of the manifest of their own that a build which does not know it must refuse (`TAG_READ_CRITICAL`). So no field for them is stored now. Three tests make sure that this works later: a volume with an unknown section of that kind is not served; nor is a fork whose parent or grandparent has one (V4.7); an unknown line with `!` in the control log stops a node from serving (4.16). New sections, kinds of records and objects may come after the freeze without migration code, if stored data without them keeps its meaning.
 
@@ -1245,7 +1275,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether 5.9 and 5.10 stay.
+- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether 5.9 and 5.10 stay. Its figures for `ls -l` and `rm -r` of a large directory go to the owner with question 28.
 - **5.22b**: the density run, creating and opening a branch, aged volumes with branches, and each row of 5.22a that a later change of the format touches. After 4.17, 5.20 and V4.8, which checks volumes with branches. Also 100,000 empty volumes: whether RustFS takes that many directories under `vol/`, and how S3 spreads them, is not measured (V5.1).
 
 object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, at the same level and with the same number of clients; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
@@ -1346,6 +1376,8 @@ New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35
 
 Tests: names with the same slot, added and removed in random order, against a model; the last slot of a snapshot; two nodes at the same first use; a crash at every request.
 
+From 5.7: the first manifest of a fork copies `name_key` of its parent, or no name in the inherited directories is found. The engine refuses a key of zeros, but a wrong one shows only in `churnfs-fsck`. The slots of entries use `siphash::name_hash` with a scope that is no inode, such as 2⁶³ plus the number of the snapshot.
+
 *Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
 
 ### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
@@ -1412,7 +1444,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19, 5.7 (the new directory records) and V5.1 (a volume is named by its uuid). The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19, 5.7 (the new directory records) and V5.1 (a volume is named by its uuid). The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it. The type byte of a directory record (5.7) needs a new value, and fsck compares it with the inode.
 
 ## M6. Rely on failover
 
@@ -1452,6 +1484,8 @@ From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of anoth
 
 From 4.7: each lock names its open (`Lock::open`), and `Opens::for_lock` gives the modes of that, so the state ID of a lock leads to the modes too.
 
+From 4.8: the state ID of a lock whose owner was released is EXPIRED, like that of an idle lock that was dropped.
+
 From 4.9: `Op::Read`, `Op::Write` and `Op::SetAttr` have the state ID. They renew the lease by it and check nothing: not whether it is known (EXPIRED, STALE_STATEID or BAD_STATEID), nor its number (OLD_STATEID), its file, or the mode of its open (OPENMODE). Nor do they look at the special IDs in a grace period. To count first: `use_state` says None in `Session::keep_client` for a special ID and for one that nobody has here.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
@@ -1470,7 +1504,7 @@ Density (decisions 17 and 18): the survivor may already be near its limits for v
 
 From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
 
-From 4.9: thousands of clients that register at once cost time that grows with the square of their number, because each SETCLIENTID looks at the leases of all clients, and RENEW, OPEN and LOCK at those of one of the 64 buckets. This was so before 4.9, which made each look several times slower. Measured on Linux with 4 CPUs on a busy machine: 0.5 ms for a SETCLIENTID with 20,000 clients, so 5 s of CPU until all are registered, or 10 s if they come to a node that has as many already, and 1.3 to 2.1 ms with 50,000. With 200,000, in another run, 8 to 10 ms, and 0.12 to 0.17 ms for an OPEN. Remedy: each bucket remembers the earliest end of a lease that its last scan saw, and is not scanned again before that; in a trial a SETCLIENTID then took 7 µs with any number of clients. The remembered time must be set back when a client is added, when a record gets the `Lease` of another one (4.10), and when a test shortens or ends leases (`set_lease`, `end_lease`). The trial did not do all of that, and `records_can_share_a_lease` failed. `many_clients` in `open_state_scale` prints the times.
+From 4.9: thousands of clients that register at once cost time that grows with the square of their number, because each SETCLIENTID looks at the leases of all clients, and RENEW, OPEN and LOCK at those of one of the 64 buckets. This was so before 4.9, which made each look several times slower. Measured on Linux with 4 CPUs on a busy machine: 0.5 ms for a SETCLIENTID with 20,000 clients, so 5 s of CPU until all are registered, or 10 s if they come to a node that has as many already, and 1.3 to 2.1 ms with 50,000. With 200,000, in another run, 8 to 10 ms, and 0.12 to 0.17 ms for an OPEN. Remedy: each bucket remembers the earliest end of a lease that its last scan saw, and is not scanned again before that; in a trial a SETCLIENTID then took 7 µs with any number of clients. The remembered time must be set back when a client is added, when a record gets the `Lease` of another one (4.10), and when a test shortens or ends leases (`set_lease`, `end_lease`). The trial did not do all of that, and `a_use_of_either_id_keeps_both` failed. `many_clients` in `open_state_scale` prints the times.
 
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
 
@@ -1692,7 +1726,7 @@ From V5.1: the uuids in the table stay, and so do `vol/` and `names/`. The limit
 
 ### V5.7 A directory of a million junctions (S)
 
-server/readdir.rs, tests. After 7.3 and 5.8.
+server/readdir.rs, tests. After 7.3 and 5.8. A million names of up to 45 bytes take about 132 MB in the directory tree, and the inodes come on top (5.7).
 
 ### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open (M)
 

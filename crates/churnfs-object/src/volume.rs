@@ -95,6 +95,7 @@ pub fn state_from_manifest(m: &Manifest) -> io::Result<VolumeState> {
         meta: VolumeMeta {
             generation: m.generation,
             uuid: m.uuid,
+            name_key: m.name_key,
             roots,
             next_inode: m.next_inode,
             next_snap: m.next_snap,
@@ -227,8 +228,12 @@ pub fn manifest_from_state(
         let (g, b) = (meta.generation, base.generation);
         return Err(contradiction(format!("generation {g} after {b}")));
     }
+    if !template && meta.name_key != base.name_key {
+        return Err(contradiction("another key for the names".into()));
+    }
     let mut m = base.clone();
     change_live(&mut m, c, packs)?;
+    m.name_key = meta.name_key;
     m.roots = roots_of(meta)?;
     m.generation = meta.generation;
     m.successor = None;
@@ -2036,7 +2041,7 @@ mod tests {
     use crate::segtable::{PageRef, PageSource, TableRoot};
     use crate::{BucketOp, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
-    use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
+    use churnfs_core::space::{AddedSegment, BlockUse, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2070,7 +2075,7 @@ mod tests {
     fn a_change_stops_waiting_for_a_lost_volume() {
         use crate::{BucketOp, Fault, FaultBucket};
         let mut halves = 0;
-        for first in (1..).step_by(9) {
+        for first in 1.. {
             let store = Arc::new(MemObjectStore::new());
             let (mut fs, sink) =
                 create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 16).unwrap();
@@ -2092,11 +2097,13 @@ mod tests {
             fs.set_on_failed(Arc::new(move |_: &str| seen.store(true, Ordering::SeqCst)));
 
             for n in first..first + 100 {
-                net.fail_nth(BucketOp::Get, "/seg/", n, Fault::Before);
+                net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
             }
-            let gets = net.calls(BucketOp::Get);
+            let gets = net.calls(BucketOp::SegmentRead);
             let change = std::thread::spawn(move || (fs.unlink(ROOT_INO, b"f7").is_err(), fs));
-            while net.calls(BucketOp::Get) < gets + first as u64 + 1 && !change.is_finished() {
+            while net.calls(BucketOp::SegmentRead) < gets + first as u64 + 1
+                && !change.is_finished()
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             if change.is_finished() {
@@ -2398,7 +2405,7 @@ mod tests {
         for _ in 0..60 {
             let mut freed = Vec::new();
             for _ in 0..BLOCKS {
-                space.alloc().unwrap();
+                space.alloc(BlockUse::Data).unwrap();
                 random ^= random << 13;
                 random ^= random >> 7;
                 random ^= random << 17;

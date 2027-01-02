@@ -562,10 +562,15 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
             }
             // What is removed here goes on one list, and the boundary of the
             // snapshot before is in the middle of it.
-            (38 | 39, _) if snaps.len() < 6 => {
+            (38 | 39, _) if snaps.len() < 5 => {
+                // The trees of the snapshots are changed already, so the next
+                // one takes no block in front of the data of `z`.
+                m.snapshot();
                 m.write(b"y", 0, &[1; B]);
-                let at = m.fs.volume_space().unwrap().next_block() % SEGMENT;
-                m.write(b"y", B, &vec![2; (SEGMENT - at) as usize * B]);
+                m.write(b"z", 0, &[2; B]);
+                // The last segment gets full, and its blocks are all data.
+                let left = m.fs.volume_space().unwrap().left_for_data();
+                m.write(b"y", B, &vec![2; (left + SEGMENT) as usize * B]);
                 m.snapshot();
                 m.write(b"z", 0, &[3; 5 * B]);
                 m.snapshot();

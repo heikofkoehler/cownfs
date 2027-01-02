@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 
-use super::dirs::page_of;
+use super::dirs::{look_in, names_of, page_of, Listed};
 use super::files::read_from;
 use super::{
-    Ahead, Change, DirKey, DirTree, ExtentTree, Fs, FsError, FsRoots, Inode, InodeTree, SnapRecord,
-    SnapTree, FTYPE_DIR, ROOT_INO, XATTR_FILE,
+    Ahead, Change, DirTree, ExtentTree, Fs, FsError, FsRoots, Inode, InodeTree, SnapRecord,
+    SnapTree, FTYPE_DIR,
 };
 use crate::btree::{NodeId, Step};
 use crate::store::BlockCodec;
@@ -1138,16 +1138,16 @@ impl Fs {
         read_from(&extents, self.dev.as_ref(), &inode, ino, offset, len)
     }
 
-    /// Look up a name as of a snapshot.
+    /// Look up a name as of a snapshot, as [`Fs::lookup`].
     pub fn snapshot_lookup(
         &self,
         snap_id: u64,
         parent: u64,
         name: &[u8],
     ) -> Result<Option<(u64, u8)>, FsError> {
-        let (_, dirs, _) = self.snap_trees(snap_id)?;
-        let key = DirKey::new(parent, name)?;
-        Ok(dirs.get(&key)?.map(|e| (e.ino, e.typ)))
+        let (inodes, dirs, _) = self.snap_trees(snap_id)?;
+        let dir = inodes.get(&parent)?.ok_or(FsError::NotFound)?;
+        look_in(&dirs, &self.sb.name_key, parent, &dir, name)
     }
 
     /// Get attributes as of a snapshot.
@@ -1161,42 +1161,29 @@ impl Fs {
         &self,
         snap_id: u64,
         dir_ino: u64,
-        start_after: Option<&[u8]>,
+        after: u64,
         limit: usize,
-    ) -> Result<(Vec<(Vec<u8>, u64, u8)>, bool), FsError> {
-        let (inodes, dirs, _) = self.snap_trees(snap_id)?;
-        let inode = inodes.get(&dir_ino)?.ok_or(FsError::NotFound)?;
-        if inode.ftype != FTYPE_DIR {
-            return Err(FsError::NotDir);
-        }
-        page_of(&dirs, dir_ino, start_after, limit)
+    ) -> Result<(Vec<Listed>, bool), FsError> {
+        page_of(&self.snap_dir(snap_id, dir_ino)?, dir_ino, after, limit)
     }
 
-    /// List directory entries as of a snapshot.
+    /// [`Fs::readdir`] as of a snapshot.
     pub fn snapshot_readdir(
         &self,
         snap_id: u64,
         dir_ino: u64,
     ) -> Result<Vec<(Vec<u8>, u64, u8)>, FsError> {
+        names_of(&self.snap_dir(snap_id, dir_ino)?, dir_ino)
+    }
+
+    /// The names of a snapshot, if `dir_ino` is a directory in it.
+    fn snap_dir(&self, snap_id: u64, dir_ino: u64) -> Result<DirTree, FsError> {
         let (inodes, dirs, _) = self.snap_trees(snap_id)?;
         let inode = inodes.get(&dir_ino)?.ok_or(FsError::NotFound)?;
         if inode.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let (lo, hi) = DirKey::range_for(dir_ino);
-        let mut out = Vec::new();
-        for (k, e) in dirs.range(&lo, &hi)? {
-            let name = k.name_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            // T2: hide the xattr backing file, mirroring readdir().
-            if dir_ino == ROOT_INO && name == XATTR_FILE {
-                continue;
-            }
-            out.push((name.to_vec(), e.ino, e.typ));
-        }
-        Ok(out)
+        Ok(dirs)
     }
 }
 
@@ -1205,7 +1192,7 @@ mod tests {
     use super::*;
     use crate::btree::{BTree, NodeStore};
     use crate::engine::tests::test_fs;
-    use crate::engine::FTYPE_FILE;
+    use crate::engine::{FTYPE_FILE, ROOT_INO};
 
     #[test]
     fn diff_empty_on_identical_roots() {

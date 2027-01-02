@@ -13,7 +13,7 @@
 //! A test client traverses the cluster by following NFS4ERR_MOVED +
 //! fs_locations, exactly like a real client.
 
-use super::free_port;
+use super::{close_image, free_port};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -51,7 +51,7 @@ impl ClusterNode {
         let uuid = {
             let mut fs = churnfs_core::engine::Fs::format(&img, 8192).expect("format");
             fs.commit().expect("commit");
-            fs.uuid()
+            close_image(fs, &img)
         };
         let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -121,7 +121,7 @@ impl Cluster {
         let frontend_img = dir.join("frontend.img");
         let _ = std::fs::remove_file(&frontend_img);
         let mut shard_inos = Vec::new();
-        {
+        let frontend_uuid = {
             let mut fs = churnfs_core::engine::Fs::format(&frontend_img, 8192).expect("format");
             for i in 0..n_shards {
                 let name = format!("shard{i}");
@@ -137,7 +137,8 @@ impl Cluster {
                 shard_inos.push(ino);
             }
             fs.commit().expect("commit");
-        }
+            close_image(fs, &frontend_img)
+        };
         let conf = dir.join("referrals.conf");
         {
             use std::io::Write;
@@ -150,10 +151,6 @@ impl Cluster {
 
         // Spawn frontend.
         let frontend_addr: SocketAddr = format!("127.0.0.1:{}", ports[0]).parse().unwrap();
-        let frontend_uuid = {
-            let fs = churnfs_core::engine::Fs::open(&frontend_img).expect("open frontend");
-            fs.uuid()
-        };
         let mut frontend_cmd = Command::new(server_bin());
         frontend_cmd
             .arg(&frontend_img)
@@ -187,7 +184,7 @@ impl Cluster {
             let uuid = {
                 let mut fs = churnfs_core::engine::Fs::format(&img, 8192).expect("format");
                 fs.commit().expect("commit");
-                fs.uuid()
+                close_image(fs, &img)
             };
             let addr: SocketAddr = format!("127.0.0.1:{}", ports[i + 1]).parse().unwrap();
             let child = Command::new(server_bin())

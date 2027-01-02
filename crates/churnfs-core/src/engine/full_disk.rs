@@ -2,8 +2,9 @@
 //! more than it asks for. That a full disk can be emptied is tested from
 //! outside, in `tests/full_disk.rs`.
 
-use super::tests::{fill, give_back, test_volume, MemDevice};
+use super::tests::{fill, give_back, test_volume, with_key, MemDevice};
 use super::*;
+use crate::siphash::Hashes;
 
 type Op = fn(&mut Fs) -> Result<(), FsError>;
 
@@ -22,10 +23,11 @@ fn mode(mode: u32, size: Option<u64>) -> SetAttrs {
 /// Files with many extents that the changes below use, one each.
 const LARGE: [&[u8]; 7] = [b"l0", b"l1", b"l2", b"l3", b"l4", b"l5", b"l6"];
 const MIDDLE: u64 = BLOCK_SIZE as u64 / 2;
+const LONG: [[u8; 255]; 3] = [[b'x'; 255], [b'y'; 255], [b'z'; 255]];
 
 /// Changes of the files that [`build`] makes, with what each one asks for.
 #[rustfmt::skip]
-const OPS: [(&str, Change, Op); 28] = [
+const OPS: [(&str, Change, Op); 33] = [
     ("unlink", Change::Unlink, |fs| fs.unlink(ROOT_INO, LARGE[0])),
     ("truncate to 0", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[1]), 0)),
     ("truncate into the first block", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[2]), MIDDLE)),
@@ -52,6 +54,11 @@ const OPS: [(&str, Change, Op); 28] = [
     ("link", Change::Names, |fs| fs.link(ino(fs, b"f"), ROOT_INO, b"new3")),
     ("rename", Change::Names, |fs| fs.rename(ROOT_INO, b"f", ROOT_INO, b"new4")),
     ("move a directory", Change::Names, |fs| fs.rename(ROOT_INO, b"d2", ino(fs, b"d3"), b"new5")),
+    ("create with a long name", Change::Names, |fs| fs.create(ROOT_INO, &LONG[0], 0o644, 0, 0).map(drop)),
+    ("rename to a long name", Change::Names, |fs| fs.rename(ROOT_INO, b"new1", ROOT_INO, &LONG[1])),
+    ("rename a long name", Change::Names, |fs| fs.rename(ROOT_INO, &LONG[0], ROOT_INO, &LONG[2])),
+    ("rename over a long name", Change::RenameOver, |fs| fs.rename(ROOT_INO, &LONG[1], ROOT_INO, &LONG[2])),
+    ("unlink a long name", Change::Unlink, |fs| fs.unlink(ROOT_INO, &LONG[2])),
     ("symlink", Change::Symlink(1), |fs| fs.symlink(ROOT_INO, b"new6", b"t", 0, 0).map(drop)),
     ("long symlink", Change::Symlink(1), |fs| fs.symlink(ROOT_INO, b"new7", &[b't'; 1000], 0, 0).map(drop)),
     ("symlink of two blocks", Change::Symlink(2), |fs| fs.symlink(ROOT_INO, b"new8", &[b't'; 5000], 0, 0).map(drop)),
@@ -150,7 +157,7 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
     let dev = Arc::new(MemDevice::default());
     let mut fs = match volume {
         true => test_volume(blocks),
-        false => Fs::format_on(dev.clone(), blocks).unwrap(),
+        false => with_key(Fs::format_on(dev.clone(), blocks).unwrap(), 1),
     };
     build(&mut fs, extents, snapshots);
     let mut most = (0, "");
@@ -265,7 +272,9 @@ fn without_space_nothing_changes_nightly() {
 /// or shared with snapshots.
 #[test]
 fn no_change_takes_more_than_it_asks_for() {
-    for seed in 1..=4u64 {
+    for seed in 1..=6u64 {
+        // Names that collide, too.
+        let _few = Hashes::only((seed > 4).then_some(8));
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -273,8 +282,12 @@ fn no_change_takes_more_than_it_asks_for() {
             x ^= x << 17;
             (x >> 8) % n
         };
-        let mut fs = test_volume(1 << 30);
-        let name = |n: u64| format!("{:03}-{n}", n * 7919 % 997).into_bytes();
+        let mut fs = with_key(test_volume(1 << 30), seed as u8);
+        // Of one record up to five.
+        let name = |n: u64| {
+            let len = [3, 46, 255, 200, 255][n as usize % 5];
+            format!("{n:0>len$}").into_bytes()
+        };
         let mut tight = std::collections::BTreeMap::new();
         for step in 0..6_000 {
             let (a, b) = (rnd(900), rnd(900));

@@ -108,11 +108,12 @@ fn end_process(mut server: Kill) {
 fn an_image_skips_file_numbers_after_a_kill() {
     let img = std::env::temp_dir().join(format!("p89-numbers-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    drop(Fs::format(&img, 4096).unwrap());
+    common::close_image(Fs::format(&img, 4096).unwrap(), &img);
     let next = |name: &[u8]| {
         let mut fs = Fs::open(&img).unwrap();
         let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
+        common::close_image(fs, &img);
         ino
     };
     let first = next(b"a");
@@ -131,7 +132,7 @@ fn an_image_skips_file_numbers_after_a_kill() {
 fn an_idle_client_does_not_delay_the_stop() {
     let img = std::env::temp_dir().join(format!("p89-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    drop(Fs::format(&img, 4096).unwrap());
+    common::close_image(Fs::format(&img, 4096).unwrap(), &img);
     let (server, addr) = serve_image(&img);
     let mut idle: Vec<_> = (0..3).map(|_| NfsClient::connect(&addr)).collect();
     idle.iter_mut().for_each(|c| c.rpc_null());

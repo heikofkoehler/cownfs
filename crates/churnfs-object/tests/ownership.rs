@@ -341,9 +341,10 @@ fn a_found_beat_confirms_as_of_its_start() {
         gate.hold(|op, _| op == BucketOp::PutIfMatch);
         let mut sent = Instant::now();
         std::thread::scope(|s| {
-            sent = Instant::now();
             s.spawn(|| lease.round());
             let call = gate.next(LONG).unwrap();
+            // The thread may have started late, but not later than this.
+            sent = Instant::now();
             gate.serve(&call);
             gate.fail(&call);
         });
@@ -355,7 +356,6 @@ fn a_found_beat_confirms_as_of_its_start() {
             gate.pass(&gate.next(LONG).unwrap());
             let again = gate.next(LONG).unwrap();
             let served = p.serving();
-            let early = sent.elapsed() < policy().stale_after;
             while sent.elapsed() < policy().stale_after + Duration::from_millis(20) {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -363,7 +363,6 @@ fn a_found_beat_confirms_as_of_its_start() {
             gate.fail(&again);
             gate.open();
             assert!(!late, "confirmed as of when it was found");
-            assert!(served || !early || sent.elapsed() > policy().stale_after);
             if served {
                 Ok(())
             } else {

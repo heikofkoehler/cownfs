@@ -54,6 +54,33 @@ These rules hold on both backends, and every change to the engine has to keep th
 6. Lengths and counts from the network and from storage are checked against a limit
    before memory is taken for them.
 
+#### Names in a directory
+
+The entries of a directory are sorted by a hash of the name, not by the name
+([record](storage-layout.md#the-directory-record)).
+
+- **A lookup** reads all records with the hash of the name, and compares the whole
+  names. Two names with the same hash are rare: one pair is expected in every 70,000
+  directories with a million names. At worst, 256 names of 255 bytes are compared.
+- **The hash has a secret key.** Without it, a user could make thousands of names with
+  one hash. Clients see part of the hash, since it is in the cookie of a listing.
+- **A listing** has the place of an entry as its NFS cookie. The place never changes
+  while the entry is there. So a client that goes on with a cookie gets each entry that
+  was there all the time, once, whatever was added, removed or renamed in between, also
+  after a restart and on another node. The order looks random to users; `ls` sorts.
+  Cookies are at least 3, because 0, 1 and 2 have a meaning in NFS, and below 2⁶³,
+  because Linux keeps them in a signed number. In `.snapshots` the cookie is the number
+  of the snapshot plus 2.
+- **A replay** of the local log gives each name the same place, because that follows
+  from the entries that are there and the order of the changes.
+- **The price**, all of it in directories that are larger than the cache
+  ([measured](benchmark.md#directories)): names that are made in ascending order do not end
+  up beside each other. A commit with many new names in one huge directory writes up to
+  two tree nodes for each, and reads those that are not in memory. And whoever goes
+  through the files in the order of a listing (`ls -l`, `rm -r`, a copy) finds their
+  inodes and data in random places. In a bucket that can be more than one request for
+  each file, each for a segment of up to 2 MiB.
+
 ### Server (`churnfs-nfs`)
 
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
@@ -67,10 +94,9 @@ and what to watch.
 An operation that the server cannot run fails alone: those before it in the
 COMPOUND have run, those behind it have not. The error is `NFS4ERR_OP_ILLEGAL`
 for a number that is not defined, `NFS4ERR_NOTSUPP` for DELEGPURGE, DELEGRETURN,
-LOCKT, NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH, VERIFY and RELEASE_LOCKOWNER,
-and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
-than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
-as a whole, and nothing of it runs.
+NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH and VERIFY, and `NFS4ERR_BADXDR` for
+arguments that cannot be read. Another minor version than 0, more than 64 operations
+or bytes behind the last one fail the COMPOUND as a whole, and nothing of it runs.
 
 Limits protect the server from its clients. Those per address or file are off
 unless a flag sets them, and all work with `--cluster`:
@@ -131,7 +157,7 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
-| is a state ID that this node does not know, from a client that it does know: on this connection it registered, renewed its lease, or named a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
+| is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
 earlier one and they stay valid. After a move that holds for the volume that
@@ -335,8 +361,13 @@ deleted by what these changes add up to. They go into the
 of the table that it changes, and an open reads the manifest alone. Pages are read
 when a segment is looked up. So neither gets slower as the volume grows.
 
-Which short segments share a [pack](storage-layout.md#segments) is decided once for
-each commit, before its first upload, and the plan stays with the volume until
+Tree nodes and file data have separate [segments](storage-layout.md#segments). So a walk
+over the trees, as a check makes it, downloads hardly any file data: 32 MB instead of
+1,090 MB in a volume of 1 GiB written with a commit every 8 MiB. Volumes that were written
+with very small commits have both mixed.
+
+Which segments that are not full share a [pack](storage-layout.md#segments) is decided
+once for each commit, before its first upload, and the plan stays with the volume until
 the table of the committed manifest names the pack. So a repeated upload sends the same
 bytes under the same key, and a reader finds a segment that is uploaded and not committed
 yet.

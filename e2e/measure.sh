@@ -95,12 +95,25 @@ bg() {
 quiet() { exec "$@" 2> /dev/null; }   # for bg: a redirection of bg itself would hide the traps
 client() { "${DC[@]}" exec -T client /e2e/measure-client.sh "$@"; }
 
+# Where the kernel waits: a container ends only when all its processes have.
+# Looks at every process of the kernel that Docker uses.
+stuck() {
+  say "the client container does not end. Processes in state D:"
+  docker run --rm --privileged --pid host --entrypoint bash "$PROJECT-client" -c '
+    for p in /proc/[0-9]*; do
+      grep -q "^State:.D" "$p/status" 2>/dev/null || continue
+      echo "$(cat "$p/comm") (${p#/proc/})"
+      cat "$p/stack"
+    done' < /dev/null >&2
+}
+
 # The mount goes before the server, whatever happened.
 down() {
   local left
   if [[ -n "$("${DC[@]}" ps -q client 2>/dev/null)" ]]; then
     client leave < /dev/null >&2
     "${DC[@]}" stop -t 90 client > /dev/null 2>&1
+    [[ -z "$("${DC[@]}" ps -q client 2>/dev/null)" ]] || stuck
   fi
   left=$(docker ps -aq "${OURS[@]}" --filter label=com.docker.compose.oneoff=True)
   # shellcheck disable=SC2086 # one word for each container

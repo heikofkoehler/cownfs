@@ -7,7 +7,8 @@
 //!   that the client reclaims; one whose state was here and is gone is EXPIRED.
 //! - OPEN creates open state with a real stateid; share reservations are
 //!   enforced, before the file is changed.
-//! - LOCK/LOCKU manage byte-range locks with conflict detection (see `locks`).
+//! - LOCK, LOCKT, LOCKU and RELEASE_LOCKOWNER manage byte-range locks with
+//!   conflict detection (see `locks`).
 //! - Sequence IDs provide replay protection: one number for all steps of an
 //!   owner (see `steps`).
 //! - Expired leases reap all client state.
@@ -34,8 +35,9 @@
 use crate::nfs4::{
     base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_BAD_STATEID,
     NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL,
-    NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_OPENMODE, NFS4ERR_RECLAIM_BAD, NFS4ERR_RESOURCE,
-    NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID, NFS4ERR_STALE_STATEID, READ_LT, WRITE_LT,
+    NFS4ERR_LOCKS_HELD, NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_OPENMODE,
+    NFS4ERR_RECLAIM_BAD, NFS4ERR_RESOURCE, NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID,
+    NFS4ERR_STALE_STATEID, READ_LT, WRITE_LT,
 };
 use crate::slot::FileKey;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -333,6 +335,9 @@ impl StateManager {
                 length,
                 seqid,
             } => self.apply_unlock(stateid, *offset, *length, *seqid),
+            StateLogRecord::ReleaseOwner { clientid, owner } => {
+                self.apply_release(*clientid, owner)
+            }
         }
     }
 

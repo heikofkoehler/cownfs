@@ -33,16 +33,18 @@ end() {
 }
 
 leave() {
-  local i
+  local limit=$((SECONDS + 70)) alone=0
   rm -f /run/mounted
-  # The programs go first. umount -f only fails the requests that wait now:
-  # tar goes on with its next file and waits again.
-  for ((i = 0; i < 70; i++)); do
+  # The programs go first. umount -f only fails the requests that wait now: a
+  # program goes on, or closes its files in the kernel, and waits again. So both
+  # are repeated. umount -l is the last: after it no umount -f finds the mount.
+  while ((SECONDS < limit && alone < 3)); do
     pkill -KILL -f 'measure-client.sh (prepare|unpack|verify) '
-    end tar sha256sum find mkdir chown || break
-    sleep 1
+    if end tar sha256sum find mkdir chown; then alone=0; else ((++alone)); fi
+    ((alone == 1)) || sleep 1
+    mounted && timeout -s KILL 10 umount -f "$MNT" 2>/dev/null
+    ((alone)) && ! mounted && return 0
   done
-  mounted && umount -f "$MNT" 2>/dev/null
   mounted && umount -l "$MNT" 2>/dev/null
   ! mounted
 }

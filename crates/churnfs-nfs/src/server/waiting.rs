@@ -115,7 +115,8 @@ pub(super) struct Unsettled {
     pub(super) ticket: Option<Ticket>,
     /// The volumes it used.
     pub(super) used: Vec<Arc<VolumeSlot>>,
-    /// It changed opens or locks. They are not in the commits of a volume.
+    /// It changed opens or locks, or asked for them. They are not in the commits of
+    /// a volume.
     pub(super) locks: bool,
     since: Instant,
     hold: Option<Hold>,

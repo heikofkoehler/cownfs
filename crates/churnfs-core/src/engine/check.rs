@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use super::dirs::{whole_name, Listed};
 use super::snapshots::{snap_records, Pinned};
 use super::{
-    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest, SnapTree,
-    FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
+    DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest,
+    SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
 };
 use crate::btree::NodeId;
+use crate::siphash::name_hash;
 use crate::superblock;
 use crate::BLOCK_SIZE;
 
@@ -243,7 +245,8 @@ impl Fs {
     /// file grows, and no change value may be one that the volume could issue
     /// again. And against the names: an inode without one can never be
     /// deleted, and a file must have as many as its `nlink` says. (That of a
-    /// directory is always 2.) Entries and extents must belong to an inode.
+    /// directory is always 2, and it has one name, in its parent.) Entries and
+    /// extents must belong to an inode.
     /// Adds inodes with unknown flags to `foreign`.
     fn check_inodes(
         &self,
@@ -259,30 +262,57 @@ impl Fs {
         };
         let next_change = self.volume_kind().then(|| self.change_counter());
         let inodes = inodes.to_sorted_vec()?;
-        let exists = |ino| inodes.binary_search_by_key(&ino, |(i, _)| *i).is_ok();
+        let find = |ino| {
+            let at = inodes.binary_search_by_key(&ino, |(i, _)| *i);
+            at.ok().map(|i| &inodes[i].1)
+        };
+        let exists = |ino| find(ino).is_some();
         let mut names: std::collections::HashMap<u64, u32> = Default::default();
-        for id in dirs.collect_blocks(dirs.root_id())? {
-            let node = dirs.get_node(id)?;
-            for (key, ent) in node.keys.iter().zip(&node.vals) {
-                for ino in [key.parent, ent.ino] {
-                    if !exists(ino) {
-                        let name = String::from_utf8_lossy(key.name_bytes());
-                        let what = format!("missing, but entry {name:?} of {}", key.parent);
-                        return bad(ino, format!("{what} needs it"));
-                    }
-                }
-                if !matches!(key.name_bytes(), b"." | b"..") {
-                    *names.entry(ent.ino).or_default() += 1;
+        self.each_name(dirs, &mut |dir, e, before| {
+            let name = String::from_utf8_lossy(&e.name);
+            for ino in [dir, e.ino] {
+                if !exists(ino) {
+                    let what = format!("missing, but entry {name:?} of {dir} needs it");
+                    return bad(ino, what);
                 }
             }
-        }
+            let wrong = |what: String| bad(dir, format!("entry {name:?} {what}"));
+            if find(dir).is_some_and(|d| d.ftype != FTYPE_DIR) {
+                return wrong("is in something that is no directory".into());
+            }
+            if name_hash(&self.sb.name_key, dir, &e.name) != e.cookie >> 8 {
+                return wrong("is where no lookup finds it".into());
+            }
+            if e.name.contains(&b'/') || e.name.contains(&0) || matches!(&e.name[..], b"." | b"..")
+            {
+                return wrong("is no name".into());
+            }
+            if before.contains(&e.name) {
+                return wrong("is there twice".into());
+            }
+            let inode = find(e.ino).expect("checked above");
+            if e.typ != inode.ftype {
+                let (typ, ino, is) = (e.typ, e.ino, inode.ftype);
+                return wrong(format!("says type {typ}, but inode {ino} has {is}"));
+            }
+            if e.typ == FTYPE_DIR && inode.parent != dir {
+                let what = format!("has the parent {}, but is in {dir}", inode.parent);
+                return bad(e.ino, what);
+            }
+            *names.entry(e.ino).or_default() += 1;
+            Ok(())
+        })
+        .map_err(|e| match (e, snapshot) {
+            (FsError::Corrupt(what), Some(s)) => FsError::Corrupt(format!("snapshot {s}: {what}")),
+            (e, _) => e,
+        })?;
         for file in extents.chunk_by(|(a, _), (b, _)| a.ino == b.ino) {
             let ino = file[0].0.ino;
             if !exists(ino) {
                 return bad(ino, format!("missing, but has {} blocks", file.len()));
             }
         }
-        for (ino, inode) in inodes {
+        for &(ino, ref inode) in &inodes {
             let named = names.get(&ino).copied().unwrap_or(0);
             if named == 0 && ino != ROOT_INO {
                 return bad(ino, "has no name".into());
@@ -290,6 +320,12 @@ impl Fs {
             if inode.ftype != FTYPE_DIR && named != inode.nlink {
                 let what = format!("has {named} names, but its link count is {}", inode.nlink);
                 return bad(ino, what);
+            }
+            if inode.ftype == FTYPE_DIR && named != u32::from(ino != ROOT_INO) {
+                return bad(ino, format!("a directory with {named} names"));
+            }
+            if ino == ROOT_INO && (inode.ftype, inode.parent) != (FTYPE_DIR, ROOT_INO) {
+                return bad(ino, "the root is no directory, or has a parent".into());
             }
             if inode.flags & !KNOWN_INODE_FLAGS != 0 {
                 foreign.insert(ino);
@@ -307,6 +343,42 @@ impl Fs {
             }
         }
         Ok(())
+    }
+
+    /// Call `f` for every name in `dirs`, with its directory and the names
+    /// before it that have the same hash.
+    pub(super) fn each_name(
+        &self,
+        dirs: &DirTree,
+        f: &mut dyn FnMut(u64, &Listed, &[Vec<u8>]) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        /// Records in memory at a time; more than a name has.
+        const PAGE: usize = 1024;
+        let at = |dir, slot, part| DirKey { dir, slot, part };
+        let (mut from, end) = (at(0, 0, 0), at(u64::MAX, u64::MAX, u8::MAX));
+        let (mut group, mut before) = ((0, 0), Vec::new());
+        loop {
+            let mut records = dirs.range_limit(&from, &end, PAGE)?;
+            let more = records.len() == PAGE;
+            if more {
+                // The last name may go on behind them.
+                let DirKey { dir, slot, .. } = records[PAGE - 1].0;
+                from = at(dir, slot, 0);
+                records.truncate(records.partition_point(|(k, _)| *k < from));
+            }
+            for name in records.chunk_by(|(a, _), (b, _)| (a.dir, a.slot) == (b.dir, b.slot)) {
+                let (dir, e) = (name[0].0.dir, whole_name(name)?);
+                if group != (dir, e.cookie >> 8) {
+                    group = (dir, e.cookie >> 8);
+                    before.clear();
+                }
+                f(dir, &e, &before)?;
+                before.push(e.name);
+            }
+            if !more {
+                return Ok(());
+            }
+        }
     }
 
     /// Forcibly set a bitmap bit (P7 fault injection).
@@ -620,7 +692,7 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::engine::tests::{test_fs, test_volume};
-    use crate::engine::{DirEnt, DirKey, FTYPE_FILE};
+    use crate::engine::{DirEnt, Inode, FTYPE_FILE};
     use crate::BLOCK_SIZE;
 
     /// The extent tree is a B-tree: internal nodes hold extents too, and
@@ -672,16 +744,75 @@ mod tests {
     #[test]
     fn check_finds_what_has_no_inode_and_inodes_without_a_name() {
         type Damage = fn(&mut Fs, u64);
-        let cases: [(&str, Damage); 6] = [
-            ("has no name", |fs, _| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
-                    .unwrap();
+        fn dir(fs: &Fs) -> u64 {
+            fs.lookup(ROOT_INO, b"d").unwrap().unwrap().0
+        }
+        fn add(fs: &mut Fs, dir: u64, name: &[u8], ino: u64, typ: u8) {
+            let place = fs.place(dir, name).unwrap();
+            fs.put_name(&place, name, DirEnt { ino, typ }).unwrap();
+        }
+        /// Change the record of "f", and where it is.
+        fn edit(fs: &mut Fs, change: fn(&[u8; 16], &mut DirKey, &mut [u8; 55])) {
+            let mut key = fs.place(ROOT_INO, b"f").unwrap().key(0);
+            let mut record = fs.dirs.remove(&key).unwrap().unwrap();
+            change(&fs.sb.name_key, &mut key, &mut record.0);
+            fs.dirs.insert(key, record).unwrap();
+        }
+        let cases: [(&str, Damage); 16] = [
+            ("the name at ", |fs, _| {
+                let name = [b'n'; 200];
+                fs.create(ROOT_INO, &name, 0o644, 0, 0).unwrap();
+                let key = fs.place(ROOT_INO, &name).unwrap().key(2);
+                fs.dirs.remove(&key).unwrap().unwrap();
+            }),
+            (" is not whole", |fs, _| {
+                edit(fs, |_, _, record| record[9] = 46)
+            }),
+            ("entry \"f\" is where no lookup finds it", |fs, _| {
+                edit(fs, |_, key, _| key.slot ^= 1 << 20)
+            }),
+            ("entry \"f\" is there twice", |fs, _| {
+                let key = fs.place(ROOT_INO, b"f").unwrap().key(0);
+                let record = fs.dirs.get(&key).unwrap().unwrap();
+                let slot = key.slot + 5;
+                fs.dirs.insert(DirKey { slot, ..key }, record).unwrap();
+            }),
+            ("entry \".\" is no name", |fs, _| {
+                edit(fs, |name_key, key, record| {
+                    record[10] = b'.';
+                    key.slot = name_hash(name_key, ROOT_INO, b".") << 8;
+                })
+            }),
+            ("entry \"/\" is no name", |fs, _| {
+                edit(fs, |name_key, key, record| {
+                    record[10] = b'/';
+                    key.slot = name_hash(name_key, ROOT_INO, b"/") << 8;
+                })
+            }),
+            ("says type 2, but inode 2 has 1", |fs, _| {
+                edit(fs, |_, _, record| record[8] = FTYPE_DIR)
+            }),
+            ("is in something that is no directory", |fs, f| {
+                add(fs, f, b"x", f, FTYPE_FILE)
+            }),
+            ("has the parent 7, but is in 1", |fs, _| {
+                let d = dir(fs);
+                let parent = 7;
+                let inode = Inode {
+                    parent,
+                    ..fs.getattr(d).unwrap()
+                };
+                fs.inodes.replace(&d, inode).unwrap();
+            }),
+            ("a directory with 2 names", |fs, _| {
+                let d = dir(fs);
+                add(fs, ROOT_INO, b"d2", d, FTYPE_DIR)
             }),
             ("has no name", |fs, _| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"d").unwrap())
-                    .unwrap();
+                fs.drop_name(&fs.place(ROOT_INO, b"f").unwrap()).unwrap();
+            }),
+            ("has no name", |fs, _| {
+                fs.drop_name(&fs.place(ROOT_INO, b"d").unwrap()).unwrap();
             }),
             ("has 1 names, but its link count is 2", |fs, f| {
                 let mut inode = fs.getattr(f).unwrap();
@@ -693,13 +824,11 @@ mod tests {
             }),
             ("missing, but entry \"x\" of 99 needs it", |fs, f| {
                 let (ino, typ) = (f, FTYPE_FILE);
-                let key = DirKey::new(99, b"x").unwrap();
-                fs.dirs.insert(key, DirEnt { ino, typ }).unwrap();
+                let place = fs.place(99, b"x").unwrap();
+                fs.put_name(&place, b"x", DirEnt { ino, typ }).unwrap();
             }),
             ("missing, but has 3 blocks", |fs, f| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
-                    .unwrap();
+                fs.drop_name(&fs.place(ROOT_INO, b"f").unwrap()).unwrap();
                 fs.inodes.remove(&f).unwrap();
             }),
         ];

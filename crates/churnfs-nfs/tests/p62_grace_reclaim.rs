@@ -36,8 +36,7 @@ fn format_img(tag: &str) -> (std::path::PathBuf, [u8; 16]) {
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 8192).expect("format");
     fs.commit().expect("commit");
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = common::close_image(fs, &img);
     (img, uuid)
 }
 
