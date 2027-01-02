@@ -1028,7 +1028,7 @@ impl Controller {
                 let asked = Instant::now();
                 let found = read_session(bucket, root, &b.node, session)?;
                 let live = |(o, _): &FoundSession| !o.as_ref().is_some_and(|o| o.state.is_final());
-                if let Some((_, version)) = found.filter(live) {
+                if let Some((object, version)) = found.filter(live) {
                     let interval = self.policy.interval;
                     b.watch
                         .saw(version.clone(), asked, Instant::now(), interval);
@@ -1036,8 +1036,8 @@ impl Controller {
                         return Ok(false);
                     }
                     let by = (self.me.as_str(), self.session);
-                    if break_session(bucket, root, &b.node, session, &version, by)?
-                        == Break::Changed
+                    let watched = (object.as_ref(), &version);
+                    if break_session(bucket, root, &b.node, session, watched, by)? == Break::Changed
                     {
                         return Ok(false);
                     }
@@ -1145,17 +1145,20 @@ impl Controller {
     /// Break every session that stood still for `W`. Its node counts as alive
     /// until that has succeeded.
     fn break_silent(&self, seen: &mut HashMap<SessionId, Session>, note: &mut dyn FnMut(String)) {
-        let silent: Vec<(SessionId, ETag)> = seen
+        let silent: Vec<(SessionId, FoundSession)> = seen
             .iter()
             .filter(|(_, s)| s.ended.is_none() && s.watch.is_due(&self.policy))
             // Our own may beat again. If not, another node ends it.
             .filter(|(id, _)| (id.0.as_str(), id.1) != (&self.me, self.session))
-            .filter_map(|(id, s)| Some((id.clone(), s.watch.version()?.clone())))
+            .filter_map(|(id, s)| {
+                let version = s.watch.version()?.clone();
+                Some((id.clone(), (s.object.clone(), version)))
+            })
             .collect();
         let by = (self.me.as_str(), self.session);
-        let done = in_parallel(&silent, WIDTH, |((node, session), version)| {
-            let bucket = self.bucket.as_ref();
-            break_session(bucket, &self.root, node, *session, version, by)
+        let done = in_parallel(&silent, WIDTH, |((node, session), (object, version))| {
+            let (bucket, watched) = (self.bucket.as_ref(), (object.as_ref(), version));
+            break_session(bucket, &self.root, node, *session, watched, by)
         });
         for ((id, _), done) in silent.iter().zip(done) {
             match done {
@@ -1702,16 +1705,14 @@ mod tests {
 
         fn write(&self, node: &str, stopped: bool, volumes: &[&str]) {
             let session = self.session(node);
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
+            let state = match stopped {
+                true => SessionState::Stopped,
+                false => SessionState::Live,
+            };
             let object = SessionObject {
-                node: node.into(),
-                session,
-                seq: self.seq.fetch_add(1, Ordering::SeqCst) as u64,
-                state: match stopped {
-                    true => SessionState::Stopped,
-                    false => SessionState::Live,
-                },
                 volumes: volumes.iter().map(|v| v.to_string()).collect(),
-                by: None,
+                ..SessionObject::new(node, session, seq, state)
             };
             let claim = Claim {
                 node: node.into(),

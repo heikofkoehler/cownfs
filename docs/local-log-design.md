@@ -215,7 +215,8 @@ each volume reads only its own. Volumes without such records cost nothing.
 - *New:* it is empty or was closed cleanly, and that beat is gone or names another log. It
   gets a new ID all the same. Nearly always nothing is missing. But it can be a copy from
   before the first record, or from after a clean stop, and then confirmed changes are gone.
-  Only the marks of the volumes show that, as with an old copy.
+  Only the marks of the volumes show that, as with an old copy. The ID that is replaced
+  goes into `past` (below) too, if anything was ever written with it.
 
 **A clean end.** If no volume needs a record when the server stops, the file `id` says so and
 names the place where the log ended. The word is taken back before the next frame is
@@ -236,7 +237,12 @@ long as it has any, a further start treats the log as damaged, whatever it finds
 replays by all of these IDs. Once no volume needs a record from before the new ID (its
 replay is stored, or its records were moved to a `tail-…` file or dropped), a frame is synced
 that names a segment of the new ID as the oldest. Then `id` is written with the new ID
-alone. The old segments need not be deleted: no start looks below the oldest one. A volume
+alone, and the earlier ones go into a second list, `past`. Records are not looked for by
+these, and a start does not count as damaged because of them. They only say that this
+directory was that log. So a volume that still has the mark of one is opened with a loss,
+and not refused as if its disk were missing.
+
+The old segments need not be deleted: no start looks below the oldest one. A volume
 whose replay was refused does not hold this up: its records are moved as well. If the file
 `id` was damaged, the earlier IDs are taken from the segments.
 
@@ -271,16 +277,19 @@ a restart of the container; a deleted pod counts as a lost disk.
 ## 4. Who may replay
 
 **The mark.** The manifest gets a section `log`: log ID, the epoch whose records count,
-`seq`, and the time of the commit. It means: *this log may hold more*.
-A manifest without it is the whole truth.
+`seq` and the change counter of the commit, and the time when it was staged. It means:
+*this log may hold more*. A manifest without it is the whole truth.
 
 1. **A change is confirmed by the log only if every manifest that may be the newest has
    the mark of this log with the present epoch.** So the first change after a rest waits
    for a commit that sets the mark (about two requests). The ones after it do not.
 2. After a minute without a change, a commit clears the mark: one more PUT for each time of
-   work. While it is under way, changes wait for the commit after it.
-3. A volume at rest, a closed one and one that was only read have no mark. So a crash
-   concerns only volumes that changed in the last minute, and everybody can see which.
+   work. From the moment this is decided the log confirms nothing. Only a commit that has
+   every change up to that moment may leave out the mark. One that was staged before keeps
+   it, or a change that was confirmed since would be lost without a word.
+3. A volume at rest, a closed one and one that was only read have no mark: a commit sets it
+   only if the epoch has a change. So a crash concerns only volumes that changed in the last
+   minute, and everybody can see which.
 
 **The one rule for replay:** a record is replayed if the newest manifest has the mark with
 the ID of this log and the epoch of this record, and its `seq` is the next one. Every other
@@ -300,14 +309,25 @@ by the old ID.
 **Is it the same node with the same disk?** A node that restarts today waits 15 s, because
 it cannot tell a dead process from a paused one
 ([liveness.rs](../crates/churnfs-object/src/liveness.rs)). With the log it can. The
-session object gets four more words:
+session object gets five more words:
 
-- `lock`: the log ID, the boot ID of the machine (Linux `boot_id`, macOS
-  `kern.bootsessionuuid`), and device and inode of the file `lock`;
+- `lock`: the boot ID of the machine (Linux `boot_id`, macOS `kern.bootsessionuuid`), and
+  device and inode of the file `lock`;
 - `run`: a random number for each process;
-- `synced`: the place up to which the log is synced, one segment number and one position
-  per node. Until a new process has checked the log, its beats repeat the place it found;
+- `beat`: a random number for each beat. By it a process knows its own beats. If it finds
+  another one, its session is over: another process has it, or this machine was set back or
+  copied;
+- `synced`: the last synced frame of the log: log ID, place and checksum. Until a new process
+  has checked the log, its beats repeat what it found. Then it writes a frame of its own with
+  random content, and it confirms nothing from the log before a beat has named that frame.
+  So another copy of the directory is always found out;
 - `unclean`: volumes of this session may have been left with changes that no manifest has.
+
+Whoever breaks a session keeps these words, except `beat`. A process that does not use a log
+repeats `synced` of the session before it, and says `unclean`. So a start without the disk,
+or with a build that cannot use the log, does not make a whole log look old. Only after
+`stopped` without `unclean` the word counts no more for another directory: the disk may be a
+new one.
 
 A process that holds the lock on a file with the same identity, in the same boot, knows
 that the process before it is gone: the system gives a lock up only when its holder has
@@ -316,12 +336,14 @@ proof, and the process waits.
 
 **It continues the session** instead of ending it: it replaces the version it has read
 (`If-Match`) by its own first beat. Nobody else ever sees the session end, so nobody can
-take the volumes meanwhile. That makes no request per volume. Without the proof it
-watches the session for 15 s first, as today, and then continues it in the same way, which
-is as safe as breaking it. A process that finds another `run` in its session has lost it.
-If the session has ended by then, `stopped` or `broken`, it is never continued: the new
-process begins a new one. Its log may still be replayed, since the mark names the log and
-not the session.
+take the volumes meanwhile. That makes no request per volume. A process that finds another
+`run` in its session has lost it.
+
+Without the proof it waits 15 s, breaks the session and begins a new one, as today. It must
+not continue it: two processes in one session could both own the same epoch, if the first
+one was only paused. Nor does it ever continue a session that has ended by then, `stopped`
+or `broken`. Nothing is lost by that: the mark names the log and not the session, so the log
+is replayed all the same, unless another node was faster.
 
 A continued session says `unclean` from its first beat on and never takes that back. The
 process before it crashed, and the new one does not know all volumes which that one had
@@ -356,7 +378,7 @@ does not prove that nothing must be skipped.
 | | Today | With the log |
 |---|---|---|
 | Change attribute | Skips 2³⁰ at each takeover (`CHANGE_STEP`), and no more than that are used without a commit | Enough. Values in records lie below the skip |
-| Inode number. It is also the generation in the handle | Skips 2²⁰ (`INODE_STEP`), unless the newest manifest names a successor. No more new files than that without a commit: further ones get `DELAY` | Enough. Also no skip after a clean stop (3.36, 4.21) |
+| Inode number. It is also the generation in the handle | Skips 2²⁰ (`INODE_STEP`), unless the newest manifest names a successor. No more new files than that without a commit: further ones get `DELAY` | Enough. Also no skip after a released manifest (V2.1) |
 | Snapshot number, 32 bits in the handle | Skips 64 (`SNAP_STEP`) | Enough |
 | Block numbers | Repeated, but each epoch has its own keys, and caches use the key | Enough. Segments of the lost end are orphans, and the search after an epoch finds them |
 | Time stamps | Never before the newest one in the manifest | Enough: clients compare the change attribute |
@@ -402,7 +424,10 @@ whole.
 
 **The owner says what happened.** Its takeover manifest gets a section `loss` if the one
 before had a mark and this owner has no sound log with that ID: it is the log of another
-node, there is none here, or it was damaged or old (section 3). If an operator accepts a
+node, or it was damaged or old (section 3), or an operator has accepted the loss. Not if the
+session of the owner before says `stopped` and not `unclean` **and** has set the mark itself,
+in the epoch of its manifest: then everything is in the bucket. A mark that it only kept from
+the owner before it says that a replay was not stored. If an operator accepts a
 difference (rule 6), the next commit has the section. It says when, from which node, and up
 to which time changes were kept. Its word `open` is cleared by one commit when the
 first complete grace period has ended, also if nothing else has changed. A release or a
@@ -511,8 +536,9 @@ must fail with a step of 0.
 return of the volume by a planned move, second crash, copy of the log directory, a log
 directory set back to an earlier state, a session that had said `stopped`, and a late
 manifest or beat of the dead process. The model of sessions
-([model.rs](../crates/churnfs-object/src/liveness/model.rs)) gets "continue with proof" and
-"continue after 15 s", and must still show that no two processes serve.
+([model.rs](../crates/churnfs-object/src/liveness/model.rs)) gets "continue with proof"
+and, without the proof, "break after 15 s and begin a new session", and must still show
+that no two processes serve. It must fail if a session is continued without the proof.
 
 **D. Replies.** A node is paused and cut off at each step between a change and its reply. A
 reply is never sent after the lease is over. The acknowledgement check (p75) runs at both
