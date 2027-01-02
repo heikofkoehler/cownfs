@@ -205,10 +205,15 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
 /// Render operational diagnostics (P7): filesystem generation, space,
 /// deferred-free queue depth, and commit counts. Plain `key value` text
 /// for curl/jq-friendly inspection; /metrics stays Prometheus-formatted.
-/// A cluster node without a volume leaves out the lines of the filesystem.
+/// A cluster node says instead how many volumes it serves, and may serve.
 fn render_status(shared: &Shared) -> String {
     let mut out = String::new();
-    let slot = shared.slots.only();
+    if shared.cluster.is_some() {
+        let (open, max) = (shared.slots.len(), shared.slots.max());
+        out.push_str(&format!("churnfs_volumes {open}\n"));
+        out.push_str(&format!("churnfs_max_volumes {max}\n"));
+    }
+    let slot = shared.single();
     match slot.as_ref().map(|s| s.fs.read()) {
         None => {}
         Some(Ok(fs)) => {

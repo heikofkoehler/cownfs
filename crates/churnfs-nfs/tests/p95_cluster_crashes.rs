@@ -29,7 +29,9 @@ use churnfs_nfs::server::Shared;
 use churnfs_object::keys::test_id;
 use churnfs_object::liveness::read_claim;
 use churnfs_object::namespace::ControlLog;
-use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
+use churnfs_object::{
+    create_volume, open_volume_read_only, Bucket, ClusterKeys, GcPolicy, MemObjectStore,
+};
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{
     content, may_wait, Fate, Ledger, Level, Load, Place, Rig, RigOptions, Spoil, BLOCK, ROOT,
@@ -309,6 +311,175 @@ fn one_manifest_cannot_be_read_garbage() {
 #[test]
 fn one_manifest_cannot_be_read_missing() {
     one_manifest_cannot_be_read(Spoil::Missing);
+}
+
+/// Four nodes, six volumes: a node has one or two of them, and may have three.
+fn several_per_node(controller: usize) -> Rig {
+    Rig::new(RigOptions {
+        volumes: 6,
+        controller,
+        volumes_per_node: 3,
+        ..RigOptions::default()
+    })
+}
+
+const ALL: [usize; 6] = [0, 1, 2, 3, 4, 5];
+
+/// The volumes of `node`, by their places in `rig.vols`.
+fn volumes_of(rig: &Rig, node: &str) -> Vec<usize> {
+    let others = not_of(rig, &[node]);
+    ALL.into_iter().filter(|v| !others.contains(v)).collect()
+}
+
+/// A node that has more than one volume.
+fn busy_node(rig: &Rig, mut is: impl FnMut(&str) -> bool) -> String {
+    let mut alive = rig.alive().into_iter();
+    let busy = alive.find(|n| volumes_of(rig, n).len() > 1 && is(n));
+    busy.expect("a node with two volumes")
+}
+
+/// Wait until all of `vols`, which `before` owned, are served again.
+fn until_all_taken(rig: &Rig, vols: &[usize], before: &BTreeMap<String, (String, u64)>) -> Instant {
+    let taken = vols.iter().map(|v| {
+        let id = &rig.vols[*v].id;
+        rig.until_taken(id, before[id].1)
+    });
+    taken.max().expect("some volumes")
+}
+
+/// A node with two volumes dies, or loses the store. Both are taken over, and the
+/// other four do not notice.
+fn an_owner_of_two_is_gone(is_controller: bool, dies: bool) {
+    let mut rig = several_per_node(2);
+    let load = rig.write_all(1);
+    load.goes_on(&rig, &ALL);
+    let controller = rig.controller().unwrap();
+    let victim = busy_node(&rig, |n| (n == controller) == is_controller);
+    let lost = volumes_of(&rig, &victim);
+    let before = rig.owners();
+    let mut others = Others::new(&rig, &not_of(&rig, &[&victim]));
+    others.since = match dies {
+        true => rig.kill(&[&victim]),
+        false => rig.cut(&victim),
+    };
+    let at = until_all_taken(&rig, &lost, &before);
+    others.went_on(&rig, &load, at);
+    assert!(volumes_of(&rig, &victim).is_empty());
+    if !dies {
+        // Its clients wait for it until then.
+        rig.heal(&victim);
+        let gone = |r: &Rig| r.node(&victim).replaced() > 0;
+        rig.until("the old owner learns that it is over", gone);
+        assert!(rig.node(&victim).shared.slots.is_empty());
+    }
+    for v in &lost {
+        let id = &rig.vols[*v].id;
+        let (owner, epoch) = rig.owners()[id].clone();
+        assert_eq!(epoch, before[id].1 + 1);
+        assert_eq!(rig.node(&owner).acquired(id).unwrap().1, SILENT);
+    }
+    load.goes_on(&rig, &ALL);
+    Ledger::check(&[load.stop()], rig);
+}
+
+#[test]
+fn an_owner_of_two_volumes_dies() {
+    an_owner_of_two_is_gone(false, true);
+}
+
+#[test]
+fn an_owner_of_two_volumes_loses_the_store() {
+    an_owner_of_two_is_gone(false, false);
+}
+
+#[test]
+fn the_controller_dies_and_owns_two_volumes() {
+    an_owner_of_two_is_gone(true, true);
+}
+
+/// Of a dead node's two volumes one has a manifest that nobody can read. The other
+/// one is served soon, and by a node that goes on with its own.
+#[test]
+fn one_volume_of_a_dead_node_cannot_be_read() {
+    let mut rig = several_per_node(2);
+    let load = rig.write_all(1);
+    load.goes_on(&rig, &ALL);
+    let controller = rig.controller().unwrap();
+    let victim = busy_node(&rig, |n| n != controller);
+    let lost = volumes_of(&rig, &victim);
+    let (bad, good) = (lost[0], &lost[1..]);
+    let bad_id = rig.vols[bad].id.clone();
+    let before = rig.owners();
+    let mut others = Others::new(&rig, &not_of(&rig, &[&victim]));
+    others.since = rig.kill(&[&victim]);
+    let manifests = rig.manifests(&bad_id);
+    rig.spoiled.add(&manifests, Spoil::Garbage);
+    let content = rig.objects(&manifests);
+    let at = until_all_taken(&rig, good, &before);
+    others.went_on(&rig, &load, at);
+    load.goes_on(&rig, good);
+    rig.until("the controller looks at the bad one", |r| {
+        let controller = r.node(&controller);
+        !(controller.notes_since(others.since, &not_placed(&bad_id))).is_empty()
+    });
+    assert!(rig.serving(&bad_id).is_empty());
+    assert_eq!(rig.objects(&manifests), content);
+    rig.spoiled.clear();
+    rig.until_taken(&bad_id, before[&bad_id].1);
+    load.goes_on(&rig, &ALL);
+    Ledger::check(&[load.stop()], rig);
+}
+
+/// One volume moves away from a node with three, which has to stop for that
+/// (item 4.14 changes it). The other two are committed first. So the next process
+/// of this node has them at once. Nobody else takes them, only because the other node
+/// is full.
+#[test]
+fn a_move_stops_a_node_with_other_volumes_cleanly() {
+    let mut rig = Rig::new(RigOptions {
+        volumes: 5,
+        nodes: 2,
+        volumes_per_node: 3,
+        ..RigOptions::default()
+    });
+    let all = [0, 1, 2, 3, 4];
+    let load = rig.write_all(1);
+    load.goes_on(&rig, &all);
+    let of = |rig: &Rig, node: &str| -> Vec<String> {
+        let owners = rig.owners().into_iter();
+        owners.filter(|(_, o)| o.0 == node).map(|o| o.0).collect()
+    };
+    let (from, to) = match of(&rig, "n1").len() {
+        3 => ("n1", "n2"),
+        _ => ("n2", "n1"),
+    };
+    let (three, before) = (of(&rig, from), rig.owners());
+    assert_eq!(three.len(), 3);
+    let (moved, stay) = (three[0].clone(), &three[1..]);
+    let name = moved.strip_prefix('v').unwrap();
+    rig.node(to).agent.request_move(name, to).unwrap();
+    rig.until("the volume is handed off", |r| r.node(from).released());
+    let session = rig.node(from).agent.lease().session();
+    rig.stop_cleanly(from);
+    let key = ClusterKeys::new(ROOT).unwrap().session(from, session);
+    let text = rig.store.get(&key.unwrap()).unwrap().unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains(" stopped "), "{text}");
+    assert!(!text.contains("unclean"), "{text}");
+    for vol in stay {
+        assert_eq!(rig.owner(vol), from, "{vol}");
+    }
+    rig.start(from);
+    rig.until_taken(&moved, before[&moved].1);
+    for vol in stay {
+        rig.until_taken(vol, before[vol].1);
+        assert_eq!(rig.owner(vol), from, "{vol}");
+        let why = rig.node(from).acquired(vol).unwrap().1;
+        assert_ne!(why, SILENT, "{vol}");
+    }
+    assert_eq!(rig.owner(&moved), to);
+    load.goes_on(&rig, &all);
+    Ledger::check(&[load.stop()], rig);
 }
 
 /// A client has handles that the owner made and never committed: of a new file,

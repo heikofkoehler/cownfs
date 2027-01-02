@@ -23,15 +23,17 @@ use std::io;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_object::namespace::{Junction, NsTable};
 use churnfs_object::VolumeId;
 
+use super::commit_loop::over_limit;
 use super::{OpResult, Session};
 use crate::nfs4::*;
+use crate::throttle::Limit;
 use crate::xdr::Writer;
 
 /// What a node knows about the cluster's namespace; the node's agent
@@ -52,7 +54,12 @@ pub struct ClusterView {
     /// Client IDs of an earlier start that were told to look where their
     /// volumes are.
     told: Mutex<HashMap<u64, Told>>,
+    /// See [`Self::set_waits`].
+    waits: OnceLock<Box<Waits>>,
 }
+
+/// Told of a volume that a client asked for and that is not served here.
+type Waits = dyn Fn(VolumeId) + Send + Sync;
 
 /// What a client ID of an earlier start has heard here.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -532,6 +539,19 @@ impl ClusterView {
             changed_secs: AtomicU64::new(now),
             started_secs: now,
             told: Mutex::default(),
+            waits: OnceLock::new(),
+        }
+    }
+
+    /// Call `f` with a volume that a client asked for and that is not served here:
+    /// it may be about to be taken over. Set once, and `f` must be quick.
+    pub(crate) fn set_waits(&self, f: impl Fn(VolumeId) + Send + Sync + 'static) {
+        let _ = self.waits.set(Box::new(f));
+    }
+
+    fn waits_for(&self, vol: VolumeId) {
+        if let Some(f) = self.waits.get() {
+            f(vol);
         }
     }
 
@@ -820,6 +840,7 @@ impl Session {
                     }
                     return None;
                 }
+                cl.waits_for(VolumeId(uuid));
                 if !cl.is_known() {
                     return Some(OpResult::err(OP_PUTFH, NFS4ERR_DELAY));
                 }
@@ -1028,12 +1049,19 @@ impl Session {
                     if !self.changed && !slot.serving() {
                         return self.keep_out_of_volume(&j.uuid.0, OP_LOOKUP);
                     }
+                    // `hold_back` did not know that it leads here.
+                    if let Some(status) = self.changes_names.then(|| over_limit(&slot)).flatten() {
+                        self.shared.throttle.refuse(Limit::Uncommitted);
+                        self.kept_out = status == NFS4ERR_DELAY;
+                        return OpResult::err(OP_LOOKUP, status);
+                    }
                     self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {
                     // Nobody to refer to yet (placement or a takeover under
                     // way). Say so now and not only at the fs_locations
                     // GETATTR of the referral: every client retries a LOOKUP
                     // that is delayed, not every one that GETATTR.
+                    cl.waits_for(j.uuid);
                     if cl.locate(&j).is_none() {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }

@@ -419,10 +419,29 @@ impl Shared {
         }
     }
 
-    /// The only slot, for tests, the binary and modes with a single volume.
-    /// Panics if there is none, so request handlers must not use it.
+    /// How many volumes this node of a cluster may serve, one unless this is
+    /// called. Before its agent is made, which reads it from [`Slots::max`].
+    pub fn set_max_volumes(&self, n: usize) {
+        self.slots.set_max(n);
+    }
+
+    /// The only slot, for tests and the binary. Panics unless exactly one volume
+    /// is served, so request handlers must not use it.
     pub fn slot(&self) -> Arc<VolumeSlot> {
-        self.slots.only().expect("exactly one volume is served")
+        let all = self.slots.all();
+        assert_eq!(all.len(), 1, "exactly one volume is served");
+        Arc::clone(&all[0])
+    }
+
+    /// The volume of a server that has a single one, if it is there. None in a
+    /// cluster, also if the node has only one just now: there a request says
+    /// which one it means.
+    pub(crate) fn single(&self) -> Option<Arc<VolumeSlot>> {
+        if self.cluster.is_some() {
+            return None;
+        }
+        let mut all = self.slots.all();
+        all.pop().filter(|_| all.is_empty())
     }
 
     /// Serve `new` in place of what this read-only server serves now. If it
@@ -433,7 +452,7 @@ impl Shared {
         if !self.is_read_only() {
             return;
         }
-        let Some(slot) = self.slots.only() else {
+        let Some(slot) = self.single() else {
             return;
         };
         if let Err(new) = slot.swap_fs(new) {
@@ -539,7 +558,7 @@ impl Shared {
         if !self.is_read_only() {
             return Ok(());
         }
-        let slot = self.slots.only().ok_or("promote: no volume is served")?;
+        let slot = self.single().ok_or("promote: no volume is served")?;
         let mut fs = slot.fs.write().unwrap();
         fs.promote().map_err(|e| format!("promote: {e:?}"))?;
         self.enter_grace_period();
@@ -578,7 +597,7 @@ impl Shared {
         // Read on-disk generation via a lightweight superblock open.
         // We use Fs::open which handles the full init; if the generation
         // hasn't changed, we drop it immediately (cheap: just superblock reads).
-        let Some(slot) = self.slots.only() else {
+        let Some(slot) = self.single() else {
             return;
         };
         let current_gen = slot.fs.read().unwrap().generation();
@@ -723,6 +742,8 @@ struct Session {
     /// The current operation got NFS4ERR_DELAY because of its volume, and did
     /// nothing.
     kept_out: bool,
+    /// This compound changes names or attributes ([`Session::hold_back`]).
+    changes_names: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
     /// The client that last registered on this connection, or named itself or
@@ -804,6 +825,7 @@ impl Session {
             pending: None,
             unsettled: None,
             kept_out: false,
+            changes_names: false,
             used: Vec::new(),
             client: None,
             in_use: Vec::new(),

@@ -758,7 +758,7 @@ pub struct RigOptions {
     pub grace: Duration,
     pub liveness: LivenessPolicy,
     pub gc: GcPolicy,
-    /// 1 until item 4.13.
+    /// What each node may serve at most.
     pub volumes_per_node: usize,
     /// What a confirmation promises. The nodes do not read it.
     pub level: Level,
@@ -1001,6 +1001,22 @@ impl Rig {
         Instant::now()
     }
 
+    /// Stop a node as the server program does on SIGTERM, and after a move. It can
+    /// be started again.
+    pub fn stop_cleanly(&mut self, name: &str) {
+        let m = self.nodes.get_mut(name).expect("a node of the rig");
+        m.hurt = true;
+        m.node.agent.stop();
+        m.node.stop.store(true, SeqCst);
+        let server = m.server.take().expect("it runs");
+        let _ = server.join();
+        // The server does not wait for its last commits, see `setup` in `start`.
+        for slot in m.node.shared.slots.all() {
+            slot.fs.write().unwrap().commit().expect("the last commit");
+        }
+        m.node.agent.lease().stop_clean().expect("the last beat");
+    }
+
     /// Take the store away from a node, and nothing else. Returns since when.
     pub fn cut(&mut self, name: &str) -> Instant {
         let m = self.nodes.get_mut(name).expect("a node of the rig");
@@ -1011,6 +1027,11 @@ impl Rig {
 
     pub fn heal(&self, name: &str) {
         self.line(name).heal();
+    }
+
+    /// From now on nodes are started with this limit.
+    pub fn set_volumes_per_node(&mut self, most: usize) {
+        self.opts.volumes_per_node = most;
     }
 
     /// Start a process as `name`. An earlier one that was killed or cut stays
@@ -1040,10 +1061,12 @@ impl Rig {
         };
         let mut limits = Limits::default();
         let on_demand = self.opts.on_demand;
+        let most = self.opts.volumes_per_node;
         if on_demand {
             limits.unsaved = Duration::from_secs(3600);
         }
         let setup = |s: &mut Shared| {
+            s.set_max_volumes(most);
             if on_demand {
                 s.set_txg_interval_ms(3_600_000);
             }
@@ -1125,7 +1148,7 @@ impl Rig {
         eprintln!("controller: {:?}", self.controller());
         for m in self.nodes.values().chain(&self.former) {
             let events = m.node.events.lock().unwrap();
-            let owned = m.node.agent.owned_volume();
+            let owned = m.node.agent.owned_volumes();
             eprintln!("{} (dead: {}) has {owned:?}:", m.node.name, m.is_dead());
             for (at, e) in events.iter().rev().take(10).rev() {
                 eprintln!("  {:.1?} ago: {e:?}", at.elapsed());

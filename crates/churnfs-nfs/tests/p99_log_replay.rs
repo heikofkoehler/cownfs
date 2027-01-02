@@ -111,7 +111,7 @@ fn kill(rig: &mut Rig, names: &[&str]) {
     rig.kill(names);
 }
 
-/// The decision, whatever the controller thinks of it.
+/// The decision, whatever the controller thinks of it: an operator moves these.
 fn assign(rig: &Rig, to: &[(usize, &str)]) {
     decide(rig, to, true)
 }
@@ -207,6 +207,59 @@ fn a_volume_at_rest_is_given_away() {
     )));
     assert!(!n1.saw(|e| !matches!(e, AgentEvent::Note(_))), "n1 goes on");
     assert!(n1.agent.lease().left().is_empty());
+}
+
+/// Like [`options`], with a beat so long that the controller sees in time which
+/// volumes a node has found, on a slow machine too.
+fn with_time(volumes: usize, nodes: usize) -> RigOptions {
+    let mut opts = options(volumes, nodes);
+    opts.liveness.interval = Duration::from_secs(2);
+    opts
+}
+
+/// The controller did not know that n1 has the volume, and gave it to n2. But nobody
+/// wants a move. So n1 opens it, and no client has to go anywhere.
+#[test]
+fn a_volume_that_nobody_moves_stays() {
+    let mut rig = Rig::new(with_time(1, 3));
+    confirm(&rig, 0, &["a", "b"]);
+    kill(&mut rig, &["n1"]);
+    let before = newest(&rig, 0);
+    rig.cut("n3");
+    decide(&rig, &[(0, "n2")], false);
+    rig.start("n1");
+    rig.heal("n3");
+    has(&rig, 0, "n1", &["a", "b"]);
+    assert_eq!(newest(&rig, 0).epoch, before.epoch + 1);
+    assert!(!rig.node("n1").noted("given to"));
+}
+
+/// The same with two volumes, and n1 may have only one of them now. The other one
+/// goes to n2, with all that the log had of it.
+#[test]
+fn a_volume_for_which_there_is_no_room_is_given_away() {
+    let mut rig = Rig::new(RigOptions {
+        volumes_per_node: 2,
+        ..with_time(2, 1)
+    });
+    confirm(&rig, 1, &["b"]);
+    {
+        let slot = rig.node("n1").shared.slots.get(&rig.vols[0].uuid).unwrap();
+        let mut fs = slot.fs.write().unwrap();
+        make(&mut fs, "a");
+        fs.commit().unwrap();
+    }
+    kill(&mut rig, &["n1"]);
+    rig.set_volumes_per_node(1);
+    rig.start("n1");
+    rig.start("n2");
+    rig.until_served();
+    let owners = [0, 1].map(|v| rig.owner(&rig.vols[v].id));
+    assert_ne!(owners[0], owners[1]);
+    has(&rig, 0, &owners[0], &["a"]);
+    has(&rig, 1, &owners[1], &["b"]);
+    assert!(rig.node("n1").noted("given to n2, and was not opened here"));
+    assert!(rig.node("n1").shared.slots.len() == 1);
 }
 
 /// Two nodes crash, and each is to have the volume of the other one. If a node gave

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqC
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use churnfs_core::engine::{Fs, TxgCoord};
+use churnfs_core::engine::{Fs, FsError, TxgCoord};
 use churnfs_object::local_log::{LocalLog, LogNotify, LogStatus, Outcome, VolumeId, Why};
 use churnfs_object::{NodeLog, ObjectVolume, VolumeLog};
 
@@ -242,8 +242,10 @@ impl LocalReplies {
         let Some(log) = self.log().filter(|_| v.log().is_none()) else {
             return true;
         };
-        let Err(e) = v.attach_log(fs, log) else {
-            return true;
+        let e = match v.attach_log(fs, log) {
+            // It may be about to move, and that may fail: ask again then.
+            Ok(()) | Err(FsError::Fenced) => return true,
+            Err(e) => e,
         };
         let why = format!("{e}");
         let volume = v.vol_id().to_string();

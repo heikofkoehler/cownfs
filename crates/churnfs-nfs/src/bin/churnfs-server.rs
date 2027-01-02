@@ -52,6 +52,7 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--file-mib-per-sec",
     "--file-max-writers",
     "--max-connections",
+    "--max-volumes",
     "--segment-cache-mib",
 ];
 
@@ -84,6 +85,7 @@ const VALUED: &[&str] = &[
     "--log-size",
     "--max-clients",
     "--max-connections",
+    "--max-volumes",
     "--metadata-sync",
     "--node-id",
     "--overflow-addr",
@@ -114,12 +116,13 @@ const LOG_FLAGS: &[&str] = &[
     "--log-dir-may-vanish",
 ];
 
-const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--durability local|s3] [--log-dir <dir>|none] [--log-size <n>] [--log-dir-may-vanish] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--accept-log-loss[=<volume|uuid>]]... [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--durability local|s3] [--log-dir <dir>|none] [--log-size <n>] [--log-dir-may-vanish] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--accept-log-loss[=<volume|uuid>]]... [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--max-volumes <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
 limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
 --durability: what fsync and changes of names and attributes wait for, with a volume in a bucket. local (default): the log on the disk of this server; if another node takes the volume over, the last seconds are lost. s3: the bucket; a takeover loses nothing
 --log-dir: where that log is, on a disk that lasts (default /var/lib/churnfs/<node id>); none: no log, so s3; the last one given counts. --log-size: default 8G, at least 256M
 --metadata-sync off: for image files: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
 --segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)
+--max-volumes: with --cluster: how many volumes this node may serve, 1 to 1000 (default 1); give all nodes the same value
 --accept-log-loss: open volumes although changes that clients were told of are only in a local log that is gone, and lose those; for this start, and all volumes or the named ones";
 
 fn main() {
@@ -274,6 +277,9 @@ fn main() {
     });
     let mut limits = parse_limits(&mut opts);
     let cluster = opts.has("--cluster");
+    // --max-volumes <n>: each beat of the session lists all of them, so more than
+    // this needs another list.
+    let max_volumes: u64 = opts.number_in("--max-volumes", 1..=1000).unwrap_or(1);
     // An unknown flag must not be taken for the image path, and cluster
     // mode must not ignore a flag it does not use.
     let mut errors = std::mem::take(&mut opts.errors);
@@ -284,6 +290,9 @@ fn main() {
         let known = |name: &&str| CLUSTER_FLAGS.contains(name) || *name == "--metadata-sync";
         let unused = opts.names().filter(|name| !known(name));
         errors.extend(unused.map(|name| format!("{name} is not supported with --cluster")));
+    }
+    if !cluster && opts.has("--max-volumes") {
+        errors.push("--max-volumes: only with --cluster".into());
     }
     if let Some(volume) = opts.rest.first() {
         let bucket = cluster || churnfs_object::VolumeUri::is_volume_uri(volume);
@@ -361,6 +370,7 @@ fn main() {
             accept_loss,
             grace_period_secs,
             txg_interval_ms,
+            max_volumes: max_volumes as usize,
             log,
             admin_addr: admin_arg,
             admin_token,
@@ -617,21 +627,17 @@ fn main() {
     // Changes that clients had been told of may be gone, and since then no
     // grace period is complete.
     let loss = (owned.as_ref()).is_some_and(|(sink, _)| sink.loss().is_some_and(|l| l.open));
-    // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
-    // IDs stay valid beside those this process issues. Otherwise, and after a
-    // loss, begin it.
+    // Persistent state WAL (§4.4 step 6), for image files. If the WAL exists,
+    // replay it: its IDs stay valid beside those this process issues. Otherwise
+    // begin it.
     if let Some((path, mut wal, existing)) = state_wal {
-        let existing = existing.is_some();
-        let replayed = wal.begin(&shared.state, existing, loss);
+        let replayed = wal.begin(&shared.state, existing.is_some());
         match replayed.unwrap_or_else(|e| state_wal_error(&path, &e)) {
             Some(got) => {
                 eprintln!("state WAL replayed: {} records", got.records);
                 if got.torn > 0 {
                     eprintln!("state WAL: {} bytes at its end were torn", got.torn);
                 }
-            }
-            None if existing => {
-                eprintln!("state WAL emptied, since changes may be lost: clients reclaim")
             }
             None => eprintln!("state WAL initialized at {path}"),
         }
@@ -1121,6 +1127,7 @@ struct ClusterArgs {
     accept_loss: churnfs_object::AcceptLoss,
     grace_period_secs: u64,
     txg_interval_ms: u64,
+    max_volumes: usize,
     log: LogArgs,
     admin_addr: Option<String>,
     admin_token: Option<String>,
@@ -1160,6 +1167,14 @@ fn wrong_durability(opts: &Options, bucket: bool, read_only: bool) -> Vec<String
     if bucket && opts.has("--metadata-sync") {
         wrong.push(
             "--metadata-sync: only for an image file; a volume in a bucket has --durability".into(),
+        );
+    }
+    // With --cluster it is refused like every option that is not for a cluster.
+    if bucket && opts.has("--state-wal") && !opts.has("--cluster") {
+        wrong.push(
+            "--state-wal: only for an image file: another node may have had the volume \
+             meanwhile and given its locks to others"
+                .into(),
         );
     }
     let why = match (bucket, read_only) {
@@ -1238,10 +1253,12 @@ fn is_ipv6(addr: &str) -> bool {
 }
 
 /// Serve as a node of the cluster at `s3://bucket/root` (plan phase 4):
-/// the namespace root, plus the volume the controller assigns to this
-/// node. Exits 0 after handing its volume off (planned move) and 3 when
-/// fenced; a supervisor restarts it as a fresh node.
+/// the namespace root, plus the volumes the controller assigns to this
+/// node. Exits 0 after handing a volume off (planned move) and 3 when
+/// fenced; a supervisor restarts it as a fresh node. Until item 4.14 that
+/// ends its other volumes too, like any stop: with a last commit.
 fn run_cluster(a: &ClusterArgs) -> ! {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
     use std::sync::OnceLock;
     let parsed = churnfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
         .unwrap_or_else(|e| {
@@ -1317,6 +1334,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     let (local, log_dir) = open_log(&a.log, &node);
     let mut shared = server::Shared::new(churnfs_nfs::cluster::placeholder_fs());
     shared.set_local_replies(Arc::clone(&local));
+    shared.set_max_volumes(a.max_volumes);
     exit_on_half_applied(&shared);
     shared.exports = Arc::new(a.exports.clone());
     a.limits.set(&mut shared);
@@ -1328,6 +1346,24 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     let id = node.clone();
     let accept = a.accept_loss.clone();
     let log = Arc::clone(&local);
+    let (stop, code) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicI32::new(0)),
+    );
+    // To end with `exit` by a normal stop, if there are other volumes: what they
+    // have not stored yet must not be lost. False: none is open.
+    let stops = {
+        let (stop, code, slots) = (stop.clone(), code.clone(), shared.slots.clone());
+        move |exit| {
+            // None comes any more either.
+            if slots.is_empty() && slots.stop().is_empty() {
+                return false;
+            }
+            code.fetch_max(exit, SeqCst);
+            stop.store(true, SeqCst);
+            true
+        }
+    };
     let events = move |ev| {
         use churnfs_nfs::cluster::AgentEvent;
         match ev {
@@ -1337,19 +1373,26 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             AgentEvent::Note(m) => eprintln!("{m}"),
             AgentEvent::Released { volume, to } => {
                 eprintln!("handed volume {volume} off to '{to}'; exiting");
+                if stops(0) {
+                    return;
+                }
                 let (cell, log) = (Arc::clone(&cell), Arc::clone(&log));
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    log.close(CLOSE_LIMIT);
+                    // As after a signal: a volume that is not open yet may have its
+                    // last changes in the log alone. Then the session stays.
+                    log.ends();
                     if let Some(agent) = cell.get() {
-                        let _ = agent.lease().stop();
+                        last_beat(agent.lease());
                     }
                     std::process::exit(0);
                 });
             }
             AgentEvent::Fenced { volume } => {
                 eprintln!("fenced: another node took volume {volume} over; exiting");
-                std::process::exit(3);
+                if !stops(3) {
+                    std::process::exit(3);
+                }
             }
             AgentEvent::Replaced => {
                 eprintln!("another process ended the session of node {id}; exiting");
@@ -1378,7 +1421,10 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         spawn_admin(m, shared.clone());
     }
     agent.spawn();
-    if let Err(e) = server::serve(&a.addr, shared) {
+    let served = std::net::TcpListener::bind(&a.addr)
+        .map_err(server::ServerError::from)
+        .and_then(|listener| server::serve_concurrent_until(listener, shared, stop));
+    if let Err(e) = served {
         // What the bucket did not get is at least in the log.
         local.close(CLOSE_LIMIT);
         eprintln!("server error: {e:?}");
@@ -1386,7 +1432,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     }
     local.ends();
     last_beat(agent.lease());
-    std::process::exit(0);
+    std::process::exit(code.load(SeqCst));
 }
 
 #[cfg(test)]

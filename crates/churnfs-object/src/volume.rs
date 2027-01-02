@@ -425,6 +425,8 @@ struct Ownership {
     handoff: Mutex<Option<String>>,
     /// The handoff manifest committed: no more commits, never serve.
     handed_off: AtomicBool,
+    /// The owner before this takeover was this node too.
+    was_here: AtomicBool,
 }
 
 /// Is it time to report trouble again that was last reported at `noted`?
@@ -786,13 +788,37 @@ impl ObjectVolume {
     }
 
     pub(crate) fn mark_fenced(&self) {
-        self.own.fenced.store(true, Ordering::SeqCst);
+        if !self.own.fenced.swap(true, Ordering::SeqCst) {
+            self.tell_lease();
+        }
+    }
+
+    /// Tell the lease that this volume is fenced.
+    fn tell_lease(&self) {
+        let lease = self.own.lease.lock().unwrap().clone();
+        if let Some(lease) = lease {
+            lease.lost(self.vol);
+        }
     }
 
     /// Bound stale reads (design "Ownership and fencing"): serve only as long
     /// as `lease` holds. Without one (the default) serve until fenced.
     pub(crate) fn set_lease(&self, lease: Arc<Confirmed>) {
         *self.own.lease.lock().unwrap() = Some(lease);
+        // It may have been fenced before there was anybody to tell.
+        if self.is_fenced() {
+            self.tell_lease();
+        }
+    }
+
+    /// Did this node have the volume before it was taken over here, maybe with
+    /// another session? Then clients may have files there.
+    pub fn was_here(&self) -> bool {
+        self.own.was_here.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_was_here(&self) {
+        self.own.was_here.store(true, Ordering::SeqCst);
     }
 
     /// For tests: a lease of `t` that nothing ever confirms, or none.
@@ -842,6 +868,11 @@ impl ObjectVolume {
         }
         *self.own.handoff.lock().unwrap() = None;
         true
+    }
+
+    /// Has a planned move begun that is neither done nor given up?
+    pub fn is_moving(&self) -> bool {
+        !self.handed_off() && self.own.handoff.lock().unwrap().is_some()
     }
 
     /// True once the handoff manifest was committed.

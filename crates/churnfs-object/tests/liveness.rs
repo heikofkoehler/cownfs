@@ -173,8 +173,10 @@ fn clean_stop_and_restart_need_no_wait() {
     assert_eq!(session_of(&store, &lease_a).state, SessionState::Stopped);
     let start = Instant::now();
     let lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a2, _, why) = acquire_volume(&store, "r", test_id("v"), &lease_a2, |_| {}).unwrap();
+    let (mut fs_a2, sink_a2, why) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a2, |_| {}).unwrap();
     assert_eq!(why, Free::Stopped);
+    assert!(sink_a2.was_here(), "with another session");
     assert!(start.elapsed() < policy().takeover_wait());
     assert_eq!(claim_of(&store, "r", "a"), lease_a2.session());
 
@@ -886,6 +888,33 @@ fn a_lost_session_serves_no_new_volume() {
     assert!(sink.serving());
     lease.add_volume(&sink);
     assert!(!sink.serving() && sink.is_fenced());
+    assert_eq!(lease.take_lost(), [test_id("v")]);
+}
+
+/// Somebody else took one volume, and the session goes on. The lease names that
+/// volume once. Also if it was lost before it got the lease.
+#[test]
+fn a_lease_names_the_volumes_it_lost() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (v, w) = (test_id("v"), test_id("w"));
+    for id in [v, w] {
+        create_volume(store.clone(), "r", id, "mkfs", SIZE).unwrap();
+    }
+    let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let (mut fs_v, sink_v, _) = acquire_volume(&store, "r", v, &lease, |_| {}).unwrap();
+    let (_fs_w, sink_w, _) = acquire_volume(&store, "r", w, &lease, |_| {}).unwrap();
+    assert!(!sink_v.was_here(), "of mkfs");
+    assert!(lease.take_lost().is_empty());
+    // A tool opens it, which is a takeover.
+    open_volume(store.clone(), "r", v, "tool").unwrap();
+    fs_v.create(ROOT_INO, b"late", 0o644, 0, 0).unwrap();
+    assert!(matches!(fs_v.commit(), Err(FsError::Fenced)));
+    assert!(matches!(fs_v.commit(), Err(FsError::Fenced)));
+    assert_eq!(lease.take_lost(), [v]);
+    assert!(lease.take_lost().is_empty());
+    assert!(sink_w.serving());
+    lease.add_volume(&sink_v);
+    assert_eq!(lease.take_lost(), [v]);
 }
 
 /// Beats that take almost as long as they may, and every second one is lost:
@@ -1112,7 +1141,7 @@ fn planned_move_needs_no_wait() {
     );
     let ((fs_b, sink_b, why), _lease_b) = taker.join().unwrap();
     assert_eq!(why, Free::Successor);
-    assert!(sink_b.serving());
+    assert!(sink_b.serving() && !sink_b.was_here());
     assert_eq!(sink_b.last_manifest().successor, None);
     assert_eq!(fs_b.read(ino, 0, 5).unwrap(), b"moved");
 

@@ -24,10 +24,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_nfs::nfs4::{NFS4ERR_NOENT, NFS4ERR_RECLAIM_BAD, NFS4ERR_STALE_STATEID, WRITE_LT};
+use churnfs_nfs::nfs4::{NFS4ERR_NOENT, NFS4ERR_RECLAIM_BAD, WRITE_LT};
+use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    acquire_volume, open_volume, Bucket, LivenessPolicy, NodeLease, S3Bucket, VolumeId, VolumeKeys,
-    VolumeUri,
+    acquire_volume, open_volume, Bucket, ClusterKeys, LivenessPolicy, NodeLease, S3Bucket,
+    VolumeId, VolumeKeys, VolumeUri,
 };
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
@@ -569,106 +570,6 @@ fn standby_takes_over_after_the_owner_dies() {
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
 }
 
-/// A server with `--state-wal` starts again, and its volume may have lost changes
-/// that clients were told of. Then a lock from the WAL is worth nothing: the
-/// client reclaims, and gets its open back but not the lock. The
-/// test writes the mark of a log that says so.
-#[test]
-fn a_lock_in_the_wal_does_not_outlive_a_loss() {
-    let root = format!("p70w-{}", std::process::id());
-    let uri = format!("s3://{}/{root}/vol1", bucket());
-    if !store_available(&uri) {
-        return;
-    }
-    let wal = std::env::temp_dir().join(format!("{root}.wal"));
-    let _ = std::fs::remove_file(&wal);
-    let flags = [FAST, &["--state-wal", wal.to_str().unwrap()]].concat();
-    let stop = |mut s: Server| {
-        let _ = s.child.kill();
-        let _ = s.child.wait();
-    };
-    let lock = |open: &[u8; 16], uuid: &[u8; 16], ino, client, reclaim| {
-        let mut ops = Ops::new();
-        ops.putfh(uuid, ino);
-        ops.lock_new_reclaim(2, client, WRITE_LT, 0, 10, open, b"l", reclaim);
-        ops
-    };
-    let unlock = |c: &mut NfsClient, n, id: &[u8; 16], at| {
-        let mut ops = Ops::new();
-        ops.locku(WRITE_LT, n, id, at, 1);
-        c.call(b"locku", ops).1.pop().unwrap()
-    };
-
-    let a = Server::start_with(&uri, "node-a", &flags);
-    let mut c = NfsClient::connect(&a.addr);
-    let uuid = root_uuid(&mut c);
-    let ino = write_file(&mut c, &uuid, b"f", b"data");
-    let client = establish_client(&mut c, b"w");
-    let mut ops = Ops::new();
-    ops.putfh(&uuid, ROOT_INO);
-    ops.open_step(1, client, b"o", 3, 0, 0, &[], 0, b"f");
-    let Reply::Open { stateid: open } = c.check_ok(b"open", ops)[1] else {
-        panic!("no open")
-    };
-    let locked = c.check_ok(b"lock", lock(&open, &uuid, ino, client, false));
-    let Reply::Lock { stateid: locked } = locked[1] else {
-        panic!("no lock")
-    };
-    stop(a);
-
-    // Without a loss the lock goes on.
-    let b = Server::start_with(&uri, "node-b", &flags);
-    let mut c = NfsClient::connect(&b.addr);
-    let Reply::Lock { stateid: locked } = unlock(&mut c, 1, &locked, 9) else {
-        panic!("the lock is gone")
-    };
-    stop(b);
-
-    let store = S3Bucket::connect(
-        &endpoint(),
-        &bucket(),
-        "us-east-1",
-        "minioadmin",
-        "minioadmin",
-    );
-    let store: Arc<dyn Bucket> = Arc::new(store.unwrap());
-    let keys = VolumeKeys::new(&root, VolumeId(uuid)).unwrap();
-    let log = churnfs_object::ManifestLog::in_bucket(store, &keys);
-    let head = log.head(0).unwrap().unwrap();
-    let mut marked = head.next();
-    marked.log = Some(churnfs_object::manifest::LogMark {
-        log: [7; 16],
-        epoch: head.epoch,
-        seq: 1,
-        change: head.change_counter,
-        time: 1_700_000_000,
-    });
-    log.commit(&head, &marked).unwrap();
-
-    let in_grace = [&flags[..], &["--grace-period-secs", "3600"]].concat();
-    let d = Server::start_with(&uri, "node-c", &in_grace);
-    assert!(log.head(0).unwrap().unwrap().loss.unwrap().open);
-    let mut c = NfsClient::connect(&d.addr);
-    let status = |reply: Reply| match reply {
-        Reply::Err(status) => status,
-        r => panic!("{r:?}"),
-    };
-    let got = status(unlock(&mut c, 2, &locked, 5));
-    assert_eq!(got, NFS4ERR_STALE_STATEID);
-    let client = establish_client(&mut c, b"w");
-    let mut ops = Ops::new();
-    ops.putfh(&uuid, ino);
-    ops.open_reclaim(client, b"o", 3);
-    let Reply::Open { stateid: open } = c.check_ok(b"reclaim", ops)[1] else {
-        panic!("no open")
-    };
-    let mut reclaim = c.call(b"lock", lock(&open, &uuid, ino, client, true)).1;
-    assert_eq!(status(reclaim.pop().unwrap()), NFS4ERR_RECLAIM_BAD);
-    drop(c);
-    stop(d);
-    let _ = std::fs::remove_file(&wal);
-}
-
 /// Passes connections on to the store, until it is cut.
 struct Way {
     addr: SocketAddr,
@@ -680,8 +581,17 @@ impl Way {
         Way::until_manifest(u64::MAX)
     }
 
+    /// The store gets no manifest of `volume`: it closes the connection instead.
+    fn without_manifests_of(volume: VolumeId) -> Way {
+        Way::new(u64::MAX, Some(format!("/{volume}/manifest/")))
+    }
+
     /// It is cut before the store gets manifest number `last`, counted from 1.
     fn until_manifest(last: u64) -> Way {
+        Way::new(last, None)
+    }
+
+    fn new(last: u64, refused: Option<String>) -> Way {
         let store = endpoint().trim_start_matches("http://").to_string();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -698,11 +608,17 @@ impl Way {
                     (to, from),
                 ] {
                     let (is_cut, manifests) = (Arc::clone(&is_cut), Arc::clone(&manifests));
+                    let refused = refused.clone();
                     std::thread::spawn(move || {
                         let mut buf = [0; 65536];
                         while let Ok(n @ 1..) = from.read(&mut buf) {
                             let line = buf[..n].split(|b| *b == b'\r').next().unwrap();
                             let line = String::from_utf8_lossy(line);
+                            let is_refused = |part: &String| line.contains(part);
+                            if line.starts_with("PUT ") && refused.as_ref().is_some_and(is_refused)
+                            {
+                                break;
+                            }
                             if line.starts_with("PUT ")
                                 && line.contains("/manifest/")
                                 && manifests.fetch_add(1, SeqCst) + 1 >= last
@@ -1443,6 +1359,143 @@ fn planned_move_to_a_standby() {
     let mut cb = NfsClient::connect(&b.addr);
     let ino = lookup_ino(&mut cb, &uuid, b"moved");
     assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+/// Volumes that mkfs has made, as volumes of the cluster at `root`.
+fn in_a_cluster(root: &str, names: [&str; 2]) -> [VolumeId; 2] {
+    let store = store();
+    let ns = NamespaceLog::new(Arc::clone(&store), root).unwrap();
+    names.map(|name| {
+        let uri = format!("s3://{}/{root}/{name}", bucket());
+        let id = VolumeUri::parse(&uri).unwrap().volume;
+        let id = churnfs_object::names::resolve(store.as_ref(), root, &id).unwrap();
+        ns.add(&store, root, name, id).unwrap();
+        id
+    })
+}
+
+/// The session object of `node`, which has had only one.
+fn session_of(root: &str, node: &str) -> String {
+    let (store, dir) = (store(), ClusterKeys::new(root).unwrap().sessions_dir());
+    let keys = store.list_after(&dir, None).unwrap();
+    let text = |key: &String| String::from_utf8(store.get(key).unwrap().unwrap()).unwrap();
+    let texts: Vec<String> = keys.iter().map(text).collect();
+    let of_node = texts.iter().find(|t| t.contains(&format!(" {node} ")));
+    of_node.unwrap_or_else(|| panic!("{texts:?}")).clone()
+}
+
+/// A node with two volumes hands one over and ends. The other one has a write that
+/// nobody has asked to be stored: it is committed first, and the session says that
+/// the node has stopped, so that the next owner takes it at once.
+#[test]
+fn a_planned_move_commits_the_other_volumes() {
+    let nanos = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()).as_nanos();
+    let root = format!("p70n-{}-{nanos}", std::process::id());
+    let uri = format!("s3://{}/{root}", bucket());
+    if !store_available(&format!("{uri}/a")) || !store_available(&format!("{uri}/b")) {
+        return;
+    }
+    let ids = in_a_cluster(&root, ["a", "b"]);
+    let admin = format!("127.0.0.1:{}", free_port());
+    let flags = [
+        "--cluster",
+        "--max-volumes",
+        "2",
+        "--txg-interval-ms",
+        "3600000",
+        "--heartbeat-ms",
+        "200",
+        // Whoever waits for a silent owner does not get far here.
+        "--stale-ms",
+        "600000",
+    ];
+    // Names that every machine resolves.
+    let (from, to) = ("localhost", "127.0.0.1");
+    let args = [&flags[..], &["--admin-addr", &admin]].concat();
+    let mut a = Server::start_with(&uri, from, &args);
+    until("both volumes are served", || {
+        let status = admin_request(&admin, "GET", "/status");
+        status.contains("churnfs_volumes 2\n")
+    });
+    let uuid = ids[1].0;
+    let mut c = NfsClient::connect(&a.addr);
+    let client = establish_client(&mut c, b"w");
+    let ino = create_file(&mut c, &uuid, client, ROOT_INO, b"f", 0o644);
+    c.check_ok(b"write", at(&uuid, ino, |ops| ops.write(0, 0, b"late")));
+    drop(c);
+
+    let b = Server::start_with(&uri, to, &flags);
+    until("the move is accepted", || {
+        let path = format!("/move?volume=a&to={to}");
+        admin_post(&admin, &path).starts_with("HTTP/1.1 200")
+    });
+    assert_eq!(a.wait_exit(120), Some(0));
+    let of_a = session_of(&root, from);
+    assert!(of_a.contains(" stopped "), "{of_a}");
+    assert!(!of_a.contains("unclean"), "{of_a}");
+
+    let mut c = NfsClient::connect(&b.addr);
+    until("the other node has both", || {
+        let served = |id: &VolumeId| c.call(b"root", at(&id.0, ROOT_INO, |o| o.getfh())).0 == 0;
+        ids.iter().all(served)
+    });
+    assert_eq!(c.read_all(&uuid, ino, 4), b"late");
+}
+
+/// A node is back after a crash. It serves one volume, and cannot open the other one
+/// yet, whose last change is only in its log. An operator moves the first one away, and
+/// the node ends. Nobody may take the second one for stored: it waits for this node, which
+/// has the change.
+#[test]
+fn a_planned_move_keeps_the_log_of_a_volume_that_is_not_open() {
+    let mut t = LogTest::new("p70w");
+    let uri = format!("s3://{}/{}", bucket(), t.root);
+    if !store_available(&format!("{uri}/a")) || !store_available(&format!("{uri}/b")) {
+        return;
+    }
+    let ids = in_a_cluster(&t.root, ["a", "b"]);
+    t.uri = uri;
+    // Names that every machine resolves.
+    let (from, to) = ("localhost", "127.0.0.1");
+    // Nobody gets far here who waits for a silent owner.
+    let flags = ["--cluster", "--max-volumes", "2"];
+    let (args, dirs) = ([&flags, PATIENT, RARE].concat(), [t.dir("n1"), t.dir("n2")]);
+    let (with_1, with_2) = (["--log-dir", &dirs[0]], ["--log-dir", &dirs[1]]);
+    let (args_1, args_2) = ([&args[..], &with_1].concat(), [&args[..], &with_2].concat());
+    let serves = |n: &Logged, volumes: &str| {
+        let status = n.get("/status");
+        status.contains(&format!("churnfs_volumes {volumes}\n"))
+    };
+
+    let way = Way::to_the_store();
+    let mut a = t.start_at(&way.url(), from, &args_1);
+    until("both volumes are served", || serves(&a, "2"));
+    let uuid = ids[1].0;
+    let mut c = NfsClient::connect(&a.server.addr);
+    a.uses_log(&mut c, &uuid);
+    way.cut.store(true, SeqCst);
+    a.only_in_log(&mut c, &uuid, "kept");
+    a.kill();
+
+    let way = Way::without_manifests_of(ids[1]);
+    let mut a = t.start_at(&way.url(), from, &args_1);
+    until("one volume is served", || serves(&a, "1"));
+    let b = t.start(to, &args_2);
+    until("the move is accepted", || {
+        let path = format!("/move?volume=a&to={to}");
+        admin_post(&a.admin, &path).starts_with("HTTP/1.1 200")
+    });
+    assert_eq!(a.server.wait_exit(120), Some(0), "{}", a.printed());
+    let printed = a.printed();
+    assert!(printed.contains("handed volume "), "{printed}");
+    let of_a = session_of(&t.root, from);
+    assert!(of_a.contains(" live "), "{of_a}\n{printed}");
+    until("the other node has the first one", || serves(&b, "1"));
+
+    let a = t.start(from, &args_1);
+    until("the second one is served", || serves(&a, "1"));
+    let mut c = NfsClient::connect(&a.server.addr);
+    assert!(is_there(&mut c, &uuid, "kept"));
 }
 
 /// Snapshots through the tool and the admin port. The owner is killed right

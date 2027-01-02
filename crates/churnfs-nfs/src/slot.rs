@@ -4,7 +4,8 @@
 //! its volume through a [`VolumeSlot`]. A request finds the slot by the
 //! volume uuid in its filehandle and keeps the `Arc` until the COMPOUND
 //! ends, so that filesystem, gate and write verifier always come from the
-//! same volume. A node without a volume has no slot.
+//! same volume. A node without a volume has no slot, and a cluster node may have
+//! several ([`Slots::max`]).
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
 //! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
@@ -13,7 +14,7 @@
 //! moment only.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,7 @@ pub struct VolumeSlot {
     /// The log of this node. It may confirm changes of this volume.
     pub(crate) local: Arc<LocalReplies>,
     /// It did not take them, and is not asked again.
-    no_log: AtomicBool,
+    pub(crate) no_log: AtomicBool,
     /// See [`Self::settling`].
     settling: RwLock<()>,
 }
@@ -345,10 +346,20 @@ impl VolumeSlot {
     }
 }
 
-/// The volumes this process serves, by uuid.
-#[derive(Default)]
+/// The volumes this process serves, by uuid: one, or in a cluster as many as the
+/// operator allows.
 pub struct Slots {
     table: RwLock<Table>,
+    max: AtomicUsize,
+}
+
+impl Default for Slots {
+    fn default() -> Slots {
+        Slots {
+            table: RwLock::default(),
+            max: AtomicUsize::new(1),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -363,11 +374,17 @@ impl Slots {
         self.table.read().unwrap().by_uuid.get(uuid).cloned()
     }
 
-    /// The single slot; None if there is none (or more than one).
-    pub fn only(&self) -> Option<Arc<VolumeSlot>> {
-        let table = self.table.read().unwrap();
-        let mut slots = table.by_uuid.values();
-        slots.next().filter(|_| slots.next().is_none()).cloned()
+    /// How many volumes fit.
+    pub fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_max(&self, n: usize) {
+        self.max.store(n, Ordering::Relaxed);
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.read().unwrap().by_uuid.len()
     }
 
     pub fn all(&self) -> Vec<Arc<VolumeSlot>> {
@@ -389,11 +406,12 @@ impl Slots {
         table.by_uuid.values().cloned().collect()
     }
 
-    /// Serve `slot`. Gives it back if another one is there: a process
-    /// serves one volume for now. Also after [`Self::stop`].
+    /// Serve `slot`. Gives it back if there is no room ([`Self::max`]), if its
+    /// volume is there already, and after [`Self::stop`].
     pub fn insert(&self, slot: Arc<VolumeSlot>) -> Result<(), Arc<VolumeSlot>> {
         let mut table = self.table.write().unwrap();
-        if table.stopped || !table.by_uuid.is_empty() {
+        let there = table.by_uuid.contains_key(&slot.uuid);
+        if table.stopped || there || table.by_uuid.len() >= self.max() {
             return Err(slot);
         }
         table.by_uuid.insert(slot.uuid, slot);
@@ -420,41 +438,50 @@ mod tests {
     use crate::cluster::placeholder_fs;
     use churnfs_object::keys::test_id;
 
+    fn new_slot() -> VolumeSlot {
+        VolumeSlot::new(placeholder_fs(), None, Arc::default(), Arc::default())
+    }
+
     fn slot() -> Arc<VolumeSlot> {
-        Arc::new(VolumeSlot::new(
-            placeholder_fs(),
-            None,
-            Arc::default(),
-            Arc::default(),
-        ))
+        Arc::new(new_slot())
     }
 
     #[test]
     fn the_table_holds_one_slot() {
         let slots = Slots::default();
-        assert!(slots.only().is_none() && slots.all().is_empty());
+        assert!(slots.is_empty() && slots.all().is_empty());
         let (a, b) = (slot(), slot());
         assert_ne!(a.uuid(), b.uuid());
         assert!(slots.insert(Arc::clone(&a)).is_ok());
         let back = slots.insert(Arc::clone(&b)).err().expect("a second slot");
         assert!(Arc::ptr_eq(&back, &b));
-        assert!(Arc::ptr_eq(&slots.only().unwrap(), &a));
         assert!(Arc::ptr_eq(&slots.get(&a.uuid()).unwrap(), &a));
         assert!(slots.get(&b.uuid()).is_none());
         assert_eq!(slots.all().len(), 1);
         assert!(slots.remove(&b.uuid()).is_none());
         assert!(Arc::ptr_eq(&slots.remove(&a.uuid()).unwrap(), &a));
-        assert!(slots.only().is_none() && slots.get(&a.uuid()).is_none());
+        assert!(slots.is_empty() && slots.get(&a.uuid()).is_none());
         assert!(slots.insert(b).is_ok());
     }
 
     #[test]
-    fn only_does_not_choose() {
+    fn the_table_holds_as_many_as_it_may() {
         let slots = Slots::default();
-        slots.insert_another(slot());
-        slots.insert_another(slot());
-        assert!(slots.only().is_none());
-        assert_eq!(slots.all().len(), 2);
+        slots.set_max(2);
+        let (a, b, c) = (slot(), slot(), slot());
+        assert!(slots.insert(Arc::clone(&a)).is_ok());
+        // Another slot of the same volume.
+        let uuid = a.uuid();
+        let twin = Arc::new(VolumeSlot { uuid, ..new_slot() });
+        let back = slots.insert(Arc::clone(&twin)).err().expect("a twin");
+        assert!(Arc::ptr_eq(&back, &twin));
+        assert!(Arc::ptr_eq(&slots.get(&uuid).unwrap(), &a));
+        assert!(slots.insert(b).is_ok());
+        let back = slots.insert(Arc::clone(&c)).err().expect("a third slot");
+        assert!(Arc::ptr_eq(&back, &c));
+        assert_eq!((slots.len(), slots.max()), (2, 2));
+        slots.remove(&uuid);
+        assert!(slots.insert(c).is_ok());
     }
 
     #[test]

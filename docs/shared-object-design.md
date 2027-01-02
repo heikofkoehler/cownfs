@@ -527,8 +527,9 @@ Other stores, AWS S3 among them, are not tested yet.
   (`churnfs-mkfs --split-from`). It is to be replaced by branches: a branch shares the segments
   of its volume, so nothing is copied (planned, see
   [volume-scale-design.md](volume-scale-design.md)).
-- **One volume per node.** A cluster node serves at most one volume today.
-  Many volumes per node are planned ([plan.md](plan.md)).
+- **Few volumes per node.** A cluster node serves
+  [up to 1,000](architecture.md#several-volumes-on-a-node). Many more are planned
+  ([plan.md](plan.md)).
 - **Client migration.** The NFSv4.0 client's handling of
   `NFS4ERR_MOVED` on an already-mounted filesystem has historically
   been fragile. The e2e suite moves a mounted volume under write load with

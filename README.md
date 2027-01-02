@@ -22,7 +22,7 @@ goal, not a measurement:
 
 | | Goal | Today |
 |---|---|---|
-| Volumes | Millions, then billions, in one namespace | One volume per node |
+| Volumes | Millions, then billions, in one namespace | One volume per node, with an option up to 1,000. All of them are always open |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
 | Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. In a cluster by [a call](#snapshots-of-a-served-volume) to any node; schedules not yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
@@ -40,8 +40,8 @@ goal, not a measurement:
 **Today.** One server binary holds an NFSv4.0 server on top of a copy-on-write
 engine. A volume lives in an image file or in an S3-compatible bucket. A cluster
 of servers presents the volumes of one bucket as a single global namespace. Each
-node owns at most one volume, and every node reads the list of all volumes, so
-this does not reach millions.
+node owns one volume, or as many as [`--max-volumes`](#cluster-namespace) allows, and every
+node reads the list of all volumes, so this does not reach millions.
 
 **fsync returns from the local disk.** A change is confirmed once it is in a log on the
 disk of its server, and goes to the bucket in the background. A server that crashes and
@@ -277,12 +277,25 @@ a server alone under another root.
 - **Placement**: one node at a time acts as controller and assigns each volume to a
   live node. How this works, and what happens when a node crashes, is in
   [docs/architecture.md](docs/architecture.md#global-namespace).
+- **Volumes per node**: `--max-volumes <n>`, 1 to 1,000, is how many a node may serve.
+  The default is 1: then run one node per volume, plus a spare. Give all nodes the same
+  value, because the controller goes by its own. To change it, restart all nodes one after
+  another without a long pause. Until the last one has the new value, a volume can be
+  served by nobody although another node has room, and the node that lacks the room says so
+  in its log. The surviving nodes need room for the volumes of a node that crashes: a volume
+  for which there is none is served by nobody.
+  If a node hands a volume over or loses one, the server still ends. It stores what its
+  other volumes have and starts again under its supervisor. Their clients wait for some
+  seconds, and other nodes that have room take these volumes.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, where `<v>` is a name in the shared root or a uuid, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
   period (about 2 s), unless the one of the old owner was not over. Do it while the
   clients of the volume are quiet: it can
   [crash the kernel of a busy Linux client](docs/architecture.md#what-a-move-can-do-to-a-linux-client).
+  With `--max-volumes` above 1 the clients of **all** volumes of the old owner have to be
+  quiet, because its other volumes can go to other nodes too. And a node that is full takes
+  no other volume: move one away first.
 - **Split**: `churnfs-mkfs --cluster s3://BUCKET/ROOT/NEW --split-from VOL --path DIR`
   copies `DIR` of the volume at `/VOL` into a new volume at `/NEW`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
@@ -360,8 +373,8 @@ credentials must allow to list, read, write and delete objects.
 
 Not implemented yet:
 
-- **Several volumes per node**: with `--cluster` a node serves at most one
-  volume, so run one node per volume plus a spare.
+- **Many volumes per node**: with `--cluster` a node serves one volume, or up to
+  1,000 with `--max-volumes`, and ends when it loses or hands over one of them.
 - **Failover without `--cluster`**: a standby has its own address, so clients
   must be pointed at the new owner after a takeover.
 - **Other tools**: backup, replicate, snapshots of a volume that no server serves, and

@@ -746,7 +746,7 @@ fn a_node_id_belongs_to_one_process() {
         n.agent.round().unwrap();
         assert_eq!((n.replaced(), n.fenced()), (1, false), "{}", n.name);
         assert!(n.agent.lease().is_replaced());
-        assert!(n.shared.slots.only().is_none(), "{} serves", n.name);
+        assert!(n.shared.slots.is_empty(), "{} serves", n.name);
     }
     for n in [n1, n2, n3] {
         n.stop();
@@ -1078,4 +1078,107 @@ fn move_with_an_unknown_outcome_settled_by_a_round() {
 #[test]
 fn move_with_an_unknown_outcome_settled_in_the_background() {
     move_with_an_unknown_outcome(true);
+}
+
+/// One node that serves both volumes of [`setup`].
+fn both_on_one_node() -> (Arc<dyn Bucket>, Node, [[u8; 16]; 2]) {
+    let (bucket, va, vb) = setup();
+    let n1 = Node::start_with(&bucket, "n1", |s| s.set_max_volumes(2));
+    rounds(&[&n1], "both placed", || n1.shared.slots.len() == 2);
+    (bucket, n1, [va, vb])
+}
+
+/// A file of `uuid` that the client has open, with its first bytes.
+fn open_file(c: &mut NfsClient, client: u64, uuid: &[u8; 16], data: &[u8]) -> (u64, [u8; 16]) {
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ROOT_INO);
+    ops.open_create(client, uuid, 3, b"f", 0o644);
+    ops.getfh();
+    let res = c.check_ok(b"open", ops);
+    let [_, Reply::Open { stateid }, Reply::Fh(fh)] = &res[..] else {
+        panic!("{res:?}")
+    };
+    let (ino, id) = (fh.inode, *stateid);
+    assert_eq!(write_as(c, uuid, ino, &id, data), nfs4::NFS4_OK);
+    (ino, id)
+}
+
+fn write_as(c: &mut NfsClient, uuid: &[u8; 16], ino: u64, id: &[u8; 16], data: &[u8]) -> u32 {
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ino);
+    ops.write_as(id, 0, nfs4::FILE_SYNC4, data);
+    c.call(b"write", ops).0
+}
+
+/// Two volumes of one node have files with the same number, and a client has both
+/// open. It gets the data of each, and no lock in one for its open of the other.
+/// When one is lost, the other one goes on.
+#[test]
+fn two_volumes_of_a_node_are_apart() {
+    let (bucket, n1, [va, vb]) = both_on_one_node();
+    let mut c = NfsClient::connect(&n1.addr);
+    let client = establish_client(&mut c, b"c");
+    let (ino, in_a) = open_file(&mut c, client, &va, b"of a");
+    let (same, in_b) = open_file(&mut c, client, &vb, b"of b");
+    assert_eq!(ino, same);
+    assert_eq!(c.read_all(&va, ino, 4), b"of a");
+    assert_eq!(c.read_all(&vb, ino, 4), b"of b");
+
+    // (READ, WRITE and CLOSE do not compare the file of the state ID.)
+    let mut lock = |uuid, id, seqid| {
+        let mut ops = Ops::new();
+        ops.putfh(uuid, ino);
+        ops.lock_new(seqid, client, nfs4::WRITE_LT, 0, 10, id, b"l");
+        c.call(b"lock", ops).0
+    };
+    assert_eq!(lock(&vb, &in_a, 2), nfs4::NFS4ERR_BAD_STATEID);
+    assert_eq!(lock(&va, &in_b, 2), nfs4::NFS4ERR_BAD_STATEID);
+
+    // Somebody else opens the first one, and the node learns it from a commit.
+    churnfs_object::open_volume(bucket, ROOT, test_id("va"), "tool").unwrap();
+    let slot = n1.shared.slots.get(&va).unwrap();
+    {
+        let mut fs = slot.fs.write().unwrap();
+        fs.create(ROOT_INO, b"late", 0o644, 0, 0).unwrap();
+        assert!(fs.commit().is_err());
+    }
+    let read = |c: &mut NfsClient, uuid| {
+        let mut ops = Ops::new();
+        ops.putfh(uuid, ino);
+        ops.read(0, 4);
+        c.call(b"read", ops).0
+    };
+    assert_eq!(read(&mut c, &va), nfs4::NFS4ERR_DELAY);
+    assert_eq!(write_as(&mut c, &vb, ino, &in_b, b"or b"), nfs4::NFS4_OK);
+    assert_eq!(c.read_all(&vb, ino, 4), b"or b");
+    n1.agent.round().unwrap();
+    assert!(n1.fenced() && n1.agent.is_done());
+    assert_eq!(read(&mut c, &va), nfs4::NFS4ERR_DELAY);
+    assert_eq!(write_as(&mut c, &vb, ino, &in_b, b"on b"), nfs4::NFS4_OK);
+    n1.stop();
+}
+
+/// Names do not go from one volume to another, also if both are served here.
+#[test]
+fn rename_and_link_stay_in_a_volume() {
+    let (_bucket, n1, [va, vb]) = both_on_one_node();
+    write_file(&n1.addr, &va, b"f", b"of a");
+    let mut c = NfsClient::connect(&n1.addr);
+    let ino = c.lookup_fh(&va, ROOT_INO, b"f").unwrap().inode;
+    let mut ops = Ops::new();
+    ops.putfh(&va, ROOT_INO);
+    ops.savefh();
+    ops.putfh(&vb, ROOT_INO);
+    ops.rename(b"f", b"g");
+    assert_eq!(c.call(b"rename", ops).0, nfs4::NFS4ERR_XDEV);
+    let mut ops = Ops::new();
+    ops.putfh(&va, ino);
+    ops.savefh();
+    ops.putfh(&vb, ROOT_INO);
+    ops.link(b"g");
+    assert_eq!(c.call(b"link", ops).0, nfs4::NFS4ERR_XDEV);
+    assert_eq!(c.read_all(&va, ino, 4), b"of a");
+    let gone = c.lookup_fh(&vb, ROOT_INO, b"g");
+    assert_eq!(gone.err(), Some(nfs4::NFS4ERR_NOENT));
+    n1.stop();
 }

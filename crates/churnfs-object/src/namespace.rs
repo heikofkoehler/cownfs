@@ -508,11 +508,11 @@ impl Control {
         Ok(c)
     }
 
-    /// The volume assigned to `node`, if any.
-    pub fn volume_of(&self, node: &str) -> Option<VolumeId> {
+    /// The volumes assigned to `node`.
+    pub fn volumes_of<'a>(&'a self, node: &'a str) -> impl Iterator<Item = VolumeId> + 'a {
         self.assignments
             .iter()
-            .find(|(_, n)| n.as_str() == node)
+            .filter(move |(_, n)| n.as_str() == node)
             .map(|(v, _)| *v)
     }
 }
@@ -571,9 +571,18 @@ impl ControlLog {
         }
     }
 
+    /// [`Self::reassign_within`] for nodes that serve one volume each.
+    pub fn reassign(&self, vol: VolumeId, node: &str) -> io::Result<Control> {
+        self.reassign_within(vol, node, 1)
+    }
+
     /// Assign `vol` to `node` (an operator's planned move), keeping the
     /// controller. Retries on races. Fails before the first decision.
-    pub fn reassign(&self, vol: VolumeId, node: &str) -> io::Result<Control> {
+    ///
+    /// `max`: the volumes that a node may have. With one, what `node` has is
+    /// freed. With more, it is an error if `node` is full: nobody said which of
+    /// them should go.
+    pub fn reassign_within(&self, vol: VolumeId, node: &str, max: usize) -> io::Result<Control> {
         validate_id("node id", node)?;
         loop {
             // An entry must name a controller, and there is none to keep.
@@ -581,11 +590,17 @@ impl ControlLog {
                 return Err(io::Error::other("no controller yet, try again later"));
             };
             next.generation += 1;
-            // One volume per node: whatever the target held is freed.
-            let freed = next.assignments.iter().filter(|(_, n)| *n == node);
-            next.moving.extend(freed.map(|(v, _)| *v));
+            let others: Vec<VolumeId> = next.volumes_of(node).filter(|v| *v != vol).collect();
+            if max <= 1 {
+                next.assignments.retain(|_, n| n != node);
+                next.moving.extend(others);
+            } else if others.len() >= max {
+                let n = others.len();
+                return Err(io::Error::other(format!(
+                    "node {node} has {n} volumes already, move one away first"
+                )));
+            }
             next.moving.insert(vol);
-            next.assignments.retain(|_, n| n != node);
             next.assignments.insert(vol, node.to_string());
             if self.append(&next)? {
                 return Ok(next);
@@ -790,23 +805,63 @@ pub enum Look {
     Skip,
 }
 
-/// Place volumes on live nodes, at most one volume per node. Keeps
-/// assignments to live nodes; otherwise prefers the node that owns the
-/// volume now, then the first free live node by name.
+/// The live nodes, and how many volumes each has.
+struct Room<'a> {
+    max: usize,
+    used: HashMap<&'a str, usize>,
+    /// Those with room, the emptiest first, then by name.
+    free: BTreeSet<(usize, &'a str)>,
+    /// For how many volumes there is room.
+    left: usize,
+}
+
+impl<'a> Room<'a> {
+    fn new(live: &'a [String], max: usize) -> Self {
+        Self {
+            max,
+            used: live.iter().map(|n| (n.as_str(), 0)).collect(),
+            free: live.iter().map(|n| (0, n.as_str())).collect(),
+            left: live.len().saturating_mul(max),
+        }
+    }
+
+    /// One more volume for `node`. False: it is not alive, or full.
+    fn take(&mut self, node: &str) -> bool {
+        let Some((&name, used)) = self.used.get_key_value(node) else {
+            return false;
+        };
+        let used = *used;
+        if used >= self.max {
+            return false;
+        }
+        self.free.remove(&(used, name));
+        if used + 1 < self.max {
+            self.free.insert((used + 1, name));
+        }
+        self.used.insert(name, used + 1);
+        self.left -= 1;
+        true
+    }
+}
+
+/// Place volumes on live nodes, at most `max` on each. Keeps the assignments
+/// `kept` to live nodes; otherwise prefers the node that owns the volume now,
+/// then the live node with the fewest volumes, by name if equal.
 ///
 /// `look` finds the owners of the volumes it is given, one answer for each.
-/// It is asked only while a node is free, and for no more volumes than that.
+/// It is asked only while there is room, and for no more volumes than that.
 pub fn place(
     ns: &Namespace,
-    prev: &BTreeMap<VolumeId, String>,
+    kept: &BTreeMap<VolumeId, String>,
     live: &[String],
+    max: usize,
     mut look: impl FnMut(&[&Junction]) -> Vec<Look>,
 ) -> BTreeMap<VolumeId, String> {
-    let mut free: BTreeSet<&str> = live.iter().map(String::as_str).collect();
+    let mut room = Room::new(live, max);
     let mut out = BTreeMap::new();
     let mut rest = Vec::new();
     for j in &ns.junctions {
-        match prev.get(&j.uuid).filter(|n| free.remove(n.as_str())) {
+        match kept.get(&j.uuid).filter(|n| room.take(n)) {
             Some(n) => {
                 out.insert(j.uuid, n.clone());
             }
@@ -814,20 +869,20 @@ pub fn place(
         }
     }
     let mut rest = &rest[..];
-    while !free.is_empty() && !rest.is_empty() {
-        let (now, later) = rest.split_at(free.len().min(rest.len()));
+    while room.left > 0 && !rest.is_empty() {
+        let (now, later) = rest.split_at(room.left.min(rest.len()));
         rest = later;
         for (j, found) in now.iter().zip(look(now)) {
             let Look::Owner(owner) = found else {
                 continue;
             };
-            let pick = owner
-                .as_deref()
-                .and_then(|n| free.get(n).copied())
-                .or_else(|| free.first().copied());
+            let owner = owner.filter(|n| room.take(n));
+            let pick = owner.or_else(|| {
+                let (_, n) = *room.free.first()?;
+                room.take(n).then(|| n.to_string())
+            });
             if let Some(n) = pick {
-                free.remove(n);
-                out.insert(j.uuid, n.to_string());
+                out.insert(j.uuid, n);
             }
         }
     }
@@ -949,6 +1004,10 @@ fn retry_after(policy: &LivenessPolicy) -> Duration {
 /// After this many manifests that could not be read, a round looks at no more.
 const MAX_FAILURES: usize = 16;
 
+/// A round reads no more manifests than this to place volumes. The next one goes
+/// on, so that a round stays short.
+const LOOKS: usize = 1024;
+
 /// A node's part in choosing and being the controller. Every node runs
 /// [`Controller::round`]; only the controller, or a node replacing one that
 /// is gone, writes.
@@ -967,12 +1026,14 @@ pub struct Controller {
     /// Volumes whose manifest could not be read, and when that was.
     skip: HashMap<VolumeId, Instant>,
     settled: Option<Settled>,
+    /// The volumes that a node may have.
+    max_volumes: usize,
     /// How often [`place`] ran, for tests.
     passes: u64,
 }
 
 /// What [`place`] was given when it changed nothing and had nothing left to
-/// decide: every junction has its node, or every node its volume. It asks for
+/// decide: every junction has its node, or every node is full. It asks for
 /// no owner then, so with the same input it says the same again.
 struct Settled {
     table: Arc<NsTable>,
@@ -999,8 +1060,15 @@ impl Controller {
             sessions: None,
             skip: HashMap::new(),
             settled: None,
+            max_volumes: 1,
             passes: 0,
         }
+    }
+
+    /// How many volumes a node may have, at least one. All nodes are to say the
+    /// same: whichever is the controller uses its own number for all.
+    pub fn set_max_volumes(&mut self, n: usize) {
+        self.max_volumes = n.max(1);
     }
 
     /// One round. `head` is the newest decision and `table` the junctions,
@@ -1332,38 +1400,46 @@ impl Controller {
             }
         }
         let holder = |v: &VolumeId| holders.get(v).copied().flatten();
-        let mut kept = prev.clone();
-        let served = prev.iter().filter(|(v, n)| holder(v) == Some(n));
-        let served: HashSet<&str> = served.map(|(_, n)| n.as_str()).collect();
-        // By node: the volume that it holds without an assignment.
-        let mut back: HashMap<&str, VolumeId> = HashMap::new();
-        for n in live.iter().filter(|n| !served.contains(n.node.as_str())) {
-            let stays = |v: &VolumeId| {
-                holder(v) == Some(&n.node)
-                    && !head.moving.contains(v)
-                    && table.by_uuid(*v).is_some()
-            };
-            let mut volumes = n.volumes.iter().filter_map(|v| VolumeId::parse(v).ok());
-            if let Some(v) = volumes.find(stays) {
-                back.insert(&n.node, v);
+        let max = self.max_volumes;
+        let mut used: HashMap<&str, usize> = live.iter().map(|n| (n.node.as_str(), 0)).collect();
+        let mut kept: BTreeMap<VolumeId, String> = BTreeMap::new();
+        let mut keep = |v: VolumeId, n: &str| {
+            if let Some(used) = used.get_mut(n).filter(|used| **used < max) {
+                if table.by_uuid(v).is_some() && !kept.contains_key(&v) {
+                    *used += 1;
+                    kept.insert(v, n.to_string());
+                }
             }
+        };
+        // If a node has more than it may: what it serves goes before what is only
+        // on its way, and that before what it has not begun.
+        for (v, n) in prev.iter().filter(|(v, n)| holder(v) == Some(n)) {
+            keep(*v, n);
         }
-        if !back.is_empty() {
-            // One volume per node.
-            kept.retain(|_, n| !back.contains_key(n.as_str()));
-            kept.extend(back.iter().map(|(n, v)| (*v, n.to_string())));
+        for n in live {
+            let held = n.volumes.iter().filter_map(|v| VolumeId::parse(v).ok());
+            let stays = |v: &VolumeId| holder(v) == Some(&n.node) && !head.moving.contains(v);
+            held.filter(stays).for_each(|v| keep(v, &n.node));
+        }
+        for moves in [true, false] {
+            let those = prev
+                .iter()
+                .filter(|(v, _)| head.moving.contains(v) == moves);
+            those.for_each(|(v, n)| keep(*v, n));
         }
         let (bucket, root, skip) = (&self.bucket, &self.root, &mut self.skip);
         let wait = retry_after(&self.policy);
         skip.retain(|_, at| at.elapsed() < wait);
-        let mut failures = 0;
+        let (mut failures, mut looks) = (0, 0);
         let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
-        let placed = place(&table.ns, &kept, &names, |js| {
+        let placed = place(&table.ns, &kept, &names, max, |js| {
             let ask: Vec<&Junction> = js
                 .iter()
                 .copied()
                 .filter(|j| holder(&j.uuid).is_none() && !skip.contains_key(&j.uuid))
                 .collect();
+            let ask = &ask[..ask.len().min(LOOKS - looks)];
+            looks += ask.len();
             let mut found = HashMap::new();
             for some in ask.chunks(WIDTH) {
                 if failures >= MAX_FAILURES {
@@ -1401,7 +1477,7 @@ impl Controller {
         moving.retain(|v| table.by_uuid(*v).is_some() && !arrived(v));
         if placed == *prev
             && moving == head.moving
-            && (placed.len() == names.len() || placed.len() == table.len())
+            && (placed.len() == table.len() || placed.len() == names.len().saturating_mul(max))
         {
             self.settled = Some(Settled {
                 table: Arc::clone(table),
@@ -1475,7 +1551,7 @@ mod tests {
         };
         c.assignments.insert(test_id("vol-a"), "node-2".into());
         assert_eq!(Control::decode(&c.encode()).unwrap(), c);
-        assert_eq!(c.volume_of("node-2"), Some(test_id("vol-a")));
+        assert!(c.volumes_of("node-2").eq([test_id("vol-a")]));
         c.moving.insert(test_id("vol-b"));
         let (a, b) = (test_id("vol-a"), test_id("vol-b"));
         let end = format!("\na {a} node-2\nm {b}\n");
@@ -1627,7 +1703,7 @@ mod tests {
         assert_eq!((ns.next, ns.junctions[0].number), (9, 4));
         let text = format!("cowctl1 7 n1 since=3\na {va} n2 why=moved\n");
         let c = Control::decode(text.as_bytes()).unwrap();
-        assert_eq!(c.volume_of("n2"), Some(va));
+        assert!(c.volumes_of("n2").eq([va]));
         let text = format!("cowctl1 7 n1\na {va} n2\nm {va} by=ops since=3\n");
         let c = Control::decode(text.as_bytes()).unwrap();
         assert_eq!(c.moving, [va].into());
@@ -1736,12 +1812,12 @@ mod tests {
             let owner = |j: &&Junction| (label(&j.uuid) == "vol-b").then(|| "n3".to_string());
             js.iter().map(|j| Look::Owner(owner(j))).collect()
         };
-        let p = place(&ns, &prev, &live, &mut look);
+        let p = place(&ns, &prev, &live, 1, &mut look);
         assert_eq!(p, s(&[("vol-a", "n2"), ("vol-b", "n3"), ("vol-c", "n1")]));
         // n2 dies: vol-a goes to the only free node... none: stays unplaced
         // until a node is free. Nobody asks who owns it.
         let live2: Vec<String> = ["n1", "n3"].iter().map(|s| s.to_string()).collect();
-        let p2 = place(&ns, &p, &live2, &mut look);
+        let p2 = place(&ns, &p, &live2, 1, &mut look);
         assert_eq!(p2, s(&[("vol-b", "n3"), ("vol-c", "n1")]));
         assert_eq!(asked, ["vol-b", "vol-c"]);
         // A volume that is skipped leaves its node to the next one.
@@ -1752,7 +1828,7 @@ mod tests {
             };
             js.iter().map(look).collect()
         };
-        let p = place(&ns, &s(&[]), &live2[..1], skip_a);
+        let p = place(&ns, &s(&[]), &live2[..1], 1, skip_a);
         assert_eq!(p, s(&[("vol-b", "n1")]));
     }
 
@@ -2427,6 +2503,159 @@ mod tests {
         // The time after which it is tried again.
         n1.c.skip.clear();
         assert_eq!(assigned(&n1.round_with(&table)), [("va", "n1")]);
+    }
+
+    #[test]
+    fn new_volumes_go_to_the_node_with_the_fewest() {
+        let names = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
+        let ns = namespace(names.iter().map(|v| junction(v, v)).collect());
+        let live = ["n1", "n2", "n3"].map(String::from);
+        let kept = [("v0", "n1"), ("v1", "n1"), ("v2", "n2"), ("v3", "gone")];
+        let kept = kept.iter().map(|(v, n)| (test_id(v), n.to_string()));
+        let kept: BTreeMap<_, _> = kept.collect();
+        let mut asked = Vec::new();
+        let placed = place(&ns, &kept, &live, 3, |js| {
+            asked.push(js.len());
+            let owner = |j: &&Junction| match j.name.as_str() {
+                "v6" | "v7" => Look::Owner(Some("n1".into())),
+                _ => Look::Owner(None),
+            };
+            js.iter().map(owner).collect()
+        });
+        let node = |v: &str| placed[&test_id(v)].as_str();
+        // v6 goes to its owner, which is full then.
+        assert_eq!(
+            names.map(node),
+            ["n1", "n1", "n2", "n3", "n2", "n3", "n1", "n2"]
+        );
+        assert_eq!(asked, [5], "there is room for six");
+        // For no more volumes than there is room for.
+        let (mut asked, one) = (0, &live[..1]);
+        let none = BTreeMap::new();
+        let placed = place(&ns, &none, one, 3, |js| {
+            asked += js.len();
+            vec![Look::Owner(None); js.len()]
+        });
+        assert_eq!((asked, placed.len()), (3, 3));
+    }
+
+    /// With more than one volume for each node.
+    #[test]
+    fn live_owners_keep_all_their_volumes() {
+        let w = World::new();
+        let names = ["va", "vb", "vc", "vd", "ve", "vf"];
+        let table = Arc::new(NsTable::new(w.volumes(&names)).unwrap());
+        w.write("n1", false, &["va", "vb", "vc"]);
+        w.write("n2", false, &["vd"]);
+        let mut n1 = w.side("n1");
+        n1.c.set_max_volumes(3);
+        n1.round_with(&table);
+        // All of them were given away before their owners were seen.
+        let wrong = [
+            ("va", "n2"),
+            ("vb", "n2"),
+            ("vc", "n2"),
+            ("vd", "n1"),
+            ("ve", "n1"),
+        ];
+        decide(&w, |c| assign_to(c, &wrong));
+        let c = n1.round_with(&table);
+        let want = [
+            ("va", "n1"),
+            ("vb", "n1"),
+            ("vc", "n1"),
+            ("vd", "n2"),
+            ("ve", "n2"),
+            ("vf", "n2"),
+        ];
+        assert_eq!(assigned(&c), want);
+        assert_eq!(n1.round_with(&table), c);
+        let (passes, lists) = (n1.c.passes, w.lists());
+        assert_eq!(n1.round_with(&table), c);
+        assert_eq!((n1.c.passes, w.lists() - lists), (passes, 1), "settled");
+
+        // n2 has more assignments than it may: it keeps what it holds.
+        decide(&w, |c| {
+            c.assignments.retain(|_, n| n == "n2");
+            c.assignments
+                .extend(["va", "vb", "vc"].map(|v| (test_id(v), "n2".into())));
+            c.moving = [test_id("va")].into();
+        });
+        w.write("n1", false, &["va"]);
+        w.write("n2", false, &["ve", "vf"]);
+        let c = n1.round_with(&table);
+        // Of the other four the one that moves to it goes first.
+        let at_n2 = c.volumes_of("n2").map(|v| label(&v).to_string());
+        assert_eq!(at_n2.collect::<Vec<_>>(), ["va", "ve", "vf"]);
+        assert_eq!(c.volumes_of("n1").count(), 3);
+
+        // And what it holds without an assignment goes before one that moves to it.
+        decide(&w, |c| {
+            assign_to(c, &[("va", "n2"), ("ve", "n2"), ("vf", "n2")]);
+            c.moving = [test_id("va")].into();
+        });
+        w.write("n1", false, &["va"]);
+        w.write("n2", false, &["vd", "ve", "vf"]);
+        let c = n1.round_with(&table);
+        let at_n2 = c.volumes_of("n2").map(|v| label(&v).to_string());
+        assert_eq!(at_n2.collect::<Vec<_>>(), ["vd", "ve", "vf"]);
+        assert_eq!(c.assignments[&test_id("va")], "n1");
+    }
+
+    #[test]
+    fn a_move_to_a_full_node_is_refused() {
+        let w = World::new();
+        let ctl = ControlLog::new(Arc::clone(&w.bucket), "r").unwrap();
+        let first = Control {
+            generation: 1,
+            controller: "n1".into(),
+            ..Control::default()
+        };
+        assert!(ctl.append(&first).unwrap());
+        decide(&w, |c| {
+            assign_to(c, &[("va", "n1"), ("vb", "n2"), ("vc", "n2")])
+        });
+        let before = ctl.head().unwrap();
+        let e = ctl.reassign_within(test_id("va"), "n2", 2).unwrap_err();
+        let text = "node n2 has 2 volumes already, move one away first";
+        assert_eq!(e.to_string(), text);
+        assert_eq!(ctl.head().unwrap(), before);
+        // One that it has already takes no more room.
+        let c = ctl.reassign_within(test_id("vb"), "n2", 2).unwrap();
+        assert_eq!(c.assignments, before.unwrap().assignments);
+        let c = ctl.reassign_within(test_id("va"), "n2", 3).unwrap();
+        assert!(c.volumes_of("n2").eq(three()), "nothing is freed");
+        assert_eq!(c.moving, [test_id("va"), test_id("vb")].into());
+    }
+
+    /// Each round reads some of the manifests, until all volumes have a node.
+    #[test]
+    fn many_new_volumes_take_some_rounds() {
+        let w = World::new();
+        let names: Vec<String> = (0..3000).map(|i| format!("v{i:04}")).collect();
+        for v in &names {
+            crate::create_volume(Arc::clone(&w.bucket), "r", test_id(v), "mkfs", 4096).unwrap();
+        }
+        let ns = namespace(names.iter().map(|v| junction(v, v)).collect());
+        let table = Arc::new(NsTable::new(ns).unwrap());
+        w.beat(&["n1", "n2", "n3"]);
+        let mut n1 = w.side("n1");
+        n1.c.set_max_volumes(1000);
+        n1.settle();
+        for placed in [LOOKS, 2 * LOOKS, 3000] {
+            let lists = w.lists();
+            let c = n1.round_with(&table);
+            assert_eq!(c.assignments.len(), placed);
+            let reads = w.lists() - lists - 1;
+            assert!(reads <= LOOKS as u64, "{reads} manifests");
+        }
+        let c = n1.round_with(&table);
+        for n in ["n1", "n2", "n3"] {
+            assert_eq!(c.volumes_of(n).count(), 1000);
+        }
+        let passes = n1.c.passes;
+        assert_eq!(n1.round_with(&table), c);
+        assert_eq!(n1.c.passes, passes, "settled");
     }
 
     /// The controller restarts with the same node ID: it is another session,

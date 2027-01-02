@@ -94,7 +94,7 @@ access to a closed volume, snapshots, branches and large volumes.
 and a served volume sits in a slot of its own (`slot.rs`, item 4.12). The
 ownership check is two HEAD requests, without the manifest (3.6). An idle volume
 lists nothing (3.14). All volumes of a process share one segment cache (3.12). A
-node still owns at most one volume.
+node can have [up to 1,000 volumes](architecture.md#several-volumes-on-a-node) (4.13).
 
 ### States of a volume
 
@@ -228,9 +228,9 @@ in-memory store. The targets, and today's values, are in the
 - **Two threads per volume are.** 4,000 idle volumes keep 7.5 cores busy. Commits and
   cleaning go to a fixed number of threads and a queue (4.19).
 - **So are lists and loops over all volumes.** The list in the session object would
-  have 8 MB and be written every 2 s. Every change that starts at the root looks at
-  every volume, which takes 105 ms. `/metrics` would have 370 MB. Items 4.13, 4.16
-  and 4.21 remove them.
+  have 8 MB and be written every 2 s. `/metrics` would have 370 MB. Items 4.16
+  and 4.21 remove them. (Every change that started at the root looked at every volume,
+  which took 105 ms, until 4.13.)
 - **A stop must not touch each volume.** The session that says `stopped` frees them
   all with one PUT. A "released" manifest is only for a volume that closes while its
   node goes on. With the local log a stop also commits the volumes that changed in the
@@ -371,7 +371,8 @@ doing; the format in 3.15 need not be extended for growth.
 **Since then** (item 3.8): only the controller reads all heartbeats, and it writes
 the table `cluster/members`. `publish_owners` is gone: a node reads the manifest
 of a volume when a client asks for it. The controller reads a manifest only for a
-volume it has to place. It still places one volume per node.
+volume it has to place. Since item 4.13 a node may have several volumes, and the work of a
+decision is the number of nodes plus that of the volumes.
 
 ### Options
 
