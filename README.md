@@ -212,10 +212,8 @@ also which replies wait for the bucket at `local`.
 - **An update changes the level by itself.** Before this option every server waited for the
   bucket. One that can write to `/var/lib/churnfs` now runs at `local`. Give it
   `--durability s3` if a takeover must not lose anything.
-- **Update all servers of a bucket before the first one gets a log.** A build from before
-  [item 3.36](docs/plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) does not
-  know what a log is, and volumes would report losses that were none. Start the new build with
-  `--durability s3` until all have it.
+- **Stop all servers of a bucket before an update**, and start them all with the new build
+  ([Upgrade](deploy/README.md#upgrade)). An older one does not know what a log is.
 
 `--metadata-sync off` is for image files only: changes of names and attributes are then
 confirmed before they are stored, and a crash can take back those of the last

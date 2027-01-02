@@ -987,7 +987,7 @@ fn a_takeover_loses_the_log_of_the_other_node() {
 /// next commit, and what the bucket had is there.
 #[test]
 fn a_node_is_forced_in_beside_an_owner_with_a_log() {
-    let t = LogTest::new("p70f");
+    let t = LogTest::new("p70j");
     if !store_available(&t.uri) {
         return;
     }
