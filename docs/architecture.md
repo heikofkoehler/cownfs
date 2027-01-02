@@ -155,7 +155,7 @@ client does:
 
 | The ID | Answer | The client |
 |---|---|---|
-| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
+| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID`. In a cluster first [`LEASE_MOVED`](#clients-of-a-volume-that-has-moved), if this node serves no volume | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
 | is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
@@ -315,10 +315,11 @@ What the first row means for clients:
   later commit may store it. When a volume is lost or a server stops, a change that is
   not durable is not confirmed ([when](#when-the-store-does-not-answer)), and the client
   sends it again.
-- **A change that is sent again after a crash may fail** although it was made: the next
-  owner has the files, but not the [replies](#server-churnfs-nfs) of the one before. REMOVE
-  and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED` get `EXIST`. An
-  exclusive create succeeds, because its verifier is stored with the file in one commit.
+- **A change that is sent again after a crash or a stop may fail** although it was
+  made: the next owner has the files, but not the [replies](#server-churnfs-nfs) of the
+  one before. REMOVE and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED`
+  get `EXIST`. An exclusive create succeeds, because its verifier is stored with the
+  file in one commit.
 
 An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for
 a commit, and waits for it, whenever the volume has changes that are not durable, also
@@ -361,7 +362,8 @@ Otherwise the reply waits for a commit, as at `s3`. So these wait for the bucket
 **A waiting client does not start a commit if the log will answer it.** Commits then
 follow the interval (`--txg-interval-ms`), many changes at a time. They also begin at most
 10 s apart while there are changes, however long the interval is: a client that has its
-reply may be quiet from then on, and a takeover must not lose more for that. If the log
+reply may be quiet from then on, and a takeover must not lose more for that. A commit
+with what a start has replayed from the log begins at once. If the log
 needs longer than 1 s, or refuses, the client asks for a commit as well.
 
 | What happens | Replies |
@@ -618,14 +620,32 @@ commit without it, like a client.
 
 #### Branches of a snapshot
 
-The reading and writing of a branch is built, but no server opens one yet, and nothing but
-tests makes one. What is missing is in the plan, from
+Names of forks, their first use, and the reading and writing of a branch are built. But no
+server opens one yet, and nothing that a client or an operator can call makes one. What is missing is in the plan, from
 [V4.4](plan-items.md#v44-branches-follow-the-parents-compaction-m) on.
 
 A branch is a volume of its own, with its own manifests, segments and owner. Its first
 manifest has the roots of a snapshot of the parent, so making one writes one object, whatever
 the size. Its own block numbers begin at the boundary of the snapshot, so no number means two
 things.
+
+*Names.* A fork begins as an [entry](storage-layout.md#fork-entries) in the tree of snapshots
+of its parent, and the volume is made when somebody uses it. Adding or removing one changes two
+records, in an ordinary commit. At the level `local` these two changes have no record in the log, so
+replies of the volume wait for the bucket until they are stored.
+
+- A name is found from its hash: read from that slot on, up to the first empty one. A removed
+  name in the middle of a row leaves a mark, so that a search goes on behind it. A new name takes the first
+  marked slot, but only after the search has found that it is not there further on.
+- Names and marks may fill a quarter of the slots, so a search reads a few records. With more
+  names the call is refused like one over a quota.
+- The number of entries is in the companion record, and a snapshot with any is not deleted.
+
+*First use.* `first_use` in object/branch.rs makes the volume, without the owner of the parent if
+the entry is in the bucket. The steps, and why their order is safe, are in the
+[design](volume-scale-design.md#first-use-of-a-fork). All first uses in a process share the reads of
+the parent: each read has a number, and a first use that must know what is true after its manifest 1
+takes only a read with a higher number than the last one that had begun by then.
 
 *Reading.* A segment from the first own one on is in the table of the branch. Below that, the
 [lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
@@ -634,7 +654,8 @@ never changes its number. If no table has it, it is lost, and the read gets an e
 does the read of a block that is not live in that table any more: the compaction would leave it
 out, and it would read as zeros. A snapshot that is kept has all its blocks live there.
 
-- Opening a branch asks nothing of the other volumes. Its first owner has one commit to
+- Opening a branch asks nothing of the other volumes, unless its newest manifest is number 1: then
+  the entry must still be there. Its first owner has one commit to
   make, which stores the empty tree of snapshots. The first read of a
   segment of each costs one listing and one manifest, and then the pages of its table on the
   way to the segment.
@@ -645,7 +666,8 @@ out, and it would read as zeros. A snapshot that is kept has all its blocks live
 - Names of objects are only unique within a volume. So the cache has the volume in its
   keys, and each volume its own list of the last pages.
 
-*Writing.* A branch stores and deletes only below its own prefix. When it lets go of an
+*Writing.* A branch stores and deletes only below its own prefix, but for the object of its first
+use that decides. When it lets go of an
 inherited block, and no snapshot of its own has it either, it only lowers the number of inherited
 blocks in its manifest. The parent does not learn of it. The blocks in use are
 those of the own table and the inherited ones, and a commit that does not add up is refused.
@@ -897,10 +919,10 @@ A node serves the volume it owns directly. For any other volume it answers
 follows this by itself. Data never passes through a second node.
 
 A node finds the owner when a client asks for the volume: it reads the volume's
-newest manifest, which names the owner, and checks that this node is in the
-**table of nodes** (`cluster/members`). It remembers the owner for 5 s. The
-controller writes the table, only when it changes; every node asks once per
-round whether it did.
+newest manifest, which names the owner, and checks that the session of the owner
+has not ended and that the owner is in the **table of nodes**
+(`cluster/members`). It remembers the owner for 5 s. The controller writes the
+table, only when it changes; every node asks once per round whether it did.
 
 The table names nodes, not addresses. The node that refers a client looks up
 the owner's name itself and never its own, because a machine's own name often
@@ -913,21 +935,90 @@ owner has started again.
 Every filehandle carries the id of its volume, so any running node can refer a
 client that still holds handles of a volume that has moved. What a node knows
 about other owners is only a hint: if it is out of date, the node it names
-refers the client again. The rules for ownership below never look at it.
+refers the client again. The rules for ownership below never look at it. But a
+client that has the volume mounted needs a
+[fresh answer](#clients-of-a-volume-that-has-moved).
 
 A node that has just started does not know the junctions yet. Until it has read
 them it answers `NFS4ERR_DELAY` for the junctions, the listing of the root and
 the volumes of filehandles, and not that they do not exist.
 
-A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
-table, because it never started, stopped or is dead, if its name does not
-resolve, or if the store and the name service do not answer within a second. An
-address once found stays in use while the name service fails or hangs, until
-the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
+A client is told to try again (`NFS4ERR_DELAY`) if the session of the owner has
+ended, if the owner is not in the table, because it never started, stopped or is
+dead, if its name does not resolve, or if the store and the name service do not
+answer within a second. An address once found stays in use while the name service
+fails or hangs, until the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
 for example on `[::]:2049`.) A crashed node stays in the table until the
 controller declares it dead, 15 s after its last beat; until then clients
 are still sent to it. Time in which the controller could not reach the store
 does not count, so an outage of the store moves no volume.
+
+### Clients of a volume that has moved
+
+A client that has a volume mounted follows it with its open files: it gets
+`MOVED` for a filehandle, asks for `fs_locations`, and goes on at that node. Linux
+6.8 does not get over anything else. If the question gets an error other than
+`DELAY`, or no place, the mount gives I/O errors until it is mounted again. If two
+nodes send the client to each other, or one sends it to a node that is down and the
+volume comes back, the mount hangs for good. So:
+
+- **`MOVED` only with a place to name, and by a fresh look.** For a filehandle the
+  node asks the store again, after the request has come. The manifest log only
+  grows. So a node that got a client because of some manifest sees that one or a
+  newer one, and sends the client back only if the volume has gone back. What is
+  remembered from before could be the owner that has just sent the client. While
+  there is nobody to name (the node is about to take the volume itself, or the
+  session of the owner has ended) the answer is `DELAY`, and the client waits.
+  Clients that ask at the same time share a look-up. So do all requests on a
+  connection until the client has been told the place, also if the store needs
+  longer for a look-up than the second that a request waits.
+- **The node that serves the volume names itself, at two addresses.** A client with
+  many requests under way gets `MOVED` for some of them after it has gone to the new
+  node. Linux takes that for an error of the node that it uses by then, and asks that
+  one, which must name an address other than the one in use. The same happens if the
+  volume comes back to a node that has just said `MOVED`. So a node with the IPv4
+  address 192.0.2.1 also names `::ffff:192.0.2.1`, which leads to the same place. The
+  mount then shows that address. With IPv6 there is no second one, and if clients
+  reach a node through address translation both are wrong; the mount is lost then.
+- **`LEASE_MOVED`, not `MOVED`, for a LOOKUP with a filehandle of the volume.** Linux
+  takes `MOVED` there for a referral and not for a move, and asks for the place once
+  more beside the move, which has crashed its kernel. With `LEASE_MOVED` it looks
+  where its volumes are, moves the mount, and then repeats the LOOKUP.
+- **The question for the place is answered with OK, also its RENEW.** Linux renews
+  its lease in the same request. The old owner is a new process and does not know
+  the client, but here the RENEW only says that the client has noticed the move.
+- **`LEASE_MOVED` for an idle client.** If all a client sends is a RENEW, and the
+  node does not know it and serves no volume, the client is told to look where its
+  volumes are. With `STALE_CLIENTID` it would reclaim its open files at this node
+  and lose those in a volume that is elsewhere. It gets `STALE_CLIENTID` at the
+  next RENEW before which it has asked for no place, and from then on, since Linux
+  asks twice before it registers again.
+
+A node that is killed counts as the owner until its session is broken, 15 s
+later. A client that is sent there in that time can lose its mount, even if the node is
+up again after a few seconds. If the machine refuses the connection, because the server
+does not listen yet, the mount gives I/O errors for good. If nothing answers, the client
+waits for that node, and hangs for good if the volume has gone back to the first node by
+the time it answers again.
+
+The root of a volume has the same numbers at every node: its `fsid`, and as
+`mounted_on_fileid` the number of its entry in the root directory. With another number
+Linux takes it for another directory and detaches the mount.
+
+#### What a move can do to a Linux client
+
+Every move, drain or restart that takes a volume to another node can **crash the
+kernel of a client** that has the volume mounted and is busy with it. With two clients
+of five programs each, Linux 6.8 crashed or froze once in about 15 moves, with and
+without the second address. In some of these crashes it had freed what belongs to the
+old node (the connection, the table of its requests) while requests still used it; the
+cause of others is not known. We have found no answer of a server that prevents this,
+and it also happened with the root of both nodes mounted on the client.
+
+So move volumes while their clients are quiet, and expect that the host of a busy client
+may have to start again. What its programs had synced is not lost. This ends when a
+client need not move at all, because the address
+[moves with the volumes](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m).
 
 ### Who a node is
 
@@ -1061,6 +1152,16 @@ a volume, by creating the next entry of a log. The controller is not on the data
 path, and a wrong assignment can delay a volume but not damage it, because the
 manifest log still decides who owns it.
 
+A volume that has a live owner stays there, whatever the decision says. When all
+nodes start again, the first one may assign a volume before it sees that the
+owner is back; the controller then corrects itself. Only the move of an operator
+takes a volume away from a live owner. The decision has a mark for each such
+volume, and the owner hands it off only if it sees the mark. The mark goes when
+the new owner, and nobody else, lists the volume in its session. A node that lost a
+takeover does not list the volume while it waits for the winner. One that comes back
+[with its log](#replies-from-the-log) gives a volume of that log away without a mark, if
+it was assigned to another node meanwhile.
+
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
@@ -1076,10 +1177,10 @@ logs an error again only if it is another one.
 |---|---|---|
 | Owner crashes, at the level [`local`](#what-a-reply-stands-for) | If it restarts within 15 s, or before another node has the volume, it goes on at once with everything that it had confirmed. Otherwise as in the next row, and the changes of the last moments are lost | As in the next row |
 | Owner crashes, at the level `s3` | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
-| Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
+| Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting. Clients [follow](#clients-of-a-volume-that-has-moved) | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first two rows | Not affected, except on a volume it owned |
 | A node starts without the log that it had | The volumes that changed last stay closed on it ([why](#a-server-without-its-log)). The others are served | As after a crash |
-| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
+| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear, and the first node that takes one keeps it. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
 ### When a volume changes its owner
 
@@ -1222,8 +1323,9 @@ objects or only after some time: it runs once, at the start.
   crashed node keeps retrying it and may have to remount through another node.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
-- A planned move hands over opens and locks, and a mounted Linux client follows
-  it ([tried](plan-items.md#answers-of-411a) with a fake server). Two volumes of
+- A planned move hands over opens and locks, and a mounted Linux client
+  [follows it](#clients-of-a-volume-that-has-moved), also if it comes back at once.
+  But under load [its kernel can crash](#what-a-move-can-do-to-a-linux-client). Two volumes of
   one host that change places can hang that host ([what is left](plan-items.md#what-411a-changes)).
   The state that was handed over lives as long as the host uses the volume, or
   renews its lease at the new owner if it is registered there with the same

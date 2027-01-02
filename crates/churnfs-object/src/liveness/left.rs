@@ -144,7 +144,7 @@ pub enum Given {
 impl NodeLease {
     /// The newest manifest of `vol` names this session, or may soon, and nobody has
     /// it open.
-    pub(super) fn leaves(&self, vol: VolumeId) {
+    pub(crate) fn leaves(&self, vol: VolumeId) {
         let mut list = self.list.lock().unwrap();
         list.intended.remove(&vol);
         list.left.insert(vol, Instant::now());

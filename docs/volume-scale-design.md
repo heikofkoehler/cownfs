@@ -680,7 +680,18 @@ process keeps (V4.4), does not count.
 | The entry has an expiry | + 1 | + 0.02 to 0.05 s |
 | The entry is not in the bucket yet | + 3, one commit of P for all that wait | + 0.06 to 0.15 s |
 
-The size of the volume plays no part. The number of names does: the 5 requests for the entry are
+`requests_of_a_first_use` in object/tests/forks.rs counts them. With a small, freshly written tree
+there are 9 for the first fork and 4 for one that H knows already, since P has not
+committed between steps 2 and 5. Not in the table:
+
+- The pages of P's segment table on the way to those nodes, which a node reads once: 2 more for the
+  first fork at 1 GiB, and 4 at 1 TiB. So the size of the volume plays this part.
+- A name that P has committed since H last read it: 7 to 9 with up to 1,000 names, up to 11 with
+  20,000. Step 2 then reads P's manifest and what is new of the tree.
+- The session object of H, which must name U before manifest 1 does. That is a write beside the
+  one for the decision object, and all who wait share it.
+
+The number of names counts too: the 5 requests for the entry are
 for up to three levels of the snapshot tree (several thousand names), and a million names have two
 levels more. If P has committed since H last read it, each level that changed on the way to the
 entry costs one more read in step 5. All first uses that wait share the upper levels.
@@ -1175,7 +1186,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V4.2 A missing segment is an error that names the object | Reading a volume with one deleted segment gives an I/O error and logs the key; a hole still reads as zeros |
 | V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix, but for the decision object of V4.5 (checked by the store wrapper) |
 | V4.4 Follow the parent's compaction | The parent compacts every segment and deletes the old objects while a branch reads all files: no error, contents equal |
-| V4.5 Fork entry, first use **F** | 2 million names in one snapshot: a name is found with at most 2 more node reads than among 1,000, but for names with the same slot. At most 12 requests in sequence for the first fork on a node and 5 for the next, one more with an expiry, with up to 1,000 names and a parent that does not change; at most one more for each further or changed level of the snapshot tree. Equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a name that works when it is used again. 1,000 first uses at the same time all work |
+| V4.5 Fork entry, first use **F** | 2 million names in one snapshot: a name is found with at most 2 more node reads than among 1,000, but for names with the same slot. At most 12 requests in sequence for the first fork on a node and 5 for the next, one more with an expiry, with up to 1,000 names and a parent that does not change; at most one more for each further or changed level of the snapshot tree. Equal at 1 GiB and 1 TiB (large-volume store), but for the pages of the parent's segment table, which the first fork on a node reads: 2 and 4 more. A crash at every request leaves a name that works when it is used again. 1,000 first uses at the same time all work |
 | V4.6 Removing forks, snapshots, volumes **F** | All orders of first use, removal of the name, removal of the snapshot and takeover of the parent: the fork works or the name is gone, and no segment that a fork uses is deleted. Also with a creator that slept for two days, a creator and a remover that stall while another node makes the fork and trims its log, and a remover that had lost the volume. A volume with a fork is refused, with the number |
 | V4.7 Forks are found and opened; command and admin call | `ls`, `ls -l` and `stat` with a kernel client on 1,000 names open none. On RustFS with 20 ms added delay, 100 forks of a mounted 50 GB volume under write load: each can be read in under 1 s. 64 first uses on one connection do not delay a read on it |
 | V4.8 Check with lineage, and kill tests | `churnfs-fsck` finds a removed inherited segment and a missing fork entry. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |

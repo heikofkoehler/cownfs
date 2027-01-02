@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::{FsError, MadeBy, SnapEntry, SnapOrigin, ROOT_INO};
+use churnfs_core::engine::{FsError, MadeBy, NewFork, SnapEntry, SnapOrigin, ROOT_INO};
 use churnfs_nfs::admin_client::post;
 use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
 use churnfs_nfs::server::serve_metrics_until;
@@ -635,7 +635,12 @@ fn what_is_refused() {
         }
     }
     let slot = rig.node(&owner).shared.slots.all().remove(0);
-    slot.fs.write().unwrap().set_snapshot_forks(id, 1).unwrap();
+    let fork = NewFork {
+        name: b"fork",
+        uuid: [1; 16],
+        ..Default::default()
+    };
+    slot.fs.write().unwrap().fork_add(id, &fork).unwrap();
     for node in [&owner, &other] {
         let uuid = churnfs_object::VolumeId([7; 16]);
         for (call, status, text) in [

@@ -103,10 +103,10 @@ impl Node {
     }
 
     /// Also returns the thread that runs `serve`. With `log` the changes of each
-    /// volume go there, but no client gets an answer from it.
+    /// volume go there, and clients get their answers from it.
     fn launch(
         cfg: ClusterConfig,
-        log: Option<&SimDisk>,
+        log: Option<(&SimDisk, Limits)>,
         accept: AcceptLoss,
         setup: impl FnOnce(&mut Shared),
         serve: impl FnOnce(TcpListener, Shared, Arc<AtomicBool>) + Send + 'static,
@@ -119,13 +119,13 @@ impl Node {
         let report = move |e| ev.lock().unwrap().push((Instant::now(), e));
         let agent = match log {
             None => ClusterAgent::accepting(cfg, accept, &mut shared, report),
-            Some(disk) => {
+            Some((disk, limits)) => {
                 let options = LogOptions {
                     size: 64 << 20,
                     may_vanish: false,
                 };
                 let dir = LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
-                let local = LocalReplies::new(Durability::Local, Limits::default());
+                let local = LocalReplies::new(Durability::Local, limits);
                 shared.set_local_replies(Arc::clone(&local));
                 let notify = Arc::clone(&local);
                 let agent = ClusterAgent::with_log(cfg, dir, notify, accept, &mut shared, report);
@@ -205,7 +205,7 @@ impl Node {
 }
 
 /// Run rounds on every node until `done` holds.
-pub fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
+pub fn rounds(nodes: &[&Node], what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         assert!(Instant::now() < deadline, "timed out: {what}");
@@ -742,6 +742,8 @@ pub struct RigOptions {
     pub level: Level,
     /// Each node has a log of its own.
     pub logs: bool,
+    /// No change is committed because it is old: somebody has to ask for it.
+    pub on_demand: bool,
 }
 
 impl Default for RigOptions {
@@ -760,6 +762,7 @@ impl Default for RigOptions {
             volumes_per_node: 1,
             level: Level::S3,
             logs: false,
+            on_demand: false,
         }
     }
 }
@@ -1012,7 +1015,15 @@ impl Rig {
             gc: Some(self.opts.gc.clone()),
             ..config(&bucket, name)
         };
+        let mut limits = Limits::default();
+        let on_demand = self.opts.on_demand;
+        if on_demand {
+            limits.unsaved = Duration::from_secs(3600);
+        }
         let setup = |s: &mut Shared| {
+            if on_demand {
+                s.set_txg_interval_ms(3_600_000);
+            }
             // For `kill`: nothing can be committed any more.
             s.drain_limit = Duration::from_millis(100);
             s.last_commit_limit = Duration::ZERO;
@@ -1022,7 +1033,7 @@ impl Rig {
         };
         let (node, server) = Node::launch(
             cfg,
-            self.disks.get(name),
+            self.disks.get(name).map(|disk| (disk, limits)),
             AcceptLoss::default(),
             setup,
             serve,

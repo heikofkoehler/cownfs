@@ -36,7 +36,9 @@ ls /mnt/churn/vol1
 
 One of the two nodes owns the volume, the other is its spare. For the first 90 s after
 a node has taken the volume over, a program that opens a file waits: that is the
-grace period of NFS. To move the volume to the other node:
+grace period of NFS. To move the volume to the other node, while no program is busy with
+it, since that can
+[crash the kernel of the client](../docs/architecture.md#what-a-move-can-do-to-a-linux-client):
 
 ```sh
 docker compose -f deploy/compose.yaml exec n1 \

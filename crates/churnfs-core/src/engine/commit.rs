@@ -222,6 +222,7 @@ impl Fs {
                     newest: newest.id,
                     boundary: newest.boundary,
                     work: !self.closing.is_empty(),
+                    forks: self.forks_total,
                 },
             },
             totals,

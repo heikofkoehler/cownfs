@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
-use churnfs_core::engine::{SnapStart, SHORT};
+use churnfs_core::engine::{least_fork_blocks, SnapStart, ENTRY_BIT, SLOT_BITS};
 use churnfs_core::space::in_both;
 use churnfs_core::volume::{
     now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
@@ -74,6 +74,7 @@ const TAG_LOG: u16 = 19 | TAG_WRITE_CRITICAL;
 const TAG_LOSS: u16 = 20 | TAG_WRITE_CRITICAL;
 const TAG_NAMES: u16 = 21 | TAG_READ_CRITICAL;
 const TAG_LINEAGE: u16 = 22 | TAG_READ_CRITICAL;
+const TAG_FORKS: u16 = 23 | TAG_WRITE_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -95,6 +96,7 @@ const SNAPSHOTS_VERSION: u16 = 1;
 const LOG_VERSION: u16 = 1;
 const LOSS_VERSION: u16 = 1;
 const LINEAGE_VERSION: u16 = 1;
+const FORKS_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -313,8 +315,8 @@ pub struct Lineage {
     /// before up to `end` is in `volume`. Empty once the branch has a copy of
     /// all that it uses.
     pub ancestors: Vec<Ancestor>,
-    /// Key of the fork entry in the parent's tree of snapshots:
-    /// `1 << 62 | snapshot << 23 | slot`. 0 without ancestors.
+    /// Key of the fork entry in the parent's tree of snapshots
+    /// ([`churnfs_core::engine::entry_key`]). 0 without ancestors.
     pub entry: u64,
 }
 
@@ -328,16 +330,6 @@ pub struct Ancestor {
 
 /// A branch of a branch of a branch, and so on, at most so often.
 pub const MAX_ANCESTORS: usize = 16;
-
-/// In the key of every fork entry.
-const ENTRY_BIT: u64 = 1 << 62;
-/// Bits of the slot in that key, below the number of the snapshot.
-const SLOT_BITS: u32 = 23;
-
-/// The key of the entry of a fork of snapshot `snap` in `slot`.
-pub(crate) fn entry_key(snap: u64, slot: u64) -> u64 {
-    ENTRY_BIT | snap << SLOT_BITS | slot
-}
 
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,7 +486,7 @@ impl Manifest {
         let inherited = info.nodes.iter().sum::<u64>() + info.data_blocks;
         // With the size of the parent there is the room that it keeps itself.
         let size = blocks.unwrap_or(parent.logical_size_blocks);
-        let least = (inherited + SHORT).min(parent.logical_size_blocks);
+        let least = least_fork_blocks(info, parent.logical_size_blocks);
         if size < least {
             return Err(format!(
                 "a branch with {inherited} blocks of its parent needs a size of at least \
@@ -758,6 +750,7 @@ impl Manifest {
             newest,
             boundary,
             work,
+            forks,
         } = self.snaps;
         // With a boundary of 0 every block of the snapshot would be free.
         if (newest == 0) != (boundary == 0) || boundary > self.next_block {
@@ -765,6 +758,12 @@ impl Manifest {
         }
         if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
             return Err(format!("the newest snapshot {newest} does not exist"));
+        }
+        // A snapshot with forks stays. Each of these has a record, and the
+        // snapshot two. (A later form of the other section says nothing here.)
+        let most = self.roots.snaps.len.saturating_sub(2);
+        if forks > 0 && self.writable && (newest == 0 || forks > most) {
+            return Err(format!("there is no room for the names of {forks} forks"));
         }
         // Only a branch begins without that tree, and one that nothing was
         // stored of yet has none at all.
@@ -1072,6 +1071,13 @@ impl Manifest {
         s.bytes(&[self.snaps.work as u8]);
         section(&mut body, TAG_SNAPSHOTS, s)?;
 
+        if self.snaps.forks != 0 {
+            let mut s = W::default();
+            s.bytes(&FORKS_VERSION.to_le_bytes());
+            s.u64(self.snaps.forks);
+            section(&mut body, TAG_FORKS, s)?;
+        }
+
         let mut s = W::default();
         s.u64(self.copy_from);
         s.u32(self.old_epochs.len() as u32);
@@ -1260,7 +1266,15 @@ impl Manifest {
                         newest: s.u64()?,
                         boundary: s.u64()?,
                         work: s.flag("unfinished work")?,
+                        ..m.snaps
                     };
+                }
+                TAG_FORKS => {
+                    if s.u16()? != FORKS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.snaps.forks = s.u64()?;
                 }
                 TAG_QUOTA => {
                     let n = s.count(12)?;
@@ -1771,6 +1785,7 @@ mod tests {
     use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
     use crate::segtable::{Change, Entry, Live, Object, ObjectName};
     use crate::MemObjectStore;
+    use churnfs_core::engine::entry_key;
 
     thread_local! {
         /// Lowered by tests, which cannot fill a section of 4 GiB.
@@ -2448,6 +2463,7 @@ mod tests {
             newest,
             boundary,
             work,
+            forks: 0,
         };
         m.snaps = head(0, 0, true);
         m.validate().unwrap();
@@ -2493,6 +2509,87 @@ mod tests {
         // A form that this build does not know can be read, not replaced.
         let got = with(Some(b"\x02\0?")).unwrap();
         assert!(!got.writable && got.snaps == SnapHead::default());
+    }
+
+    /// [`full`] with two snapshots that have names of forks.
+    fn forked() -> Manifest {
+        let mut m = full();
+        m.roots.snaps.len = 5;
+        m.snaps.forks = 3;
+        m
+    }
+
+    /// Before the section existed, these had just these bytes.
+    #[test]
+    fn without_forks_nothing_changes() {
+        for (m, len, sum) in [
+            (full(), 584, 0x8590_8bae),
+            (marked(), 691, 0x7c5b_7357),
+            (branch(), 500, 0x2da3_62b9),
+        ] {
+            let raw = m.encode();
+            assert_eq!((raw.len(), checksum(&raw)), (len, sum));
+        }
+        let raw = forked().encode();
+        let old = |tag, p: &[u8]| (tag != TAG_FORKS).then(|| p.to_vec());
+        let none = map_sections(&raw, old);
+        assert_eq!(raw.len(), none.len() + 6 + 10);
+        assert_eq!(Manifest::decode(&none).unwrap().snaps.forks, 0);
+    }
+
+    /// The number of names is known without the tree that has them.
+    #[test]
+    fn the_number_of_forks_is_kept() {
+        let m = forked();
+        assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
+        every_corruption_of(&m.encode());
+        assert_eq!(m.next().snaps, m.snaps);
+        assert_eq!(m.takeover("node-c").snaps, m.snaps);
+
+        let with = |bytes: &[u8]| {
+            Manifest::decode(&map_sections(&m.encode(), |tag, p| match tag {
+                TAG_FORKS => Some(bytes.to_vec()),
+                _ => Some(p.to_vec()),
+            }))
+        };
+        let good = [1, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(with(&good).unwrap(), m);
+        for len in 0..good.len() {
+            assert!(with(&good[..len]).is_err(), "{len} bytes");
+        }
+        assert!(with(&[&good[..], &[0]].concat()).is_err());
+        // An older build, and this one with a later form, can read it only. A
+        // commit would lose the number.
+        assert!(TAG_FORKS & TAG_WRITE_CRITICAL != 0 && TAG_FORKS & TAG_READ_CRITICAL == 0);
+        let newer = with(b"\x02\0?").unwrap();
+        assert!(!newer.writable);
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", m.volume()).unwrap();
+        let later = map_sections(&m.encode(), |tag, p| match tag {
+            TAG_FORKS => Some(b"\x02\0?".to_vec()),
+            _ => Some(p.to_vec()),
+        });
+        store
+            .put_create(&keys.manifest(m.generation), later)
+            .unwrap();
+        let e = crate::open_volume(store.clone(), "r", m.volume(), "n").map(drop);
+        assert!(
+            matches!(
+                e,
+                Err(churnfs_core::engine::FsError::IncompatibleFeature(_))
+            ),
+            "{e:?}"
+        );
+        assert_eq!(store.list_after("r", None).unwrap().len(), 1);
+
+        // A name needs a snapshot, and a record in the tree next to the two of it.
+        let mut wrong = m.clone();
+        wrong.snaps.forks = 4;
+        assert!(wrong.validate().is_err());
+        let mut wrong = m.clone();
+        (wrong.snaps.newest, wrong.snaps.boundary) = (0, 0);
+        wrong.roots.snaps.len = 0;
+        assert!(wrong.validate().is_err());
     }
 
     #[test]

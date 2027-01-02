@@ -5,20 +5,22 @@
 //! newest manifest, since its compaction may move what a branch reads. All
 //! branches of a volume that a process has open share one, so they read the
 //! manifest and the pages of its table once. A branch never writes or deletes
-//! anything below the keys of another volume, and nothing here does either.
+//! anything below the keys of another volume, and nothing here does either. (The
+//! first use of a branch writes one object there, see [`crate::branch`].)
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use churnfs_core::health::{missing, MissingObject};
+use churnfs_core::volume::SnapHead;
 
 use crate::bucket::object_name;
 use crate::keys::{VolumeId, VolumeKeys};
-use crate::manifest::{Ancestor, ManifestLog};
+use crate::manifest::{Ancestor, Manifest, ManifestLog};
 use crate::segcache::{CacheKey, SharedError};
-use crate::segment::{RecentPages, TableView};
+use crate::segment::{RecentPages, SegmentDevice, TableView};
 use crate::segtable::{Location, PageRef};
 use crate::Bucket;
 
@@ -32,19 +34,27 @@ pub(crate) struct Origin {
     /// By name alone, and volumes use the same names. So each has its own.
     pub recent: RecentPages,
     /// What was read of it for its branches.
-    view: RwLock<Option<Kept>>,
+    view: RwLock<Option<Arc<Parent>>>,
     /// One reads the manifest, and the others wait here. How that failed the
     /// last time, if it did.
     loading: Mutex<Option<SharedError>>,
-    /// How often it was tried.
+    /// How often that was tried.
     tries: AtomicU64,
+    /// The number of the last read that began. It goes up under `loading`, directly
+    /// before the first request.
+    begun: AtomicU64,
     /// It is in the registry.
     shared: bool,
 }
 
-struct Kept {
+/// The newest manifest of a volume, as it was last read for its branches.
+pub(crate) struct Parent {
     view: Arc<TableView>,
-    ancestors: Vec<Ancestor>,
+    /// Without the lists that only its owner needs.
+    pub manifest: Manifest,
+    /// To read its tree of snapshots, once somebody does. It belongs to this
+    /// manifest: what an older one names may be gone from a newer table.
+    dev: OnceLock<Arc<SegmentDevice>>,
 }
 
 /// What a branch must find in the manifest of a volume it reads from.
@@ -56,11 +66,43 @@ pub(crate) struct Need<'a> {
     pub segment_blocks: u64,
 }
 
-impl Kept {
+impl Parent {
+    fn new(m: Manifest) -> Arc<Self> {
+        let view = Arc::new(TableView::of(&m));
+        let manifest = Manifest {
+            deferred_free: Default::default(),
+            old_epochs: Vec::new(),
+            quota_usage: Vec::new(),
+            loss: None,
+            // Snapshots that are being deleted have no forks, so nobody here asks
+            // which those are. With `work` an open would read that.
+            snaps: SnapHead {
+                work: false,
+                ..m.snaps
+            },
+            ..m
+        };
+        Arc::new(Self {
+            view,
+            manifest,
+            dev: OnceLock::new(),
+        })
+    }
+
+    /// A device that reads this generation and writes nothing.
+    pub fn device(&self, of: &Origin) -> io::Result<Arc<SegmentDevice>> {
+        if let Some(dev) = self.dev.get() {
+            return Ok(Arc::clone(dev));
+        }
+        let (bucket, keys) = (Arc::clone(&of.bucket), of.keys.clone());
+        let dev = Arc::new(SegmentDevice::read_only(bucket, keys, &self.manifest)?);
+        Ok(Arc::clone(self.dev.get_or_init(|| dev)))
+    }
+
     fn fits(&self, need: &Need) -> bool {
         self.view.end >= need.end
             && self.view.table.seg_blocks() as u64 == need.segment_blocks
-            && self.ancestors.iter().eq(need.before.iter().map(|(a, _)| a))
+            && (self.manifest.ancestors().iter()).eq(need.before.iter().map(|(a, _)| a))
     }
 }
 
@@ -132,6 +174,7 @@ impl Origin {
             view: RwLock::new(None),
             loading: Mutex::new(None),
             tries: AtomicU64::new(0),
+            begun: AtomicU64::new(0),
             shared,
         }
     }
@@ -169,9 +212,49 @@ impl Origin {
 
     /// The table as it was last read, if that is enough. Sends no request.
     pub fn known(&self, need: &Need) -> Option<Arc<TableView>> {
-        let kept = self.view.read().unwrap_or_else(|e| e.into_inner());
-        let kept = kept.as_ref().filter(|k| k.fits(need))?;
+        let kept = self.remembered().filter(|k| k.fits(need))?;
         Some(Arc::clone(&kept.view))
+    }
+
+    /// The manifest as it was last read, if it was. Sends no request.
+    pub fn remembered(&self) -> Option<Arc<Parent>> {
+        let kept = self.view.read().unwrap_or_else(|e| e.into_inner());
+        kept.clone()
+    }
+
+    /// The number of the last read of the manifest that has begun, for
+    /// [`Self::newest_after`].
+    pub fn begun(&self) -> u64 {
+        self.begun.load(SeqCst)
+    }
+
+    /// The newest manifest, by a read that began after the one with number
+    /// `ticket`: what was in the bucket when [`Self::begun`] gave that number is
+    /// seen. All who wait here share the next read, also if it fails. A missing
+    /// object is the manifest itself: the volume does not exist.
+    pub fn newest_after(&self, ticket: u64) -> io::Result<Arc<Parent>> {
+        let mut failed = lock(&self.loading);
+        // No read is under way now, so this is the last one.
+        if self.begun() > ticket {
+            if let Some(e) = &*failed {
+                return Err(e.hand_out());
+            }
+            if let Some(kept) = self.remembered() {
+                return Ok(kept);
+            }
+        }
+        self.read(&mut failed)
+    }
+
+    /// Read the newest manifest, and keep it or the error.
+    fn read(&self, failed: &mut Option<SharedError>) -> io::Result<Arc<Parent>> {
+        self.begun.fetch_add(1, SeqCst);
+        let loaded = self.load().map_err(|e| SharedError(Arc::new(e)));
+        self.tries.fetch_add(1, SeqCst);
+        *failed = loaded.as_ref().err().cloned();
+        let kept = loaded.map_err(|e| e.hand_out())?;
+        *self.view.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&kept));
+        Ok(kept)
     }
 
     /// The table. Reads the newest manifest if what was read before does not
@@ -190,13 +273,9 @@ impl Origin {
         if let (Some(e), true) = (&*failed, self.tries.load(SeqCst) != tries) {
             return Err(e.hand_out());
         }
-        let loaded = self.load().map_err(|e| SharedError(Arc::new(e)));
-        self.tries.fetch_add(1, SeqCst);
-        *failed = loaded.as_ref().err().cloned();
-        let kept = loaded.map_err(|e| e.hand_out())?;
-        let (fits, view) = (kept.fits(need), Arc::clone(&kept.view));
-        *self.view.write().unwrap_or_else(|e| e.into_inner()) = Some(kept);
-        if !fits {
+        let kept = self.read(&mut failed)?;
+        let view = Arc::clone(&kept.view);
+        if !kept.fits(need) {
             let what = format!(
                 "generation {} of volume {} is not what a branch of it expects below segment {}",
                 view.generation,
@@ -208,7 +287,7 @@ impl Origin {
         Ok(view)
     }
 
-    fn load(&self) -> io::Result<Kept> {
+    fn load(&self) -> io::Result<Arc<Parent>> {
         let log = ManifestLog::in_bucket(Arc::clone(&self.bucket), &self.keys);
         let gone = || {
             let dir = format!("{}/", self.keys.manifest_dir());
@@ -218,11 +297,19 @@ impl Origin {
                 block: None,
             })
         };
-        let m = log.head(0)?.ok_or_else(gone)?;
-        Ok(Kept {
-            view: Arc::new(TableView::of(&m)),
-            ancestors: m.ancestors().to_vec(),
-        })
+        if let Some(kept) = self.remembered() {
+            let known = kept.manifest.generation;
+            match log.generations(known)?.last() {
+                Some(newest) if *newest == known => return Ok(kept),
+                Some(newest) => {
+                    if let Some(m) = log.get(*newest)? {
+                        return Ok(Parent::new(m));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(Parent::new(log.head(0)?.ok_or_else(gone)?))
     }
 }
 
