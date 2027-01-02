@@ -430,17 +430,18 @@ fn namespace_root_referrals_move_and_restart() {
         n3.noted("state records, no grace period"),
         "n3 took the state over"
     );
-    // n1 (done) now refers a to n3.
+    // n2 now refers a to n3. It may remember n1 for a moment.
     let mut c = NfsClient::connect(&n2.addr);
-    let mut ops = Ops::new();
-    ops.putrootfh();
-    ops.lookup(b"a");
-    ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
-    let res = c.check_ok(b"moved", ops);
-    match &res[2] {
-        Reply::Attrs(a) => assert_eq!(locations(a)[0].0, "addr-n3"),
-        r => panic!("{r:?}"),
-    }
+    rounds(&[], "n2 names n3", || {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.lookup(b"a");
+        ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+        match &c.check_ok(b"moved", ops)[2] {
+            Reply::Attrs(a) => locations(a)[0].0 == "addr-n3",
+            r => panic!("{r:?}"),
+        }
+    });
     drop(c);
 
     // Whole-cluster restart, in a different order: every volume comes
@@ -759,6 +760,11 @@ fn rename_and_link_across_volumes_are_refused() {
     let (bucket, ua, ub) = setup();
     let n1 = Node::start(&bucket, "n1");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    // MOVED needs a node that has vb.
+    let n2 = Node::start(&bucket, "n2");
+    rounds(&[&n1, &n2], "vb placed", || {
+        n2.agent.owned_volume().is_some()
+    });
     // One more round: the node knows both junctions.
     n1.agent.round().unwrap();
     assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
@@ -811,6 +817,7 @@ fn rename_and_link_across_volumes_are_refused() {
     c.lookup_fh(&ua, ROOT_INO, b"y").expect("renamed");
     drop(c);
     n1.stop();
+    n2.stop();
 }
 
 /// Export rules hold in cluster mode too, also for the volume that is

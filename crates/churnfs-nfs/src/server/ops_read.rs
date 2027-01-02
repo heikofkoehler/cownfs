@@ -9,10 +9,10 @@ use churnfs_core::engine::{
 
 use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
-    AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, LAYOUT4_NFSV4_1_FILES,
-    NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION, NFS4ERR_INVAL, NFS4ERR_ISDIR,
-    NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, OP_ACCESS, OP_GETATTR, OP_LAYOUTGET,
-    OP_LAYOUTRETURN, OP_READ, OP_READLINK,
+    AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, FATTR4_FS_LOCATIONS,
+    LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION,
+    NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, OP_ACCESS,
+    OP_GETATTR, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_READ, OP_READLINK,
 };
 use crate::perm;
 use crate::xdr::Writer;
@@ -261,7 +261,10 @@ impl Session {
             Fh::SnapshotsDir => u64::MAX,
         };
         let fh_bytes = self.fh_attr_bytes(&fh, &inode);
-        let fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        let mut fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        if mask.wants(FATTR4_FS_LOCATIONS) && fa.fs_locations.is_none() {
+            fa.fs_locations = self.own_place();
+        }
         let vals = AttrValues::encode(mask, &fa);
         let mut w = Writer::new();
         vals.encode_result(&mut w);

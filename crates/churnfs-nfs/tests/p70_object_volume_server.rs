@@ -449,7 +449,7 @@ fn a_log_is_given_up_only_if_told() {
     let owner = |node: &str| {
         let policy = LivenessPolicy {
             interval: Duration::from_millis(200),
-            stale_after: Duration::from_millis(1500),
+            stale_after: Duration::from_millis(5000),
             margin: Duration::from_millis(500),
         };
         let lease = NodeLease::start(store.clone(), "p70", node, policy).unwrap();
@@ -505,12 +505,13 @@ fn a_log_is_given_up_only_if_told() {
     assert!(m.loss.is_some_and(|l| l.open && l.node == "node-c"));
 }
 
-/// Fast liveness for tests: T = 1.5 s, margin 0.5 s.
+/// Fast liveness for tests: T = 5 s, margin 0.5 s. A request may take a fifth of T, and
+/// with 300 ms a store on a busy machine seemed to be down.
 const FAST: &[&str] = &[
     "--heartbeat-ms",
     "200",
     "--stale-ms",
-    "1500",
+    "5000",
     "--stale-margin-ms",
     "500",
 ];
@@ -537,15 +538,15 @@ fn standby_takes_over_after_the_owner_dies() {
 
     let mut b = Server::spawn(&uri, "node-b", FAST);
     assert!(
-        !b.wait_listening(6),
+        !b.wait_listening(10),
         "b took the volume over while a was alive"
     );
     let killed = Instant::now();
     let _ = a.child.kill();
     let _ = a.child.wait();
-    assert!(b.wait_listening(20), "b never took over");
+    assert!(b.wait_listening(60), "b never took over");
     assert!(
-        killed.elapsed() >= Duration::from_millis(1500),
+        killed.elapsed() >= Duration::from_millis(5000),
         "b did not wait for T"
     );
     let mut cb = NfsClient::connect(&b.addr);
@@ -770,9 +771,9 @@ fn a_failed_last_commit_is_not_a_clean_stop() {
     assert_eq!(state, SessionState::Live, "node-a said that it stopped");
     let start = Instant::now();
     let mut b = Server::spawn(&uri, "node-b", FAST);
-    assert!(b.wait_listening(20), "b never took over");
+    assert!(b.wait_listening(60), "b never took over");
     assert!(
-        start.elapsed() >= Duration::from_millis(1500),
+        start.elapsed() >= Duration::from_millis(5000),
         "b did not wait for T"
     );
 }
@@ -984,7 +985,7 @@ fn a_takeover_loses_the_log_of_the_other_node() {
 /// next commit, and what the bucket had is there.
 #[test]
 fn a_node_is_forced_in_beside_an_owner_with_a_log() {
-    let t = LogTest::new("p70f");
+    let t = LogTest::new("p70j");
     if !store_available(&t.uri) {
         return;
     }

@@ -130,9 +130,10 @@ object. What to know when running it:
 - **Commits** are made every `--txg-interval-ms` (default 100), and
   [as soon as a client waits](docs/architecture.md#storage-backends) for one. At the level
   `local` a client waits for the log instead, so a longer interval saves requests. But
-  once the log is in use, a change waits about 10 s at most, whatever the interval is, if
-  the store answers. At `s3` clients that sync, or change names or attributes, get a commit
-  each time, as often as the store can take one.
+  once a volume uses the log, which begins with the first change that a client waits for, a
+  change waits about 10 s at most, whatever the interval is, if the store answers. At `s3`
+  clients that sync, or change names or attributes, get a commit each time, as often as the
+  store can take one.
 - **Changes of names and attributes** are durable before the client gets its reply, as
   after an `fsync`. So a program that makes files one after the other waits for a sync of
   the log each time, or at `s3` for
@@ -212,10 +213,8 @@ also which replies wait for the bucket at `local`.
 - **An update changes the level by itself.** Before this option every server waited for the
   bucket. One that can write to `/var/lib/churnfs` now runs at `local`. Give it
   `--durability s3` if a takeover must not lose anything.
-- **Update all servers of a bucket before the first one gets a log.** A build from before
-  [item 3.36](docs/plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) does not
-  know what a log is, and volumes would report losses that were none. Start the new build with
-  `--durability s3` until all have it.
+- **Stop all servers of a bucket before an update**, and start them all with the new build
+  ([Upgrade](deploy/README.md#upgrade)). An older one does not know what a log is.
 
 `--metadata-sync off` is for image files only: changes of names and attributes are then
 confirmed before they are stored, and a crash can take back those of the last
@@ -281,7 +280,9 @@ a server alone under another root.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, where `<v>` is a name in the shared root or a uuid, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
-  period (about 2 s), unless the one of the old owner was not over.
+  period (about 2 s), unless the one of the old owner was not over. Do it while the
+  clients of the volume are quiet: it can
+  [crash the kernel of a busy Linux client](docs/architecture.md#what-a-move-can-do-to-a-linux-client).
 - **Split**: `churnfs-mkfs --cluster s3://BUCKET/ROOT/NEW --split-from VOL --path DIR`
   copies `DIR` of the volume at `/VOL` into a new volume at `/NEW`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written

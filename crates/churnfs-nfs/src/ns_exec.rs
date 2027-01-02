@@ -10,8 +10,9 @@
 //! `NFS4ERR_MOVED`, which sends the client to the owner. A filehandle
 //! of another volume (it carries the volume uuid) is absent the same
 //! way, so a client that still holds handles of a moved volume is
-//! referred too. The volume need not be in the table of junctions: its uuid
-//! leads to its manifests, and only if there are none the handle is stale.
+//! referred too, as soon as there is a node to name. The volume need not be in the
+//! table of junctions: its uuid leads to its manifests, and only if there are none
+//! the handle is stale.
 //!
 //! The namespace state never reaches the engine: while the current
 //! filehandle is the root or an absent volume, `Session::cfh` is
@@ -19,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -47,7 +49,25 @@ pub struct ClusterView {
     /// Change attribute of the root: bumped with the junction table.
     change: AtomicU64,
     started_secs: u64,
+    /// Client IDs of an earlier start that were told to look where their
+    /// volumes are.
+    told: Mutex<HashMap<u64, Told>>,
 }
+
+/// What a client ID of an earlier start has heard here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// To look for its volumes. It has asked for no place since then.
+    Look,
+    /// The same, and it has asked.
+    Asked,
+    /// That it is not known here. Linux asks a second time before it registers,
+    /// so the answer must stay the same.
+    Unknown,
+}
+
+/// Client IDs in [`ClusterView::told`]. If there are more, all are told again.
+const MAX_TOLD: usize = 100_000;
 
 /// `(volume, from)` to the newest manifest's generation and the node it says
 /// serves the volume, looking at generations from `from` on. None: there is no
@@ -71,7 +91,10 @@ type Owner = (String, u64);
 /// Every answer is a hint. The node a client is sent to refers it on if it
 /// does not serve the volume, and whether a node may serve is decided by its
 /// own checks of the manifest log, which never look here. So an old answer
-/// costs a client one more referral or a delay.
+/// costs a client that looks a junction up one more referral or a delay.
+///
+/// A client that has the volume mounted must not get an old one: Linux does
+/// not survive being sent in a circle. See [`Self::locate_since`].
 ///
 /// A thread asks the store and then the name service, and the caller waits for
 /// it only briefly: all requests of a client share a connection and are
@@ -87,6 +110,8 @@ pub struct Owners {
     /// The same for an answer that names nobody clients can be sent to, and
     /// the least time between two look-ups of an unknown address.
     retry: Duration,
+    /// [`LOOKUP_WAIT`], but for tests.
+    wait: Duration,
     state: Mutex<Remembered>,
     /// A look-up has ended.
     arrived: Condvar,
@@ -165,6 +190,7 @@ impl Owners {
             note: Box::new(note),
             fresh,
             retry,
+            wait: LOOKUP_WAIT,
             state: Mutex::default(),
             arrived: Condvar::new(),
         }
@@ -203,7 +229,7 @@ impl Owners {
             let keep = if there { self.fresh } else { self.retry };
             (known.asked?.elapsed() < keep).then_some(there)
         };
-        let until = Instant::now() + LOOKUP_WAIT;
+        let until = Instant::now() + self.wait;
         self.ask(self.state.lock().unwrap(), id, false, until, recall)
             .1
     }
@@ -232,7 +258,7 @@ impl Owners {
         };
         // Counted from its start: a store that hangs holds up a connection
         // once, not at every retry of the client.
-        let state = self.wait(state, until.min(since + LOOKUP_WAIT), |s| {
+        let state = self.wait(state, until.min(since + self.wait), |s| {
             s.volumes.get(&id).is_some_and(|k| k.running.is_some())
         });
         let found = recall(&state);
@@ -243,7 +269,7 @@ impl Owners {
     /// than `max_age`. None: nobody serves it, or an answer did not come in
     /// time. `listed`: see [`Self::ask`].
     fn locate(self: &Arc<Self>, id: VolumeId, listed: bool, max_age: Duration) -> Option<String> {
-        let mut until = Instant::now() + LOOKUP_WAIT;
+        let mut until = Instant::now() + self.wait;
         let state = self.state.lock().unwrap();
         let recall = |s: &Remembered| self.recall(s, id, max_age);
         let (mut state, owner) = self.ask(state, id, listed, until, recall);
@@ -257,12 +283,58 @@ impl Owners {
         }
         if let Some(since) = known.running {
             // The same for a name service that hangs.
-            until = until.min(since + LOOKUP_WAIT);
+            until = until.min(since + self.wait);
             state = self.wait(state, until, |s| {
                 s.address(&owner).is_some_and(|a| a.running.is_some())
             });
         }
         state.address(&owner)?.address.clone()
+    }
+
+    /// The same by an answer of the store that was asked for after `since`, when
+    /// the client began to ask here. None also if there are too many look-ups.
+    ///
+    /// So a client is never sent in a circle. If another node has sent it here
+    /// because of some manifest, this look sees that one or a newer one. It can
+    /// name the other node again only if the volume has gone back since.
+    fn locate_since(
+        self: &Arc<Self>,
+        id: VolumeId,
+        listed: bool,
+        since: Instant,
+    ) -> Option<String> {
+        let begun = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let mut last = false;
+        loop {
+            let known = state.volumes.get(&id);
+            if known.is_some_and(|k| k.asked.is_some_and(|t| t >= since))
+                && self.recall(&state, id, self.fresh).is_some()
+            {
+                drop(state);
+                return self.locate(id, listed, self.fresh);
+            }
+            if last {
+                return None;
+            }
+            // One that runs may have asked too early. Then wait for it, and for
+            // one more.
+            let started = match known.and_then(|k| k.running) {
+                Some(started) => started,
+                None => self.start(&mut state, id, listed)?,
+            };
+            last = started >= since;
+            // As in `locate`: a store that hangs holds up a connection once.
+            let until = begun.min(started) + self.wait;
+            let runs = |s: &Remembered| {
+                let known = s.volumes.get(&id);
+                known.is_some_and(|k| k.running == Some(started))
+            };
+            state = self.wait(state, until, runs);
+            if runs(&state) {
+                return None;
+            }
+        }
     }
 
     fn wait<'a>(
@@ -462,6 +534,7 @@ impl ClusterView {
             owners: None,
             change: AtomicU64::new(now),
             started_secs: now,
+            told: Mutex::default(),
         }
     }
 
@@ -515,6 +588,17 @@ impl ClusterView {
         }
     }
 
+    /// The junction of a volume of which a client has a filehandle. Or the error
+    /// that it gets.
+    fn absent(&self, uuid: &[u8; 16]) -> Result<Junction, u32> {
+        match (self.by_uuid(uuid), self.exists(uuid)) {
+            (Some(j), _) => Ok(j),
+            (None, Some(true)) => Ok(unlisted(uuid)),
+            (None, Some(false)) => Err(NFS4ERR_STALE),
+            (None, None) => Err(NFS4ERR_DELAY),
+        }
+    }
+
     /// The address of the node that serves an absent volume, looked up if
     /// need be. None while nobody serves it.
     fn locate(&self, j: &Junction) -> Option<String> {
@@ -538,16 +622,62 @@ impl ClusterView {
         owners.locate(VolumeId(*uuid), listed, max_age.unwrap_or(owners.fresh))
     }
 
+    /// The same for a client that has a filehandle of the volume. See
+    /// [`Owners::locate_since`].
+    fn locate_since(&self, j: &Junction, since: Instant) -> Option<String> {
+        let owners = self.owners.as_ref()?;
+        owners.locate_since(j.uuid, is_listed(j), since)
+    }
+
     /// The same for a listing: only what is remembered.
     fn remembered(&self, j: &Junction) -> Option<String> {
         self.owners.as_ref()?.remembered(j.uuid)
     }
 }
 
-/// Is it from the table of junctions? [`Session::ns_absent_getattr`] makes one
-/// for a volume that is not in it.
+/// Nothing leads to this volume by name. A client keeps its filehandle, but
+/// fs_locations must have a path.
+fn unlisted(uuid: &[u8; 16]) -> Junction {
+    Junction {
+        name: VolumeId(*uuid).to_string(),
+        uuid: VolumeId(*uuid),
+        number: 0,
+    }
+}
+
+/// Is it from the table of junctions, and not [`unlisted`]?
 fn is_listed(j: &Junction) -> bool {
     j.number != 0
+}
+
+impl ClusterView {
+    /// Is LEASE_MOVED the answer to a RENEW of this unknown client?
+    ///
+    /// STALE_CLIENTID would make it register here and reclaim its opens here,
+    /// also those in volumes that are somewhere else now, and Linux gives up an
+    /// open whose reclaim gets MOVED. With LEASE_MOVED it first looks at each
+    /// of its volumes, and takes one that has moved to its new node with all
+    /// that is open. Linux does so for one volume per answer, so it is told
+    /// again until it has asked for no place since the last time.
+    pub(super) fn sends_away(&self, clientid: u64) -> bool {
+        let mut told = self.told.lock().unwrap();
+        if let Some(t) = told.get_mut(&clientid).filter(|t| **t != Told::Asked) {
+            *t = Told::Unknown;
+            return false;
+        }
+        if told.len() >= MAX_TOLD {
+            told.clear();
+        }
+        told.insert(clientid, Told::Look);
+        true
+    }
+
+    /// An unknown client got the place of a volume.
+    pub(super) fn has_asked(&self, clientid: u64) {
+        if let Some(t) = self.told.lock().unwrap().get_mut(&clientid) {
+            *t = Told::Asked;
+        }
+    }
 }
 
 fn fsid_of(uuid: &[u8; 16]) -> (u64, u64) {
@@ -579,6 +709,31 @@ pub fn ns_uuid_for(cluster_root: &str) -> [u8; 16] {
     out[8..].copy_from_slice(&fnv(0x84222325cbf29ce4).to_be_bytes());
     out
 }
+
+/// Since when a client asks on a connection for an absent volume of which it has
+/// a filehandle. Only what the store was asked after that counts for it, see
+/// [`Owners::locate_since`]. One look-up is enough for all that it has sent
+/// before it goes to the place, and for a client that has to ask again because
+/// the store is slow.
+pub(super) struct Asking {
+    since: Instant,
+    /// When it was first told that the volume has moved.
+    told: Option<Instant>,
+}
+
+impl Asking {
+    /// A client that was told asks for the place at once. What comes later is
+    /// perhaps from one that has been there and was sent back.
+    fn is_over(&self) -> bool {
+        match self.told {
+            Some(at) => at.elapsed() >= LOOKUP_WAIT,
+            None => self.since.elapsed() >= ADDRESS_FRESH,
+        }
+    }
+}
+
+/// Volumes in [`Session::asking`]. If there are more, all begin again.
+const MAX_ASKING: usize = 1_000;
 
 /// Attributes an absent filesystem answers (RFC 7530 §8.4.3).
 const ABSENT_ATTRS: &[u32] = &[
@@ -659,6 +814,7 @@ impl Session {
                 return Some(match cl.exists(&uuid) {
                     Some(true) => {
                         self.enter_ns(NsFh::Absent(uuid));
+                        self.by_handle = true;
                         OpResult::ok(OP_PUTFH, Vec::new())
                     }
                     Some(false) => OpResult::err(OP_PUTFH, NFS4ERR_STALE),
@@ -674,6 +830,8 @@ impl Session {
             Op::RestoreFh => {
                 if let Some(ns) = self.ns_saved {
                     self.enter_ns(ns);
+                    // Perhaps not, but then the answer is only more exact.
+                    self.by_handle = true;
                     self.saved_fh = None;
                     self.saved_slot = None;
                     return Some(OpResult::ok(OP_RESTOREFH, Vec::new()));
@@ -708,7 +866,7 @@ impl Session {
             Some(NsFh::Root) => Some(self.ns_root_op(cl, op)),
             Some(NsFh::Absent(uuid)) => Some(match op {
                 Op::GetAttr(mask) => self.ns_absent_getattr(cl, &uuid, mask),
-                _ => OpResult::err(opnum, NFS4ERR_MOVED),
+                _ => self.moved(cl, &uuid, opnum),
             }),
             None => {
                 // Inside a volume served here.
@@ -719,8 +877,14 @@ impl Session {
                 if self.changed {
                     return None;
                 }
-                let volume = self.slot.as_ref().filter(|s| !s.serving())?.uuid();
-                Some(self.keep_out_of_volume(&volume, opnum))
+                if let Some(slot) = self.slot.as_ref().filter(|s| !s.serving()) {
+                    let volume = slot.uuid();
+                    return Some(self.keep_out_of_volume(&volume, opnum));
+                }
+                if matches!(op, Op::GetAttr(mask) if mask.wants(FATTR4_FS_LOCATIONS)) {
+                    self.located = self.own_place().is_some();
+                }
+                None
             }
         }
     }
@@ -731,6 +895,76 @@ impl Session {
         self.shared.state.keep_out(volume);
         self.kept_out = true;
         OpResult::err(opnum, NFS4ERR_DELAY)
+    }
+
+    /// The answer to an operation on a volume that is not served here. MOVED
+    /// makes a client with a mounted volume ask for its new place, and Linux
+    /// gives up if it gets none. So it hears MOVED only if there is a place to
+    /// name, and else waits.
+    fn moved(&mut self, cl: &ClusterView, uuid: &[u8; 16], opnum: u32) -> OpResult {
+        if self.by_handle && cl.owners.is_some() {
+            let j = match cl.absent(uuid) {
+                Ok(j) => j,
+                Err(status) => return OpResult::err(opnum, status),
+            };
+            if self.place_of(cl, &j).is_none() {
+                self.kept_out = true;
+                return OpResult::err(opnum, NFS4ERR_DELAY);
+            }
+            // After MOVED for a LOOKUP Linux takes the name for a referral and
+            // asks for its place here, while another thread moves the mount and
+            // frees what that request uses. Its kernel has crashed there. With
+            // this it looks where its volumes are, and then repeats the LOOKUP.
+            // In NFSv4.1 only SEQUENCE may say so.
+            if opnum == OP_LOOKUP && self.session41.is_none() {
+                return OpResult::err(opnum, NFS4ERR_LEASE_MOVED);
+            }
+        }
+        OpResult::err(opnum, NFS4ERR_MOVED)
+    }
+
+    /// The address where `j` is served, for a client with a filehandle of it.
+    fn place_of(&mut self, cl: &ClusterView, j: &Junction) -> Option<String> {
+        if self.asking.get(&j.uuid).is_some_and(Asking::is_over) {
+            self.asking.remove(&j.uuid);
+        }
+        if self.asking.len() >= MAX_ASKING {
+            self.asking.clear();
+        }
+        let asking = self.asking.entry(j.uuid).or_insert_with(|| Asking {
+            since: Instant::now(),
+            told: None,
+        });
+        let place = cl.locate_since(j, asking.since)?;
+        asking.told.get_or_insert_with(Instant::now);
+        Some(place)
+    }
+
+    /// The place of the current volume, which is served here: this server, under
+    /// two addresses.
+    ///
+    /// A client asks for it if it got MOVED from the last owner, but has come
+    /// here meanwhile: Linux takes the error for one of the server that it uses
+    /// when it handles it. Without an address other than that one the mount
+    /// gives I/O errors from then on. The second address leads here too, but is
+    /// another one for Linux. For a server with an IPv6 address there is none.
+    ///
+    /// It is the address at which the client has come, not the node's name: that
+    /// often leads to an address that only the node itself can reach.
+    pub(super) fn own_place(&self) -> Option<Place> {
+        let cl = self.shared.cluster.as_ref()?;
+        if self.session41.is_some() {
+            return None;
+        }
+        let uuid = self.slot.as_ref()?.uuid();
+        let j = cl.by_uuid(&uuid).unwrap_or_else(|| unlisted(&uuid));
+        let ip = self.server_ip?.to_canonical();
+        let path = format!("/{}", j.name);
+        let mut servers = vec![(ip.to_string(), path.clone())];
+        if let IpAddr::V4(ip) = ip {
+            servers.push((ip.to_ipv6_mapped().to_string(), path.clone()));
+        }
+        Some((path, servers))
     }
 
     fn enter_ns(&mut self, ns: NsFh) {
@@ -788,6 +1022,7 @@ impl Session {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }
                     self.ns_cfh = Some(NsFh::Absent(j.uuid.0));
+                    self.by_handle = false;
                 }
                 OpResult::ok(OP_LOOKUP, Vec::new())
             }
@@ -878,37 +1113,39 @@ impl Session {
         }
     }
 
-    fn ns_absent_getattr(&self, cl: &ClusterView, uuid: &[u8; 16], mask: &AttrMask) -> OpResult {
+    fn ns_absent_getattr(
+        &mut self,
+        cl: &ClusterView,
+        uuid: &[u8; 16],
+        mask: &AttrMask,
+    ) -> OpResult {
         // As knfsd does: a request that names fs_locations or
         // rdattr_error gets just the attributes an absent filesystem has
         // (Linux asks its whole set plus fs_locations when it follows a
         // referral); any other request is NFS4ERR_MOVED.
         let extra = (0..64u32).any(|a| mask.wants(a) && !ABSENT_ATTRS.contains(&a));
         if extra && !mask.wants(FATTR4_FS_LOCATIONS) && !mask.wants(FATTR4_RDATTR_ERROR) {
-            return OpResult::err(OP_GETATTR, NFS4ERR_MOVED);
+            return self.moved(cl, uuid, OP_GETATTR);
         }
-        let j = match cl.by_uuid(uuid) {
-            Some(j) => j,
-            None => match cl.exists(uuid) {
-                // Nothing leads to it by name. The client keeps its filehandle,
-                // but fs_locations must have a path.
-                Some(true) => Junction {
-                    name: VolumeId(*uuid).to_string(),
-                    uuid: VolumeId(*uuid),
-                    number: 0,
-                },
-                Some(false) => return OpResult::err(OP_GETATTR, NFS4ERR_STALE),
-                None => return OpResult::err(OP_GETATTR, NFS4ERR_DELAY),
-            },
+        let j = match cl.absent(uuid) {
+            Ok(j) => j,
+            Err(status) => return OpResult::err(OP_GETATTR, status),
         };
         let server = mask
             .wants(FATTR4_FS_LOCATIONS)
-            .then(|| cl.locate_again(&j))
+            .then(|| match self.by_handle {
+                true => self.place_of(cl, &j),
+                false => cl.locate_again(&j),
+            })
             .flatten();
         let attrs = self.junction_attrs(cl, &j, server);
         if mask.wants(FATTR4_FS_LOCATIONS) && attrs.fs_locations.is_none() {
             // Nobody serves it right now (a takeover is under way).
             return OpResult::err(OP_GETATTR, NFS4ERR_DELAY);
+        }
+        self.located = mask.wants(FATTR4_FS_LOCATIONS);
+        if self.located {
+            self.asking.remove(&VolumeId(*uuid));
         }
         let mut w = Writer::new();
         absent_entry_attrs(mask, &attrs, &mut w);
@@ -1076,6 +1313,71 @@ mod tests {
         for a in owners.state.lock().unwrap().nodes.values_mut() {
             a.due = Instant::now();
         }
+    }
+
+    /// A store that fails at once is asked once for a client, and not as often
+    /// as fits into the time that the client may wait.
+    #[test]
+    fn a_failed_look_up_is_not_repeated() {
+        let asked = Arc::new(AtomicU64::new(0));
+        let a = Arc::clone(&asked);
+        let find = move |_: VolumeId, _| {
+            a.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("no store"))
+        };
+        let address = |n: &str| n.to_string();
+        let owners = Arc::new(Owners::new(
+            find,
+            |_| Some(1),
+            address,
+            |_| {},
+            FRESH,
+            RETRY,
+        ));
+        for n in 1..=3 {
+            assert_eq!(
+                owners.locate_since(test_id("n2/a"), true, Instant::now()),
+                None
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), n);
+        }
+    }
+
+    /// The store needs longer for a look-up than a request waits. The client gets
+    /// the answer that its first try asked for.
+    #[test]
+    fn a_look_up_longer_than_a_request_waits_counts() {
+        let held = Arc::new((Mutex::new(true), Condvar::new()));
+        let (h, asked) = (Arc::clone(&held), Arc::new(AtomicU64::new(0)));
+        let a = Arc::clone(&asked);
+        let find = move |_: VolumeId, _| {
+            a.fetch_add(1, Ordering::SeqCst);
+            drop(h.1.wait_while(h.0.lock().unwrap(), |held| *held).unwrap());
+            Ok(Some((1, "n2".to_string())))
+        };
+        let address = |n: &str| format!("addr-{n}");
+        let mut owners = Owners::new(find, |_| Some(1), address, |_| {}, FRESH, RETRY);
+        owners.wait = Duration::from_millis(20);
+        let (owners, j) = (Arc::new(owners), test_id("n2/a"));
+        let since = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(owners.locate_since(j, true, since), None);
+        }
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        let place = || owners.locate_since(j, true, since);
+        while place().is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(place().as_deref(), Some("addr-n2"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // A client that came later needs a later answer.
+        let since = Instant::now();
+        while owners.locate_since(j, true, since).is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// Owners whose store says what `find` does, and keeps an answer that there

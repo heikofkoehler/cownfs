@@ -11,6 +11,7 @@
 //! avoid poisoning; this is defense-in-depth.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
@@ -20,7 +21,7 @@ use churnfs_core::engine::{
 };
 use churnfs_core::store::StoreError;
 use churnfs_core::wanted::Wanted;
-use churnfs_object::ObjectVolume;
+use churnfs_object::{ObjectVolume, VolumeId};
 
 use crate::drc::{Claim, ReplyCache};
 use crate::exports::ExportRule;
@@ -671,6 +672,18 @@ struct Session {
     /// volume this node does not serve (then `cfh` is None).
     ns_cfh: Option<ns_exec::NsFh>,
     ns_saved: Option<ns_exec::NsFh>,
+    /// The absent volume in `ns_cfh` comes from a filehandle that the client
+    /// has, and not from the name of a junction.
+    by_handle: bool,
+    /// This compound got the place of a volume that is served elsewhere. Its
+    /// RENEW says that the client knows now (RFC 7530 §8), and renews nothing
+    /// here.
+    located: bool,
+    /// The absent volumes of which the client has filehandles, and since when it
+    /// asks for them here. See [`ns_exec::Asking`].
+    asking: HashMap<VolumeId, ns_exec::Asking>,
+    /// The compound has one operation.
+    alone: bool,
     /// Saved filehandle (SAVEFH/RESTOREFH).
     saved_fh: Option<Fh>,
     /// The volume `saved_fh` is in.
@@ -690,6 +703,8 @@ struct Session {
     refused: bool,
     /// The descriptor of the connection, to see whether it is still open.
     peer: Option<RawFd>,
+    /// The address at which the client reaches this server.
+    server_ip: Option<IpAddr>,
     /// Close the connection instead of sending the reply: what the compound
     /// did may be lost, so the client must send it again.
     close: bool,
@@ -770,6 +785,10 @@ impl Session {
             saved_slot: None,
             ns_cfh: None,
             ns_saved: None,
+            by_handle: false,
+            located: false,
+            asking: HashMap::new(),
+            alone: false,
             session41: None,
             client_addr: addr,
             client_ip: ip,
@@ -777,6 +796,7 @@ impl Session {
             cred: Cred::nobody(),
             refused: false,
             peer: None,
+            server_ip: None,
             close: false,
             changed: false,
             settled: false,
@@ -822,6 +842,7 @@ impl Session {
         self.saved_slot = None;
         self.ns_cfh = None;
         self.ns_saved = None;
+        self.located = false;
         self.used.clear();
     }
 

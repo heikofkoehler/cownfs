@@ -45,6 +45,7 @@ pub const NFS4ERR_DENIED: u32 = 10010;
 pub const NFS4ERR_SHARE_DENIED: u32 = 10015;
 pub const NFS4ERR_BAD_SEQID: u32 = 10026;
 pub const NFS4ERR_RESTOREFH: u32 = 10030;
+pub const NFS4ERR_LEASE_MOVED: u32 = 10031;
 pub const NFS4ERR_STALE: u32 = 70;
 pub const NFS4ERR_CLID_INUSE: u32 = 10017;
 pub const NFS4ERR_MOVED: u32 = 10019;
@@ -1333,11 +1334,13 @@ pub struct FileAttrs {
     pub files_total: u64,
     pub files_free: u64,
     /// fs_locations for referrals (None = not a referral).
-    /// Encoded as fs_locations4: `fl_root`, the path of the absent
-    /// filesystem on this server (Linux follows a referral only when it
-    /// names the directory it walked into), then (server, path) pairs.
-    pub fs_locations: Option<(String, Vec<(String, String)>)>,
+    pub fs_locations: Option<Place>,
 }
+
+/// Encoded as fs_locations4: `fl_root`, the path of the absent
+/// filesystem on this server (Linux follows a referral only when it
+/// names the directory it walked into), then (server, path) pairs.
+pub type Place = (String, Vec<(String, String)>);
 
 impl AttrValues {
     /// Encode `requested` attributes of an inode. Unknown/unset
