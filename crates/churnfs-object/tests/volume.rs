@@ -643,7 +643,7 @@ fn write_after_empty_stage_is_committed_once() {
 }
 
 /// What the next owner finds if an object is gone. It opens the volume, since
-/// that reads neither a tree nor the segment table. Without the data of a file only that file cannot be
+/// that reads no tree unless a deletion is unfinished. Without the data of a file only that file cannot be
 /// read. Without the nodes every access names the object, a change does
 /// nothing, and after the object is back all is as before.
 #[test]
@@ -706,7 +706,34 @@ fn a_new_owner_and_a_missing_object() {
     fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap();
     fs.commit().unwrap();
     drop(fs);
-    let (fs, _) = open_volume(store.clone(), "r", "v", "n4").unwrap();
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n4").unwrap();
     assert_eq!(fs.snapshot_list().unwrap().len(), 1);
+    fs.check().unwrap();
+
+    // The owner dies in the middle of a deletion. To go on with it the next one
+    // needs its list. It says each time the same, so that the log of a server
+    // that tries again stays short.
+    fs.snapshot_delete(snapshot).unwrap();
+    fs.sync_txg().unwrap();
+    assert!(fs.has_snapshot_work());
+    drop(fs);
+    let nodes: Vec<String> = (store.object_keys().into_iter())
+        .filter(|k| (k.contains("/seg/") || k.contains("/pack/")) && *k != of_a && *k != of_b)
+        .collect();
+    let raw: Vec<_> = nodes.iter().map(|k| (k, take(k))).collect();
+    let open = || match open_volume(store.clone(), "r", "v", "n5") {
+        Ok(_) => panic!("opened without the list of the deletion"),
+        Err(e) => e.to_string(),
+    };
+    let first = open();
+    assert!(first.contains("volume v: r/vol/v/") && first.contains(" is missing, block "));
+    assert_eq!(open(), first);
+    for (key, raw) in raw {
+        store.put_create(key, raw).unwrap();
+    }
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "n5").unwrap();
+    while fs.snapshot_work().unwrap() {}
+    fs.commit().unwrap();
+    assert!(!fs.has_snapshot_work());
     fs.check().unwrap();
 }

@@ -760,6 +760,10 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
+- Some options of the server take a wrong value for no value and use the default without a
+  word: `--quota`, `--grace-period-secs`, `--txg-interval-ms`, `--lease-ttl`, `--stale-ms`,
+  `--stale-margin-ms`, `--heartbeat-ms`, `--gc-delay-secs`, `--max-clients`. A quota with a
+  typing error is no quota.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
   ([e2e/README.md](../e2e/README.md#conformance-runs)).

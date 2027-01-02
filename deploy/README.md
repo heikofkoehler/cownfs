@@ -147,6 +147,9 @@ server that starts again and again with one of these:
 
 - Status 1 without `--cluster`, after the lines `serving ...` and `server error`: the port
   is taken, or the address is not one of this machine.
+- Status 1 and `... is missing, block ... needs it` in the log: the volume cannot be opened
+  without that object. Run `churnfs-fsck` and [put the object
+  back](../docs/architecture.md#when-an-object-is-missing).
 - Status 4, a fault of the store or of the volume. Docker cannot tell one status from
   another, so stop the container by hand.
 

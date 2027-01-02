@@ -556,7 +556,7 @@ data, and waiting does not help. Whatever does not need that object goes on work
 | A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again. Once [too much](#storage-backends) waits in memory, every change gets `NFS4ERR_IO` |
 | The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
 | The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
-| The next owner | It opens the volume, since that reads neither a tree nor a page of the segment table. Requests then get the errors above |
+| The next owner | It opens the volume, because that reads no tree, and requests get the errors above. Only while the deletion of a snapshot is unfinished does an open read the end of a list of blocks. If that is missing, the volume cannot be opened |
 | `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
 
 The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
