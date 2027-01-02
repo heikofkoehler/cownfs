@@ -142,7 +142,15 @@ fn a_node_says_once_that_its_log_is_away() {
         "{text}"
     );
 
-    let n2 = Node::start(&bucket, "n2");
+    // The loss is open until the grace period is over.
+    let grace = Duration::from_secs(3600);
+    let n2 = Node::start_as(
+        ClusterConfig {
+            grace,
+            ..config(&bucket, "n2")
+        },
+        |_| {},
+    );
     n1.agent
         .request_move(&test_id("va").to_string(), "n2")
         .unwrap();
