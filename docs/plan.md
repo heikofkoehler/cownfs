@@ -165,8 +165,8 @@ passed both reviews. Its own reviews then look at these places again.
 - Nothing of waves 24 to 31 merges before 5.19. These items get their lanes when the freeze is
   near.
 
-**The Test job on GitHub** is being split into jobs that run side by side. That is part of
-decision 27 and has no item number (pull request 102).
+**The Test job on GitHub** is split into five jobs that run side by side: 7 minutes instead of
+26 to 31. That is part of decision 27 and has no item number (pull request 102).
 
 #### The items of each lane
 
