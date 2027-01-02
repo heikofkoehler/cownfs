@@ -548,8 +548,9 @@ impl Fs {
         Ok(())
     }
 
-    /// The last change that a commit staged now has. None: there is no log.
-    pub(super) fn log_seq(&self) -> Option<u64> {
+    /// The number of the last change that went to the log, which a commit staged
+    /// now has. None: there is no log.
+    pub fn last_seq(&self) -> Option<u64> {
         self.log.as_ref().map(|l| l.seq)
     }
 

@@ -41,6 +41,7 @@ use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::local_log::LogId;
+use crate::node_log::{wrong, Wrong};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
 
@@ -216,7 +217,7 @@ impl MarkFate {
         let Some(mark) = &head.log else {
             return Ok(MarkFate::NoMark);
         };
-        if head.owner != me {
+        if head.owner != me || wrong(Wrong::LoseOwn) {
             return Ok(MarkFate::Lost);
         }
         Err(invalid(format!(
@@ -464,7 +465,8 @@ impl Manifest {
         if !matches!(t.mark, MarkFate::Keep | MarkFate::KeepAndLost) {
             m.log = None;
         }
-        if let (Some(mark), MarkFate::Lost | MarkFate::KeepAndLost) = (&self.log, t.mark) {
+        let lost = matches!(t.mark, MarkFate::Lost | MarkFate::KeepAndLost);
+        if let Some(mark) = self.log.filter(|_| lost && !wrong(Wrong::NoLoss)) {
             let at = crate::gc::now_secs();
             let open = self.loss.as_ref().filter(|l| l.open);
             let kept = open.map_or(mark.time, |l| l.kept.min(mark.time));

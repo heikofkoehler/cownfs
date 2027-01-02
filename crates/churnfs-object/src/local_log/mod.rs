@@ -1,7 +1,7 @@
 //! The log of a node on its own disk: one file after the other with the
 //! changes of all its volumes, so that many replies share one sync.
 //!
-//! Nothing uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
+//! No server uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
 //! is built like this is in `docs/local-log-design.md`, the layout of its files
 //! in `docs/storage-layout.md`.
 //!

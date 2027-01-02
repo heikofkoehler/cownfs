@@ -15,11 +15,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{ChangeLog, Fs, FsError};
 use churnfs_core::space::{ranges_of, BumpSpace};
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{
@@ -30,9 +30,12 @@ use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::liveness::Confirmed;
+use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
-    CommitError, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver, TreeRoot,
+    CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver,
+    TreeRoot,
 };
+use crate::node_log::{MarkState, VolumeLog};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
 use crate::segtable::{
     self, Change, Entry, Live, Location, Object, ObjectName, PackEntry, Page, TableError,
@@ -229,6 +232,8 @@ pub fn manifest_from_state(
     m.roots = roots_of(meta)?;
     m.generation = meta.generation;
     m.successor = None;
+    // That of `base` says what `base` has. [`ObjectVolume::plan`] sets a new one.
+    m.log = None;
     m.next_inode = meta.next_inode;
     m.next_snap = meta.next_snap;
     m.snaps = meta.snaps;
@@ -345,6 +350,13 @@ pub struct ObjectVolume {
     checked: Mutex<Stamp>,
     gc: Arc<GcState>,
     own: Ownership,
+    /// Gives the changes to the log of the node. Set once, by
+    /// [`Self::attach_log`].
+    hook: OnceLock<Arc<VolumeLog>>,
+    /// No other lock is taken under it.
+    mark: Mutex<MarkState>,
+    /// The grace period after a loss has ended, and no manifest says so yet.
+    end_loss: AtomicBool,
 }
 
 /// A commit whose manifest create was tried and not confirmed: the
@@ -616,7 +628,87 @@ impl ObjectVolume {
             checked: Mutex::new(since),
             gc: Arc::new(GcState::new(head, since)),
             own: Ownership::default(),
+            hook: OnceLock::new(),
+            mark: Mutex::default(),
+            end_loss: AtomicBool::new(false),
         }))
+    }
+
+    /// Give the changes of `fs`, which is this volume, to the log of this node.
+    /// Once, before the volume is served, or later under its write lock. From
+    /// then on the next commit that has a change sets the mark.
+    pub fn attach_log(&self, fs: &mut Fs, log: Arc<LocalLog>) -> Result<(), FsError> {
+        if self.hook.get().is_some() {
+            return Err(FsError::Invalid("the volume has a log already".into()));
+        }
+        let (id, head) = (log.id(), self.head());
+        let (volume, epoch) = (head.manifest.uuid, head.manifest.epoch);
+        let hook = VolumeLog::new(log, volume, epoch);
+        self.set_log(fs, id, Arc::clone(&hook) as Arc<dyn ChangeLog>)?;
+        let _ = self.hook.set(hook);
+        Ok(())
+    }
+
+    fn set_log(&self, fs: &mut Fs, id: LogId, hook: Arc<dyn ChangeLog>) -> Result<(), FsError> {
+        fs.set_change_log(hook)?;
+        *self.mark.lock().unwrap() = MarkState::new(id);
+        Ok(())
+    }
+
+    /// For tests: the commits of `fs` set the mark of a log that does not exist.
+    #[doc(hidden)]
+    pub fn debug_set_mark(&self, fs: &mut Fs, log: LogId) -> Result<(), FsError> {
+        struct Nowhere;
+        impl ChangeLog for Nowhere {
+            fn record(&self, _: u64, _: &[u8], _: &[u8]) {}
+            fn barrier(&self, _: u64) {}
+        }
+        self.set_log(fs, log, Arc::new(Nowhere))
+    }
+
+    /// Has every manifest that may be the newest the mark of the log of this
+    /// node, with our epoch? Without that a change must not be confirmed from
+    /// the log. It does not say that the volume is still ours: ask
+    /// [`Self::serving`] as well.
+    pub fn mark_holds(&self) -> bool {
+        self.mark.lock().unwrap().holds()
+    }
+
+    /// The log confirms nothing more from now on, and the first commit that has
+    /// every change up to now clears the mark. Call it under the write lock of
+    /// `fs`.
+    pub fn unmark(&self, fs: &Fs) {
+        self.mark.lock().unwrap().unmark(fs.last_seq());
+    }
+
+    /// There are new changes: after [`Self::unmark`], commits set the mark again,
+    /// and once one is stored the log may confirm.
+    pub fn mark_again(&self) {
+        self.mark.lock().unwrap().mark_again();
+    }
+
+    /// The last change that the log did not get, or 0: [`VolumeLog::last_barrier`].
+    pub fn last_barrier(&self) -> u64 {
+        self.hook.get().map_or(0, |hook| hook.last_barrier())
+    }
+
+    /// What a takeover of this volume may have lost, by the newest manifest.
+    pub fn loss(&self) -> Option<Loss> {
+        self.head().manifest.loss.clone()
+    }
+
+    /// A complete grace period has ended since the loss. The next commit says
+    /// so; there is one also if nothing else has changed.
+    pub fn end_loss(&self) {
+        self.end_loss.store(true, Ordering::SeqCst);
+    }
+
+    /// Does the newest manifest say something of the log that one more commit
+    /// has to take back?
+    fn log_wants_commit(&self, newest: &Manifest) -> bool {
+        let open = newest.loss.as_ref().is_some_and(|l| l.open);
+        (open && self.end_loss.load(Ordering::SeqCst))
+            || (newest.log.is_some() && self.mark.lock().unwrap().clears())
     }
 
     /// The volume's id (its directory under the root).
@@ -1411,6 +1503,13 @@ impl ObjectVolume {
         self.gc
             .pages
             .fetch_add(pages.len() as u32, Ordering::Relaxed);
+        if self.end_loss.load(Ordering::SeqCst) {
+            if let Some(loss) = &mut next.loss {
+                loss.open = false;
+            }
+        }
+        // Last, since nothing can fail after it.
+        (self.mark.lock().unwrap()).plan(&mut next, c.seq, c.staged_secs);
         Ok(Pending {
             since: Stamp::now(),
             commit: c.clone(),
@@ -1462,6 +1561,9 @@ impl VolumeSink for Sink {
         }
         if me.own.handoff.lock().unwrap().is_some() {
             return !me.handed_off();
+        }
+        if me.log_wants_commit(&me.head().manifest) {
+            return true;
         }
         let policy = me.gc_policy();
         if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
@@ -1586,10 +1688,19 @@ impl Sink {
             if next.successor.is_some() {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
-            let gen = next.generation;
+            let (gen, epoch) = (next.generation, next.epoch);
+            let open = next.loss.as_ref().is_some_and(|l| l.open);
+            let marked = next.log.is_some();
             *me.last.lock().unwrap() = Head::new(next, Some(etag));
             *me.created.lock().unwrap() = true;
             *me.pending.lock().unwrap() = None;
+            me.mark.lock().unwrap().stored(marked);
+            if !open {
+                me.end_loss.store(false, Ordering::SeqCst);
+            }
+            if let Some(hook) = me.hook.get() {
+                hook.stored(epoch, c.seq.unwrap_or(0));
+            }
             *me.gc.last_commit.lock().unwrap() = p.since;
             me.gc.known.lock().unwrap().push((gen, Instant::now()));
             let (gc, used) = (&me.gc, &p.used);
@@ -2061,6 +2172,7 @@ mod tests {
                 freed: vec![3 * 512 - 2..3 * 512 + 10, 5 * 512 + 1..5 * 512 + 3],
             },
             seq: None,
+            staged_secs: 0,
         };
         (m, c)
     }
@@ -2313,6 +2425,7 @@ mod tests {
                 totals: space.totals(),
                 delta: space.take_delta(meta.generation),
                 seq: None,
+                staged_secs: 0,
             };
             sink.commit(&c).unwrap();
             v.wait_gc();
@@ -2391,6 +2504,7 @@ mod tests {
             totals,
             delta,
             seq: None,
+            staged_secs: 0,
         };
         let packs = [
             compacted(8, 0, &[(112, at)]),
@@ -2476,6 +2590,72 @@ mod tests {
         let table = v.last_manifest().table;
         assert!(table.pack_sums().entries > 0, "nothing was compacted");
         fs.check().unwrap();
+    }
+
+    /// A commit is sent again and again as it was planned, so a clock that is
+    /// set back must not make a manifest that is refused.
+    #[test]
+    fn a_clock_that_is_set_back_stops_no_commit() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+        change(&mut fs, 0).unwrap();
+        v.wait_gc();
+        let sink = Sink(Arc::clone(&v));
+        for (seq, secs) in [(1, 5000), (2, 4000), (2, 1)] {
+            let state = state_from_manifest(&v.last_manifest()).unwrap();
+            let mut meta = state.meta;
+            meta.generation += 1;
+            sink.commit(&VolumeCommit {
+                meta,
+                totals: state.space.totals(),
+                delta: SpaceDelta::default(),
+                seq: Some(seq),
+                staged_secs: secs,
+            })
+            .unwrap();
+            assert_eq!(v.last_manifest().log.unwrap().time, secs);
+            v.wait_gc();
+        }
+    }
+
+    /// Neither the mark nor a loss that is over wakes a volume: no request,
+    /// however often it is asked and with everything due at once.
+    #[test]
+    fn a_mark_and_a_loss_cost_nothing_at_rest() {
+        use BucketOp::{Delete, DeleteMany, Get, GetRange, List, Put, PutCreate};
+        for with_mark in [true, false] {
+            let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+            let (mut fs, mut v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+            v.set_gc_policy(GcPolicy::eager());
+            v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+            change(&mut fs, 0).unwrap();
+            if !with_mark {
+                v.wait_gc();
+                let fate = |m: &Manifest| MarkFate::of(m, "m");
+                (fs, v) = open_volume_with(store.clone(), "r", "v", ("m", 0), None, fate).unwrap();
+                v.set_gc_policy(GcPolicy::eager());
+                assert!(v.loss().unwrap().open);
+                v.end_loss();
+            }
+            for _ in 0..20 {
+                fs.commit().unwrap();
+                v.housekeep();
+                v.wait_gc();
+            }
+            let m = v.last_manifest();
+            assert_eq!(m.log.is_some(), with_mark);
+            assert_eq!(m.loss.map(|l| l.open), (!with_mark).then_some(false));
+            let ops = [Get, GetRange, List, PutCreate, Put, Delete, DeleteMany];
+            let requests = || ops.map(|op| store.calls(op));
+            let before = requests();
+            for _ in 0..100 {
+                fs.commit().unwrap();
+                v.housekeep();
+                v.wait_gc();
+            }
+            assert_eq!(requests(), before);
+        }
     }
 
     /// Such a commit is refused each time, and nothing is lost by it: not
