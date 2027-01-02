@@ -94,7 +94,7 @@ fn kill(rig: &mut Rig, names: &[&str]) {
         let line = rig.line(name);
         match line.is_held() {
             true => line.let_go(Fate::Lost),
-            false => line.hold_none(),
+            false => line.hold_none().unwrap(),
         }
     }
     rig.kill(names);

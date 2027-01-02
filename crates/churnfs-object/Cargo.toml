@@ -17,7 +17,8 @@ crc = "3"
 default = ["s3"]
 s3 = ["object_store", "tokio", "futures"]
 # The test store for very large volumes (src/sparse_mem.rs) and the simulated
-# disk for the local log (src/local_log/sim.rs). Only
+# disk for the local log (src/local_log/sim.rs), and the clock and the rules that
+# a test may change (src/lab.rs). Only
 # dev-dependencies turn it on, so that release programs do not contain it.
 sparse-mem = []
 

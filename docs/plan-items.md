@@ -483,9 +483,11 @@ Tests: D of the log design; p75 and the e2e ledger at both levels. All present t
 
 ### 3.38 Local log (5 of 5): many volumes (M)
 
-object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB); today `judge_records` in object/liveness/left.rs drops them. Those of a volume without a name go into such a file at once: today they hold their segments for 7 days. `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
+object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB); today `judge_records` in object/liveness/left.rs drops them. Those of a volume that is not in the bucket go into such a file at once: today they hold their segments for 7 days. `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
 
 Tests: 1,000 volumes of which one never uploads; a restart while records are being moved; a takeover by another node, return of the old one, and its records are listed and not applied; the size of the log stays within its limit for an hour of simulated time.
+
+*From 3.36*: `judge_all` reads one manifest after the other, a LIST and a GET each. With 100,000 volumes and 30 ms per request that is more than an hour (calculated). Read several at a time.
 
 *From 3.34*: a start keeps 48 bytes for each group that no note covers. A full log of small records (400 bytes for each volume and frame) has about 19 million of them, close to 1 GB (est., from a start with 800 MiB). Measure it with many volumes that cannot upload, and join groups of one volume if it matters.
 
@@ -495,10 +497,27 @@ Shows that the log keeps its promise before it is the default for anything that 
 
 core, object and nfs tests, nightly.yml, e2e. Merges before 3.28b and 4.19, which is built beside it.
 
-- **3.39a**, the tools: the `Ledger` of 5.17 (nfs/tests/common/nodes.rs) gets a history of states and a parameter for the level. After 3.35.
+- **3.39a**, the tools *(merged)*: the `Ledger` of 5.17 (nfs/tests/common/nodes.rs) gets a history of states and a parameter for the level; a simulated server (nfs/tests/common/sim.rs) and its clock (object/lab.rs). After 3.35.
 - **3.39b**: the tests. After 3.36b and 3.37.
 
 Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-find-a-wrong-design) over the whole server in one process, with a simulated disk, store and clock. Seeds can be repeated. A short run in the PR checks, a long one each night. Each rule is switched off once, and the test must find it: the mark, the epoch, the barrier, the new ID after damage, the check of the lease, the skip of the numbers, the 10 s. In e2e: `kill -9` and start on the same disk under load, 20 times, nothing lost and no takeover; the same with the disk removed; a pause of 20 s.
+
+As built in 3.39a:
+
+- `Ledger` is for many clients in real time. Each confirmed write begins a state of its block. With `Level::Local { taken: true }` a check accepts an earlier one if everything lost since was confirmed within 10 s before the last confirmation, and if nothing is there that was sent after a lost write was confirmed.
+- `Sim` is one client with one request at a time; the clock stands still unless a step moves it. `act` does one step, `run` random ones from a seed. A state is as old as its first confirmation, and a loss counts as reported only if the manifest says something new. `CHURNFS_SIM_SEED=n` repeats one, `CHURNFS_SIM_RUNS=n` does so many. nfs/tests/p100_fault_tools.rs shows each kind of step at `s3`.
+- `Lab::switch_off` switches one `Rule` off. `Mark` and `Numbers` are in place.
+
+What is left for 3.39b:
+
+- A `Start` (sim.rs) that opens the log on the `SimDisk` it gets, and hands the confirmations of the log to the server. Whoever hears them must not keep the log alive, or the simulated process never ends. `Limits.slow` and `Limits.quiet` of 3.37 go by the real clock: set them to an hour. The 10 s are switched off with `Limits.unsaved`. `LocalLog::sync_running` is no sign that the log has nothing to do (`Started::quiet`): it stays set after the log found no space.
+- A commit only on demand. With a log `VolumeSlot::interval` is at most `Limits.unsaved`, and the commit loop measures that by the real clock. So in a `Sim` that runs for more than 10 s a commit comes that no step asked for. It moves the request at which `At::Store` crashes, and it can store what an order expects to lose. `PARKED` is no way out, since then a waiting reply gets no commit either: give the loop a value that means "only on demand" and that `interval` does not cap.
+- A clearing of the mark (test A): through `Sim::slot` and `Sim::volume`, which give a test what the owner serves. A full volume is `Options::blocks`, and a disk that fails or is full is `Act::DiskFails`.
+- One line each for the other rules. `Epoch`: `MarkState::holds` is true after a replay that no commit has stored. `Barrier`: `VolumeLog` forgets a barrier and gives the next record the change before it as stored. `NewId`: a damaged log keeps its ID. `Lease`: `VolumeSlot::serving` and `unconfirmed` do not ask for the lease.
+- Orders that find them are in the description of each `Act`: `Epoch` needs `Hold` before the start, so that no commit follows the replay; `NewId` needs a `Pass` before `Flip`, since without a beat the log cannot know what it lacks; `Lease` needs a commit before the `Cut`, or the 10 s refuse first.
+- The tests A, B and C at `local`, the long run and its job in nightly.yml, and the parts in e2e. Test D needs the disk of 3.37 for a sync that hangs. The log of 64 MB, its smallest, takes a few GB of memory in a debug build, so run one `Sim` at a time.
+
+Limits of `Sim`: with a log, a seed repeats the steps, but not surely the call of the disk at which a crash comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
 
 ### 3.40 Memory of a server that reads back what it stored (S)
 
@@ -1231,7 +1250,7 @@ As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes
 
 With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
 
-*Local log*: these are tests of `s3`, and 3.37 makes them say so. `Ledger` keeps only the last confirmed write of each block and accepts nothing older. 3.39 adds the history of states and the level.
+*Local log*: these are tests of `s3`, and 3.37 makes them say so. `RigOptions::level` says what `Ledger` accepts after a crash ([3.39](#339-fault-tests-of-the-two-levels-m)). With `RigOptions::logs` each node has a log.
 
 ### 5.18 Versioning runbook; fsck names lost objects (S)
 
@@ -1711,6 +1730,8 @@ nfs/server/admin.rs, object/namespace.rs, core/engine/dirs.rs, mkfs. After V5.2 
 *Local log*: namespace volumes are always `s3`. An answered removal or creation that is lost at a takeover would leave a name without a volume, or a volume without a name.
 
 From V5.1: no command gives a name to a volume that has none, for example after `mkfs` lost the last answer and the name was not stored, and none brings a volume of a server alone into a cluster. A server alone that is started with the uuid of a cluster volume waits for it as a standby, without a warning.
+
+From 3.36: `--accept-log-loss=<junction>` looks the name up at each opening (`accepts_one` in object/liveness/left.rs). Once a name can lead to another volume, that one would be opened with a loss that nobody accepted. Before this item, turn the names into uuids at the first junction table and keep those, and print a line for a name that is neither a junction nor a uuid.
 
 ### V5.5 Nested namespace volumes and referral paths (M)
 

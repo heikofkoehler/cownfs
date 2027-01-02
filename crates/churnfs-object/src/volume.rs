@@ -29,6 +29,7 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::{VolumeId, VolumeKeys};
+use crate::lab;
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
@@ -264,10 +265,8 @@ pub(crate) struct Stamp {
 
 impl Stamp {
     pub(crate) fn now() -> Self {
-        Self {
-            at: Instant::now(),
-            wall: SystemTime::now(),
-        }
+        let (at, wall) = lab::clocks();
+        Self { at, wall }
     }
 
     /// Is it certain that less than `d` has passed since then? The clock
@@ -304,9 +303,9 @@ impl Stamp {
 
     /// The time since then, by the clock that says more.
     fn age(&self) -> Duration {
-        self.at
-            .elapsed()
-            .max(self.wall.elapsed().unwrap_or_default())
+        let now = Self::now();
+        let mono = now.at.saturating_duration_since(self.at);
+        mono.max(now.wall.duration_since(self.wall).unwrap_or_default())
     }
 }
 

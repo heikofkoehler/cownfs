@@ -39,6 +39,7 @@ pub mod caslog;
 pub mod fault;
 pub mod gc;
 pub mod keys;
+pub mod lab;
 pub mod liveness;
 pub mod local_log;
 pub mod manifest;

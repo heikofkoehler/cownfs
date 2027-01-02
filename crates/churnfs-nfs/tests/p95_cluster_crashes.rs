@@ -13,6 +13,7 @@ mod common;
 #[path = "common/nodes.rs"]
 mod nodes;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +30,9 @@ use churnfs_object::liveness::read_claim;
 use churnfs_object::namespace::ControlLog;
 use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 use common::{establish_client, NfsClient, Ops, Reply};
-use nodes::{content, may_wait, Fate, Ledger, Load, Place, Rig, RigOptions, Spoil, BLOCK, ROOT};
+use nodes::{
+    content, may_wait, Fate, Ledger, Load, Place, Rig, RigOptions, Spoil, BLOCK, ROOT, UNSAVED,
+};
 
 /// What a takeover after a crash gives as its reason.
 const SILENT: &str = "owner was silent for too long";
@@ -532,7 +535,7 @@ fn held_taker(rig: &mut Rig) -> String {
     rig.until("a takeover manifest is sent", |r| held(r).is_some());
     let taker = held(rig).unwrap();
     for s in spares.iter().filter(|s| **s != taker) {
-        rig.line(s).hold_none();
+        rig.line(s).hold_none().unwrap();
     }
     taker
 }
@@ -761,6 +764,115 @@ fn the_ledger_finds_what_is_wrong() {
     fs.commit().unwrap();
     let (fs, _) = open_volume_read_only(store, ROOT, test_id("va"), None).unwrap();
     assert!(l.compare(0, &fs).is_empty());
+}
+
+/// Block `block` of the one file of the tests below.
+fn place(block: u64) -> Place {
+    (0, "f".into(), block * BLOCK as u64)
+}
+
+/// What a look finds: which write is in each block. 0: none.
+fn found(blocks: &[(u64, u64)]) -> BTreeMap<Place, Vec<u8>> {
+    let data = |(block, seed): &(u64, u64)| match seed {
+        0 => vec![0; BLOCK],
+        _ => content("f", block * BLOCK as u64, *seed),
+    };
+    blocks.iter().map(|b| (place(b.0), data(b))).collect()
+}
+
+const TAIL: Option<Duration> = Some(UNSAVED);
+
+/// The writes 1 to 6, one after the other, over three blocks.
+fn six_writes() -> [Ledger; 1] {
+    let l = Ledger::default();
+    for seed in 1..=6 {
+        l.sends(&place(seed % 3), seed);
+        l.confirm(&place(seed % 3));
+    }
+    [l]
+}
+
+#[test]
+fn a_lost_tail_is_one_earlier_state() {
+    let l = six_writes();
+    let (all, none) = (found(&[(1, 4), (2, 5), (0, 6)]), Vec::<String>::new());
+    assert_eq!(Ledger::judge_all(&l, &all, TAIL), none);
+    assert_eq!(Ledger::judge_all(&l, &all, None), none);
+    // After the fourth one, and after the first: the other blocks are empty.
+    for earlier in [[(1, 4), (2, 2), (0, 3)], [(1, 1), (2, 0), (0, 0)]] {
+        let found = found(&earlier);
+        assert_eq!(Ledger::judge_all(&l, &found, TAIL), none);
+        assert!(!Ledger::judge_all(&l, &found, None).is_empty());
+    }
+    // Or the file is not there at all.
+    assert_eq!(Ledger::judge_all(&l, &found(&[]), TAIL), none);
+    // What nobody sent is never right, nor a write at another place.
+    let mut bad = all.clone();
+    bad.insert(place(1), vec![7; BLOCK]);
+    assert_eq!(Ledger::judge_all(&l, &bad, TAIL).len(), 1);
+    bad.insert(place(1), content("f", 2 * BLOCK as u64, 4));
+    assert_eq!(Ledger::judge_all(&l, &bad, TAIL).len(), 1);
+}
+
+#[test]
+fn a_mixed_state_is_found() {
+    let l = six_writes();
+    // 3 is missing, and 4 and 5 are there.
+    let wrong = Ledger::judge_all(&l, &found(&[(1, 4), (2, 5), (0, 0)]), TAIL);
+    assert!(wrong[0].contains("write 3 is lost"), "{wrong:?}");
+    // Two ledgers of one test belong together.
+    let (a, b) = (Ledger::default(), Ledger::default());
+    for (l, block) in [(&a, 0), (&b, 1)] {
+        l.sends(&place(block), 1);
+        l.confirm(&place(block));
+    }
+    let l = [a, b];
+    assert_eq!(Ledger::judge_all(&l, &found(&[(1, 1)]), TAIL).len(), 1);
+    assert!(Ledger::judge_all(&l, &found(&[(0, 1)]), TAIL).is_empty());
+}
+
+#[test]
+fn concurrent_writes_may_be_lost_in_any_order() {
+    let l = Ledger::default();
+    l.sends(&place(0), 1);
+    l.sends(&place(1), 2);
+    l.confirm(&place(0));
+    l.confirm(&place(1));
+    let l = [l];
+    for blocks in [[(0, 1), (1, 0)], [(0, 0), (1, 2)]] {
+        let wrong = Ledger::judge_all(&l, &found(&blocks), TAIL);
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn more_than_the_tail_is_found() {
+    for (seconds, lost) in [(9, true), (11, false)] {
+        let (l, t) = (Ledger::default(), Instant::now());
+        l.sends_at(&place(0), 1, t);
+        l.confirm_at(&place(0), [1; 8], t);
+        let later = t + Duration::from_secs(seconds);
+        l.sends_at(&place(1), 2, later);
+        l.confirm_at(&place(1), [1; 8], later);
+        let wrong = Ledger::judge_all(&[l], &found(&[]), TAIL);
+        assert_eq!(wrong.is_empty(), lost, "{wrong:?}");
+    }
+}
+
+#[test]
+fn each_era_loses_its_own() {
+    let l = Ledger::default();
+    for (block, seed, era) in [(0, 1, 1), (1, 2, 1), (0, 3, 2), (2, 4, 2)] {
+        l.sends(&place(block), seed);
+        l.confirm_by(&place(block), [era; 8]);
+    }
+    let l = [l];
+    // The first process lost its last write, and the second one went on.
+    let after = found(&[(0, 3), (1, 0), (2, 4)]);
+    assert_eq!(Ledger::judge_all(&l, &after, TAIL), Vec::<String>::new());
+    // The second one lost its first write, and not its last one.
+    let mixed = found(&[(0, 1), (1, 2), (2, 4)]);
+    assert_eq!(Ledger::judge_all(&l, &mixed, TAIL).len(), 1);
 }
 
 #[test]
