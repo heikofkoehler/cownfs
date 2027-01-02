@@ -88,6 +88,8 @@ node gets, it is in the log of the controller: `volume <uuid> at /<name>: not pl
 | `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds, which includes the wait for a commit. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
+| `churnfs_request_memory_bytes` | gauge | `kind` | memory given to `requests` and to `replies` of more than 16 KiB, at most 256 MiB each ([how](architecture.md#memory-of-a-connection)). Near that for long: large requests wait for each other |
+| `churnfs_connections_stalled_total` | counter | | connections closed because they held such memory, or replies that wait, while others needed it, and their client neither sent nor read. Rises: a hostile client, or a very slow link |
 | `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if it still ran or waited. Clients that lose their connections |
 | `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
 | `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |

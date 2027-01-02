@@ -2,19 +2,18 @@
 //! the next owner of the volume, which takes it over in the bucket. The server
 //! does this from item 3.36 on; here the test is the server.
 
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::engine::{
-    ChangeLog, Fs, FsError, Inode, LogPosition, SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO,
+    Fs, FsError, Inode, LogPosition, SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO,
 };
 use churnfs_object::keys::test_id;
 use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{
     LastBeat, LocalLog, LogDir, LogNotify, LogOptions, Outcome, Recovered, Verdict, VolumeId,
 };
-use churnfs_object::{create_volume, open_volume, MemObjectStore};
+use churnfs_object::{create_volume, open_volume, MemObjectStore, VolumeLog};
 
 /// What [`LogNotify`] says, to the one who waits.
 struct Heard(Mutex<Sender<Outcome>>);
@@ -22,29 +21,6 @@ struct Heard(Mutex<Sender<Outcome>>);
 impl LogNotify for Heard {
     fn logged(&self, _: VolumeId, _: u64, what: Outcome) {
         _ = self.0.lock().unwrap().send(what);
-    }
-}
-
-/// Between the engine and the log.
-struct VolumeLog {
-    log: Arc<LocalLog>,
-    volume: VolumeId,
-    epoch: u64,
-    /// The newest change that the bucket has.
-    stored: AtomicU64,
-    last: AtomicU64,
-}
-
-impl ChangeLog for VolumeLog {
-    fn record(&self, seq: u64, head: &[u8], data: &[u8]) {
-        let record = [head, data].concat();
-        let (stored, volume) = (self.stored.load(SeqCst), self.volume);
-        // Refused after a barrier, until the next commit.
-        _ = self.log.append(volume, self.epoch, seq, stored, &record);
-        self.last.store(seq, SeqCst);
-    }
-    fn barrier(&self, seq: u64) {
-        self.last.store(seq, SeqCst);
     }
 }
 
@@ -126,13 +102,7 @@ fn nodes_die(seed: u64) {
     let volume = fs.uuid();
     let mut repeated = 0;
     for epoch in 1..=4 {
-        let hook = Arc::new(VolumeLog {
-            log: log.clone(),
-            volume,
-            epoch,
-            stored: AtomicU64::new(0),
-            last: AtomicU64::new(0),
-        });
+        let hook = VolumeLog::new(log.clone(), volume, epoch);
         fs.set_change_log(hook.clone()).unwrap();
         let mut from = LogPosition {
             seq: 0,
@@ -148,16 +118,15 @@ fn nodes_die(seed: u64) {
             if barrier || rnd(20) == 0 {
                 fs.commit().unwrap();
                 from = LogPosition {
-                    seq: hook.last.load(SeqCst),
+                    seq: fs.last_seq().unwrap(),
                     change: fs.change_counter(),
                 };
-                hook.stored.store(from.seq, SeqCst);
-                log.committed(volume, epoch, from.seq);
+                hook.stored(epoch, from.seq);
             }
         }
         // Those that the bucket does not have are safe on the disk, then the
         // power goes.
-        let last = hook.last.load(SeqCst);
+        let last = fs.last_seq().unwrap();
         if last > from.seq {
             let mut known = log.want(volume, epoch, last);
             while known != Some(Outcome::SafeTo(last)) {
@@ -169,6 +138,7 @@ fn nodes_die(seed: u64) {
         let beat = LastBeat {
             log: log.id(),
             synced: log.synced(),
+            crc: 0,
         };
         drop((fs, hook, log));
         disk.power_cut();

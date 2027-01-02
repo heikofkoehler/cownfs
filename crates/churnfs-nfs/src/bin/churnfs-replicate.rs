@@ -653,7 +653,10 @@ fn main() {
     let mut interval = 60;
     if command == "drive" {
         if let Some(v) = take(&mut args, "--interval") {
-            interval = v.parse().unwrap_or(60);
+            interval = v.parse().unwrap_or_else(|_| {
+                eprintln!("--interval: '{v}' is not a number from 0 up");
+                usage()
+            });
         }
     }
     cli::no_flags(&args, USAGE);

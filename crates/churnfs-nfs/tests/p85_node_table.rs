@@ -628,12 +628,8 @@ fn waiting_controller(stale_after: Duration) -> (Arc<MemObjectStore>, Node, Node
     add_volume(&store, "b");
     drop(open_volume_as(Arc::clone(&bucket), ROOT, test_id("vb"), "n9", 1, None).unwrap());
     let last = SessionObject {
-        node: "n9".into(),
-        session: 1,
-        seq: 1,
-        state: SessionState::Live,
         volumes: vec![test_id("vb").to_string()],
-        by: None,
+        ..SessionObject::new("n9", 1, 1, SessionState::Live)
     };
     let claim = Claim {
         node: "n9".into(),

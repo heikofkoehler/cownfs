@@ -83,8 +83,11 @@ unless a flag sets them, and all work with `--cluster`:
 | WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE. One that only waits for its commit does not count |
 | [Replies that wait](#replies-that-wait), per connection | 64, or 4 MiB | The next request begins once one of them is sent |
 | Replies that wait, in all | 65,536, and 64 MiB | The request keeps its connection while it waits |
-| Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
+| Connections | 20,000, or fewer if the process may not have that many [files or memory maps](../README.md) | The connection is closed at once |
+| [Memory](#memory-of-a-connection) of requests of more than 16 KiB, and again of such replies | 256 MiB, of which an address gets 32 MiB | It waits for its turn. Who holds memory that somebody waits for, and neither sends nor reads 256 KiB in 5 s, loses the connection |
+| Data of READ, READDIR and READLINK in the reply to one COMPOUND | 2 MiB | The operation returns less, and `NFS4ERR_RESOURCE` once nothing is left |
 | Size of one RPC record | 8 MiB | The connection is closed |
+| Size of a credential or verifier | 400 bytes (RFC 5531) | It is dropped without a reply |
 
 All connections and mounts of a host share the limits of its address. A lone
 RENEW is never delayed by them, so that a client over its limit keeps its lease.
@@ -174,6 +177,73 @@ These still wait on the thread of their connection, which takes no other request
 meanwhile: a read or a change that needs the store or the lock of its volume, a
 compound that changes something after a synced WRITE, and requests in an NFSv4.1
 session.
+
+#### Memory of a connection
+
+A connection has a thread, and holds no buffer while it waits for its client. With
+10,000 connections on Linux that had each written and read 1 MiB, each took about 65 KB
+of the process:
+
+| Part | KB |
+|---|---|
+| Stack of the thread. 2 MiB are reserved, which takes no memory | 32 |
+| Session and sending side | 2 |
+| What the allocator keeps, for the thread and for all of them | about 12 |
+| Stack of the thread in the kernel, and the page tables | 16 and 4 |
+
+A READ that has to fetch from the bucket goes deeper: then the stack is 44 KB on average,
+and up to 68. The kernel takes about 18 KB more for the thread and the socket. The
+nightly tests require less than 100 KB of the process. macOS needs 32 KB, without what
+its kernel takes. The [cache of replies](#server-churnfs-nfs) has a limit for the process
+and adds nothing per connection. The buffers of the sockets are empty at rest. In use,
+Linux lets one grow to 6 MB for receiving and 4 MB for sending (`tcp_rmem`, `tcp_wmem`),
+and only `tcp_mem` bounds them, for the whole machine.
+
+On Linux a connection also takes four memory maps: the stack, a small one for signals,
+and a guard page for each. A process may have `vm.max_map_count` of them, and a thread
+that starts when there are none left aborts it. So churnfs-server reads that limit at its
+start, and serves no more connections than fit.
+
+Large requests and replies take memory from two budgets for the whole process
+([budget.rs](../crates/churnfs-nfs/src/server/budget.rs)):
+
+- **A request** asks once 16 KiB of it are here and more can be read, and then for its
+  whole length. So the head of a large request costs nothing but its bytes. The memory
+  goes back when its operations have run, before the reply waits for anything.
+- **A reply** asks before the request runs, for as much as its READs and READDIRs can
+  return, and gives back what it does not need. When nothing is left the request waits,
+  and nothing of it has run. A repeated request of an NFSv4.1 session asks for as much as
+  the first one did, so the first reply fits. One that asks for less than that reply
+  holds is another request, and gets `NFS4ERR_SEQ_FALSE_RETRY`. A long tag counts too,
+  since it goes back to the client. No other reply is large: the owner of a lock, which
+  a refused LOCK returns, has at most 1,024 bytes.
+- **Turns.** Addresses that wait get memory in turns, one request each. Who does not fit
+  into what is left is next, and nobody smaller passes it. An address whose own share is
+  used up waits for its own requests only and stops nobody else. Small requests, such as
+  a RENEW, need none of this. They only wait behind a large one on their own connection.
+- **Clients that do nothing.** Somebody who waits looks once a second for connections
+  that hold memory and whose client has moved less than 256 KiB in 5 s, although the
+  server has nothing to read from it, or could send it nothing. A complete request can
+  also wait for its client, if earlier replies take all the room of the connection: then
+  the client has to read. Those are closed, and the client sends its request again. If
+  nobody waits, a slow client may take its time. Under such pressure a link with less
+  than about 50 KB/s can lose its connection.
+- **Replies that wait** have [limits of their own](#replies-that-wait). When half of what
+  all connections may have is in use, those of clients that do not read are closed in the
+  same way.
+- **No circle.** Who needs both kinds asks for the request first, and nobody holds a lock
+  of a volume while asking. So whoever holds memory waits for its client, for the store,
+  or for memory of a reply.
+
+So the process needs at most: for each connection its 65 to 100 KB, up to 32 KB of a
+request that is small or has just begun, and a small reply; 256 MiB each for large
+requests and replies; 64 MiB each for replies that wait and for the cache; and the heaps
+of the allocator. Reading a request and encoding a reply make a few more copies for a
+moment, while the thread runs, which are not counted.
+
+glibc would keep hundreds of MB of freed memory on a machine with 18 CPUs, and more with
+more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that it is
+about 10 MB for each CPU, and at most about 320 MB.
 
 #### What a reply stands for
 
@@ -881,9 +951,11 @@ objects or only after some time: it runs once, at the start.
   crashed node keeps retrying it and may have to remount through another node.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
-- A planned move hands over opens and locks, but whether a mounted Linux client
-  follows it without an error is not guaranteed yet. A CLOSE or LOCK that is
-  already running when the move starts may be missing from what is handed over.
+- A planned move hands over opens and locks, and a mounted Linux client follows
+  it ([tried](plan-items.md#answers-of-411a) with a fake server). Two volumes of
+  one host that change places can hang that host, and how long the state that
+  was handed over lives is open ([what is left](plan-items.md#what-411a-changes)).
+  A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes

@@ -182,6 +182,16 @@ impl Metrics {
             "churnfs_connections_refused_total {}\n",
             connections.refused()
         ));
+        let name = "churnfs_connections_stalled_total";
+        let help = "Connections closed because they held memory others needed and did nothing";
+        head(&mut out, name, "counter", help);
+        out.push_str(&format!("{name} {}\n", connections.stalled()));
+        let name = "churnfs_request_memory_bytes";
+        let help = "Memory given to requests and replies of more than 16 KiB";
+        head(&mut out, name, "gauge", help);
+        for (kind, n) in ["requests", "replies"].iter().zip(connections.memory()) {
+            out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+        }
         head(
             &mut out,
             "churnfs_throttled_total",

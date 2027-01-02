@@ -89,16 +89,25 @@ impl<'a> Call<'a> {
     }
 }
 
-fn decode_opaque(r: &mut Reader) -> Result<(), RpcError> {
-    let flavor = r.u32()?;
+/// The body of a credential or verifier, which RFC 5531 §8.2 limits. The
+/// server keeps the credential of each call that runs.
+fn auth_body<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], RpcError> {
     let body = r.opaque()?;
-    let _ = (flavor, body);
+    match body.len() {
+        0..=400 => Ok(body),
+        _ => Err(RpcError::BadAuth),
+    }
+}
+
+fn decode_opaque(r: &mut Reader) -> Result<(), RpcError> {
+    let _flavor = r.u32()?;
+    auth_body(r)?;
     Ok(())
 }
 
 fn decode_cred(r: &mut Reader) -> Result<AuthSys, RpcError> {
     let flavor = r.u32()?;
-    let body = r.opaque()?;
+    let body = auth_body(r)?;
     match flavor {
         0 => Ok(AuthSys {
             // AUTH_NONE: the caller is nobody, no groups.
@@ -163,12 +172,21 @@ pub fn encode_reject(xid: u32, accept_stat: u32) -> Vec<u8> {
 /// Largest record accepted, all its fragments together.
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 
+/// So much is read at once, and kept of a record, without asking for memory.
+pub const SMALL: usize = 16 * 1024;
+
 /// Split a byte stream into TCP records (RFC 5531 §5): 4-byte header
 /// with the high bit marking the last fragment.
 #[derive(Default)]
 pub struct RecordReader {
+    /// What was read. Not looked at yet: from `at` on.
     buf: Vec<u8>,
-    partial: Vec<u8>,
+    at: usize,
+    /// The record so far, without its marks.
+    record: Vec<u8>,
+    /// How much of the fragment is missing, and whether it is the last one.
+    /// None: a mark comes next.
+    fragment: Option<(usize, bool)>,
 }
 
 impl RecordReader {
@@ -177,30 +195,84 @@ impl RecordReader {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        self.buf.drain(..self.at);
+        self.at = 0;
         self.buf.extend_from_slice(data);
     }
 
-    /// Take the next complete record, if available.
+    /// Take the next complete record, if available. A mark alone takes no
+    /// memory, whatever it says.
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, RpcError> {
         loop {
-            if self.buf.len() < 4 {
+            let unread = &self.buf[self.at..];
+            let Some((left, last)) = self.fragment else {
+                let Some(mark) = unread.first_chunk::<4>() else {
+                    return Ok(None);
+                };
+                let mark = u32::from_be_bytes(*mark);
+                let len = (mark & 0x7fff_ffff) as usize;
+                if self.record.len() + len > MAX_RECORD {
+                    return Err(RpcError::RecordTooLarge);
+                }
+                self.at += 4;
+                self.fragment = Some((len, mark & 0x8000_0000 != 0));
+                continue;
+            };
+            let n = left.min(unread.len());
+            self.record.extend_from_slice(&unread[..n]);
+            self.at += n;
+            if n < left {
+                self.fragment = Some((left - n, last));
                 return Ok(None);
             }
-            let hdr = u32::from_be_bytes(self.buf[..4].try_into().unwrap());
-            let last = hdr & 0x8000_0000 != 0;
-            let len = (hdr & 0x7fff_ffff) as usize;
-            if self.partial.len() + len > MAX_RECORD {
-                return Err(RpcError::RecordTooLarge);
-            }
-            if self.buf.len() < 4 + len {
-                return Ok(None);
-            }
-            self.partial.extend_from_slice(&self.buf[4..4 + len]);
-            self.buf.drain(..4 + len);
+            self.fragment = None;
             if last {
-                return Ok(Some(std::mem::take(&mut self.partial)));
+                return Ok(Some(std::mem::take(&mut self.record)));
             }
         }
+    }
+
+    /// Much of the record is here and more is to come: that needs memory for
+    /// [`Self::wants`] bytes.
+    pub fn is_large(&self) -> bool {
+        self.record.len() >= SMALL
+    }
+
+    /// What the record takes, as far as its marks say.
+    pub fn wants(&self) -> usize {
+        match self.fragment {
+            Some((left, true)) => self.record.len() + left,
+            _ => MAX_RECORD,
+        }
+    }
+
+    /// Keep nothing but what is not looked at yet, before a long wait.
+    pub fn rest(&mut self) {
+        self.buf = self.buf[self.at..].to_vec();
+        self.at = 0;
+    }
+
+    /// Read once, after [`Self::next_record`] had nothing left. `read` appends
+    /// at most as many bytes as it is told, for which there is room.
+    pub fn fill(
+        &mut self,
+        read: impl FnOnce(&mut Vec<u8>, usize) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        if self.is_large() {
+            // Once for the whole record, so that it is never copied.
+            self.record.reserve_exact(self.wants() - self.record.len());
+            if let Some((left, last)) = self.fragment.filter(|(left, _)| *left > SMALL) {
+                debug_assert_eq!(self.at, self.buf.len());
+                let n = read(&mut self.record, left)?;
+                self.fragment = Some((left - n, last));
+                return Ok(n);
+            }
+        }
+        // With its mark, so that the next read of a large record can go to
+        // its place.
+        let most = SMALL + 4;
+        self.buf.reserve_exact(most);
+        read(&mut self.buf, most)
     }
 }
 
@@ -281,5 +353,129 @@ mod tests {
         }
         rr.feed(&fragment(1, false));
         assert_eq!(rr.next_record(), Err(RpcError::RecordTooLarge));
+    }
+
+    fn rpc_mark(len: usize, last: bool) -> [u8; 4] {
+        (len as u32 | (last as u32) << 31).to_be_bytes()
+    }
+
+    /// Any pieces of a stream give the same records, whether they are fed or
+    /// read.
+    #[test]
+    fn records_in_random_pieces() {
+        let mut state = 7u64;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            (state >> 33) as usize % below
+        };
+        let (mut stream, mut records) = (Vec::new(), Vec::new());
+        for i in 0..300usize {
+            let most = [10, 300, SMALL + 200, 200_000][random(4)];
+            let record: Vec<u8> = (0..random(most)).map(|k| (i * 31 + k) as u8).collect();
+            let mut left = &record[..];
+            while random(3) == 0 {
+                let (part, rest) = left.split_at(random(left.len() + 1));
+                stream.extend_from_slice(&rpc_mark(part.len(), false));
+                stream.extend_from_slice(part);
+                left = rest;
+            }
+            stream.extend_from_slice(&rpc_mark(left.len(), true));
+            stream.extend_from_slice(left);
+            records.push(record);
+        }
+
+        let (mut fed, mut got) = (RecordReader::new(), Vec::new());
+        let mut left = &stream[..];
+        while !left.is_empty() {
+            let (part, rest) = left.split_at(random(70_000).min(left.len()));
+            fed.feed(part);
+            left = rest;
+            while let Some(r) = fed.next_record().unwrap() {
+                got.push(r);
+            }
+        }
+        assert!(got == records, "fed");
+
+        let (mut read, mut got) = (RecordReader::new(), Vec::new());
+        let mut left = &stream[..];
+        while !left.is_empty() {
+            read.rest();
+            let large = read.is_large();
+            let n = [1, 5, 1000, 300_000][random(4)];
+            let n = read.fill(|into, most| {
+                assert!(most > 0 && into.capacity() - into.len() >= most);
+                let (part, rest) = left.split_at(n.min(most).min(left.len()));
+                into.extend_from_slice(part);
+                left = rest;
+                Ok(part.len())
+            });
+            assert!(n.unwrap() > 0);
+            if large {
+                assert!(read.record.capacity() <= MAX_RECORD);
+            } else {
+                assert!(read.buf.capacity() + read.record.capacity() <= 4 * SMALL);
+            }
+            while let Some(r) = read.next_record().unwrap() {
+                got.push(r);
+            }
+        }
+        assert!(got == records, "read");
+        read.rest();
+        assert_eq!((read.buf.capacity(), read.record.capacity()), (0, 0));
+    }
+
+    /// A large record is read to its place at once, and only once its head is
+    /// here.
+    #[test]
+    fn a_mark_takes_no_memory() {
+        let mut rr = RecordReader::new();
+        let give = |rr: &mut RecordReader, bytes: &[u8]| {
+            rr.rest();
+            let most = rr.fill(|into, most| {
+                into.extend_from_slice(bytes);
+                Ok(most)
+            });
+            let record = rr.next_record().unwrap();
+            (most.unwrap(), record)
+        };
+        let mut head = rpc_mark(MAX_RECORD, true).to_vec();
+        head.resize(SMALL + 4, 1);
+        let (most, record) = give(&mut rr, &head);
+        assert_eq!((most, record), (SMALL + 4, None));
+        assert!(rr.is_large() && rr.record.capacity() < 2 * SMALL);
+        assert_eq!(rr.wants(), MAX_RECORD);
+        let (most, record) = give(&mut rr, &vec![1; MAX_RECORD - SMALL]);
+        assert_eq!(most, MAX_RECORD - SMALL);
+        assert_eq!(record.unwrap(), vec![1; MAX_RECORD]);
+        assert!(!rr.is_large());
+
+        // Not the last fragment: nobody knows how long it gets.
+        let mut head = rpc_mark(SMALL, false).to_vec();
+        head.resize(SMALL + 4, 1);
+        give(&mut rr, &head);
+        assert!(rr.is_large());
+        assert_eq!(rr.wants(), MAX_RECORD);
+
+        // Too long: refused before anything of it came.
+        let mut rr = RecordReader::new();
+        rr.feed(&rpc_mark(MAX_RECORD + 1, true));
+        assert_eq!(rr.next_record(), Err(RpcError::RecordTooLarge));
+    }
+
+    #[test]
+    fn a_credential_has_a_limit() {
+        let opaque = |flavor: u32, len: usize| {
+            let mut w = Writer::new();
+            w.u32(flavor);
+            w.opaque(&vec![0; len]);
+            w.into_bytes()
+        };
+        let long = opaque(0, 401);
+        assert!(decode_cred(&mut Reader::new(&opaque(0, 400))).is_ok());
+        let refused = decode_cred(&mut Reader::new(&long)).err();
+        assert_eq!(refused, Some(RpcError::BadAuth));
+        assert_eq!(decode_opaque(&mut Reader::new(&opaque(6, 400))), Ok(()));
+        let refused = decode_opaque(&mut Reader::new(&long));
+        assert_eq!(refused, Err(RpcError::BadAuth));
     }
 }

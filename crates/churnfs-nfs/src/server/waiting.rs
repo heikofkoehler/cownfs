@@ -549,6 +549,7 @@ impl Worker {
             if looked.elapsed() >= SLICE {
                 looked = Instant::now();
                 self.look_at_all();
+                self.unsent.retain(|_, o| !o.close_if_in_the_way());
             }
         }
     }
@@ -556,10 +557,12 @@ impl Worker {
     /// Wait for the bell, for a client that takes more, and for the time to
     /// look again. Sends what the clients take.
     fn sleep(&mut self) {
-        let limit = match (self.owners.is_empty(), self.commits.is_empty()) {
-            (false, _) => OWNER_SLICE.as_millis() as libc::c_int,
-            (true, false) => SLICE.as_millis() as libc::c_int,
-            (true, true) => -1,
+        let limit = if !self.owners.is_empty() {
+            OWNER_SLICE.as_millis() as libc::c_int
+        } else if !self.commits.is_empty() || !self.unsent.is_empty() {
+            SLICE.as_millis() as libc::c_int
+        } else {
+            -1
         };
         let pollfd = |fd, events| libc::pollfd {
             fd,
@@ -672,5 +675,42 @@ impl Entry {
             self.reply.what.record(metrics, Verdict::Close);
         }
         useless
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::STALL;
+    use super::super::outbox::{pair, Room};
+    use super::*;
+
+    /// A client that takes none of its replies keeps them waiting, until
+    /// others need the room.
+    #[test]
+    fn a_client_that_does_not_read_makes_room() {
+        const LEN: usize = 1 << 20;
+        let (_client, stuck) = pair();
+        let (_other, other) = pair();
+        let (settler, all) = (Settler::default(), Arc::new(Room::default()));
+        let desks = settler.desks(&Arc::default(), &Metrics::new()).unwrap();
+        // More than the buffers of a connection take.
+        for _ in 0..16 {
+            let place = stuck.place(&all, LEN).unwrap();
+            desks.send(&stuck, vec![1; LEN].into(), place);
+        }
+        std::thread::sleep(STALL + 2 * SLICE);
+        assert!(stuck.waiting() && !stuck.is_closed());
+        let held: Vec<_> = std::iter::from_fn(|| other.place(&all, LEN)).collect();
+        assert!(held.len() >= 48);
+        let begin = Instant::now();
+        while !stuck.is_closed() || stuck.waiting() {
+            assert!(
+                begin.elapsed() < Duration::from_secs(60),
+                "it is not closed"
+            );
+            std::thread::sleep(OWNER_SLICE);
+        }
+        assert!(!other.is_closed());
+        assert!(other.place(&all, LEN).is_some());
     }
 }

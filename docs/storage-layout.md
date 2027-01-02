@@ -381,21 +381,40 @@ its volumes have to be made anew.
 
 In the table, in the entries of `ctl` and in a session, further fields
 `key=value` at the end of a line are skipped, so a later version can add some.
-They are lost when a program that does not know them writes the next entry.
+They are lost when a program that does not know them writes the next entry. Only who
+breaks a session keeps its fields.
 
 #### Sessions and claims
 
 ```text
 cowses1 <node> <session> <counter> live|stopped|broken vols=<uuid>,... by=<node>:<session>
+        run=<number> beat=<number> lock=<boot>:<device>:<inode>
+        synced=<log>:<segment>:<position>:<checksum> unclean
 conode1 <node> <session>
 ```
 
-The first line is a session, the second a claim. A session number has 16 hex digits
+The first one is a session, in one line, the second a claim. A session number has 16 hex digits
 and is never 0, which stands for tools in a manifest. What the states mean is in
 [architecture.md](architecture.md#who-a-node-is). The counter goes up with every
 beat, so no two versions of a session are equal. Nobody may write a session again
 once it is `stopped` or `broken`. `vols` is only for the controller, which places
 volumes by it. `by` is there if the session is broken, and says who did it.
+
+The other words are about the [local log](#the-local-log) of the node. Each is left out
+if there is nothing to say. No server begins with them yet (3.36b): it only repeats
+`synced` of the session before it, with `unclean`. Whoever breaks a session keeps all but
+`beat`. What they are for is in
+[local-log-design.md](local-log-design.md#4-who-may-replay).
+
+| Word | Content |
+|---|---|
+| `run` | a random number for each process, not 0: 16 hex digits |
+| `beat` | a random number for each beat: 16 hex digits |
+| `lock` | boot ID of the machine (1 to 64 letters, digits and `-`), then device and inode of the lock file, both decimal |
+| `synced` | the last synced frame of the log: log ID (32 hex digits, not 0), number of the segment and position of its end (decimal), and its CRC32C (8 hex digits) |
+| `unclean` | `stopped` does not say that everything is in the bucket |
+
+A word about the log that cannot be read counts as absent.
 
 A reader that does not know the word for the state, or cannot read the object, must
 not take the session for ended. A missing object does mean that it has ended: the
@@ -459,6 +478,12 @@ number (2), a length (4) and its content.
 | 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
 | 17 | freed blocks | version of the section (2) = 1, then two lists of ranges: freed by this commit, and by earlier ones. Each list: the number of ranges, then for each the gap to the end of the range before (of the first, its start) and its length | read-only |
 | 18 | snapshots | what an open must know of them: version of the section (2) = 1, number of the newest one that is not being deleted (8), its boundary (8), 1 if the tree of the [dead lists](#dead-lists) has rows of work, else 0 (1). Number and boundary are 0 if there is none | read-only |
+| 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
+| 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
+
+No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
+and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
+written only when a volume with a mark is taken over, so no volume has one either.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
@@ -596,8 +621,9 @@ little-endian.
 | 11 | 0 |
 | 12–15 | Number of IDs, 1 to 4,096 |
 | 16–23, 24–27 | With byte 10 = 1: where the log ended, segment and position. Otherwise 0 |
-| 28–31 | 0 |
+| 28–31 | Number of IDs in the second list, 0 to 4,096 |
 | 32… | The IDs, 16 bytes each, the present one first. 16 zero bytes stand for earlier ones that are not known |
+| then | The second list: IDs that this log had before, the newest first. No record of theirs is needed |
 | last 4 | CRC32C of everything before |
 
 Bytes 0 to 10 and the checksum at the end stay where they are in every later version, so that

@@ -245,7 +245,9 @@ if machine setpriv --reuid churnfs --regid churnfs --clear-groups \
 fi
 
 begin "the unit: crash, stop, start"
-machine systemctl kill -s KILL churnfs@u1
+# Only the server. By default systemctl then also looks for other processes of the
+# unit, and fails if their group is gone by then.
+machine systemctl kill --kill-whom=main -s KILL churnfs@u1
 until_ok 100 property_is u1 NRestarts 1
 same "the file after a crash" "$(sum machine /mnt/u1/file)" "$unit"
 machine systemctl stop churnfs@u1

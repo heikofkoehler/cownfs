@@ -256,17 +256,21 @@ impl Writer {
     }
 
     /// After a frame that says `oldest` is synced: files below are free, earlier
-    /// log IDs are forgotten if all of their segments are free, and the log
-    /// shrinks or gets a spare file.
+    /// log IDs are past if all of their segments are free, and the log shrinks or
+    /// gets a spare file.
     fn tidy(&mut self, oldest: u64) -> io::Result<()> {
         let needed = self.used.split_off(&oldest);
         self.free.extend(std::mem::replace(&mut self.used, needed));
         let earlier = self.core.state().earlier;
         if earlier > 0 && (oldest > earlier || super::wrong(Wrong::IdFirst)) {
-            let only = Ids {
+            let mut only = Ids {
                 closed: None,
                 ids: vec![self.ids.ids[0]],
+                past: self.ids.past.clone(),
             };
+            // Not what the file says: it may have been damaged, and recovery has
+            // the IDs from the segments then.
+            only.retire(&self.core.state().found_ids);
             match write_ids(&*self.core.disk, &only) {
                 Ok(()) => {
                     self.ids = only;

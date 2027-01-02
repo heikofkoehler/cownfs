@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
-    acquire_volume, acquire_volume_unless, break_session, force_volume, read_session, Break, Free,
+    acquire_volume, acquire_volume_unless, break_session, read_session, Break, FoundSession, Free,
     NodeLease, SessionState,
 };
 use churnfs_object::{
-    create_volume, open_volume, open_volume_as, Bucket, BucketOp, Fault, FaultBucket, GcPolicy,
-    ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, force_volume, open_volume, open_volume_as, Bucket, BucketOp, Fault, FaultBucket,
+    GcPolicy, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::on_each_store;
 use ownership_common::{
@@ -459,10 +459,11 @@ fn breaking_a_session() {
         let net = Arc::new(FaultBucket::new(store.clone()));
         let found = |l: &NodeLease| {
             let found = read_session(store.as_ref(), root, l.node(), l.session()).unwrap();
-            found.unwrap().1
+            found.unwrap()
         };
-        let end = |l: &NodeLease, seen| {
-            break_session(net.as_ref(), root, l.node(), l.session(), seen, ("q", 5))
+        let end = |l: &NodeLease, seen: &FoundSession| {
+            let watched = (seen.0.as_ref(), &seen.1);
+            break_session(net.as_ref(), root, l.node(), l.session(), watched, ("q", 5))
         };
         let lease = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
         let old = found(&lease);
@@ -881,7 +882,7 @@ fn a_volume_is_checked_before_it_is_taken() {
         for _ in 0..20 {
             let e = attempt("w").err().expect("another volume").to_string();
             assert!(e.contains(" is of volume "), "{e}");
-            let forced = force_volume(&store, root, test_id("w"), &q);
+            let forced = force_volume(&store, root, test_id("w"), &q, false);
             assert!(forced.is_err());
         }
         assert_eq!(generations(), before);

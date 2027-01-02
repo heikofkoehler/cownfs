@@ -10,8 +10,9 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 11 are merged, and of wave 12 also 5.16 and V4.2.
-Being built or reviewed: 3.36a, 3.28a, 4.11a and 4.20. The work runs in [lanes](#lanes).
+gate still needs five green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
+3.28a, 3.36a, 4.7, 4.11a and V5.1. Being built or reviewed: 3.36b, 3.37, 3.40 and 4.23. The work runs in
+[lanes](#lanes).
 
 ## The plan at a glance
 
@@ -63,15 +64,15 @@ that change a stored format.
 | 9 | merged | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
-| 12 | merged: 5.16, V4.2; **running**: 3.36a | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | **running**: 3.28a | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools |
+| 12 | merged: 5.16, V4.2, 3.36a; **running**: 3.36b, 4.7 | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
+| 13 | merged: 3.28a, V5.1; **running**: 3.37, 3.40, 4.23 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | open | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
-| 16 | **running**: 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
+| 16 | 4.11a merged | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
 | 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
-| 20 | **running**: 4.20 | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
+| 20 | 4.20 merged | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
 | 22 | open | M5, M6 | 5.22a Scale gate: one volume; 5.22b Scale gate: many volumes and forks; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
 | 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node; V4.13 Fork by mkdir **F** |
@@ -169,7 +170,7 @@ passed both reviews. Its own reviews then look at these places again.
 
 #### The items of each lane
 
-All 65 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
+All 67 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
 NFS side, the next three the storage engine, the last one is packaging and tooling.
 
 - *Needs* says what an item builds on, and so when it can start. Only items that are not merged yet
@@ -223,9 +224,11 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.37 Local log 4 of 5 | 3.36a; merges after 3.36b | M3 |
 | 3.39a Fault tests: tools | – | M3 |
 | 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
+| 3.40 Memory when reading back | – | M3 |
+| 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
 | 3.28a M3 measurement: tools | – | M3 |
-| 3.28b M3 measurement | 3.28a, 3.39b, 4.19 | M3 |
+| 3.28b M3 measurement | 3.28a, 3.39b, 3.40, 4.19 | M3 |
 | 3.38 Local log 5 of 5 | 3.36b, 3.37 | M4 |
 | V2.7 Commit interval | 3.37 | M4 |
 | 4.15 Budgets | 4.19 | M4 |
@@ -309,9 +312,10 @@ parts, a before b.
 | object/local_log/, nfs/local_log.rs | 3.35, 3.36, 3.37, 3.38, V2.9 |
 | server/{commit_loop,waiting}.rs | 4.5, V4.2, 3.37, 4.19, V2.7, V2.9 |
 | nfs/state/, server/ops_open.rs | 4.5, 4.6, 4.7, 4.9, 4.10, 4.8, 6.2, 6.4 |
-| nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
+| nfs/{cluster,slot,ns_exec}.rs | 4.5, 4.23, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
 | server/admin.rs | V3.4, 4.13, 4.21, 4.16, 4.22, V4.7, 6.1 |
-| server/conn.rs | 4.20, 4.21, V4.7 |
+| server/conn.rs | 4.20, 3.40, 4.21, V4.7 |
+| object/segcache.rs | 3.40, 4.15 |
 | server/{mod,exec,ops_names}.rs | 4.5, V4.2, 4.13, V3.7, V4.7, V4.13 |
 | server/readdir.rs | V4.2, 5.8, V4.7 |
 | deploy/, pr.yml | 5.23, 5.16, 3.37 |
@@ -344,9 +348,9 @@ can start when the one before it has passed its reviews:
 - **The files make it longer.** With the order in the table of files the chain to the freeze has 14
   steps, because many items change volume.rs, manifest.rs or cluster.rs. The chain to the gate of M3
   stays at 5.
-- **Up to the freeze the machine limits more than the chain.** There are 65 items in waves 11 to
+- **Up to the freeze the machine limits more than the chain.** There are 67 items in waves 11 to
   23. If all were equally large, four at a time would need at least 17 turns, and three at least
-  22. Up to the gate of M3 both limit alike: 20 items are 5 turns, and the chain has 5 steps. So the
+  22. Up to the gate of M3 too: 22 items are 6 turns, and the chain has 5 steps. So the
   items of the chain always get a place first.
 
 ## Rules
@@ -618,8 +622,8 @@ These are goals to test for, not results.
 | 250,000 open volumes on 10 nodes, 100,000 of them on one; a round under 2 s | simulator, 20 ms per call | no |
 | 25,000 volumes of a dead node, all asked for at once, served in 30 s by 10 survivors; 45 s if the controller dies too. Requests and CPU per volume do not depend on how many the dead node had | simulator, default timings, 20 ms per call, taker not the controller; the ratio at 1,000 and 250,000 without delay | 1,000 volumes on 3 survivors |
 | All 250,000 volumes of a dead node asked for at once: served in 5 minutes, those with a waiting client first, at most 3,500 PUT and LIST per second in the cluster | simulator, 20 ms per call | no |
-| Draining a node with 100,000 open volumes, 1,000 of them busy and 10% with open files: empty in 10 minutes. At most 2 requests on the old owner for a volume without opens, 12 in all with opens; no volume stops for more than 5 s | simulator, 20 ms per call | 1,000 volumes |
-| A host with 10,000 volumes of its own uses 3 nodes and the one it mounted through, also after volumes moved between hosts, and one more after a crash, a drain or a rolling restart. 10,000 hosts on 100 nodes, which mount through addresses spread over all nodes: at most 500 connections per node instead of 10,000 | simulator | 4 nodes, 3 kernel clients with 100 volumes each, 2 home nodes |
+| Draining a node with 100,000 open volumes, 1,000 of them busy and 10% with open files: empty in 10 minutes. At most 2 requests on the old owner for a volume without opens, 12 in all with opens; no volume stops for more than 5 s. *Does not hold for volumes that hosts have mounted: each takes a connection ([proposal](plan-items.md#what-411a-changes))* | simulator, 20 ms per call | 1,000 volumes |
+| A host with 10,000 volumes of its own uses 3 nodes and the one it mounted through, also after volumes moved between hosts, and one more after a crash, a drain or a rolling restart. 10,000 hosts on 100 nodes, which mount through addresses spread over all nodes: at most 500 connections per node instead of 10,000. *Plus one for each volume that moved while it was mounted ([R3](plan-items.md#answers-of-411a))* | simulator | 4 nodes, 3 kernel clients with 100 volumes each, 2 home nodes |
 | Fencing one volume does not interrupt the others | simulator | kill, pause and cut steps |
 | A node that was killed and starts again on its disk within 10 s keeps its volumes: those with records in the log are served 10 s after the start (2,500 of them), and no other node takes one | simulator, 20 ms per call, 250,000 volumes owned | kill and start under load (4.17, 5.21) |
 
@@ -641,7 +645,7 @@ the volumes switched off where there are more than 4,000.
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data or with the mark of the local log (changed in the last minute). 10,000 of them take under 30 s at 80 ms per request (estimate) | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
-| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 85 KB, and up to 2 MB after a large request | 4.4, 4.20 |
+| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 65 KB on Linux after 1 MiB in each direction | 4.4, 4.20 |
 
 In the PR checks: 10,000 volumes on the in-memory store, counted threads, requests
 and bytes, in under a minute. Nightly: 250,000. On RustFS: 10,000 in 4.17, 50,000
@@ -760,10 +764,6 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
-- Some options of the server take a wrong value for no value and use the default without a
-  word: `--quota`, `--grace-period-secs`, `--txg-interval-ms`, `--lease-ttl`, `--stale-ms`,
-  `--stale-margin-ms`, `--heartbeat-ms`, `--gc-delay-secs`, `--max-clients`. A quota with a
-  typing error is no quota.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
   ([e2e/README.md](../e2e/README.md#conformance-runs)).
@@ -845,7 +845,7 @@ AWS run.
 2. Snapshots by block number (5.1-5.3) are correct only if numbers are never reused and a snapshot closes all open segments. A test compares the result with full reachability after random operations.
 3. Volume slots (4.12-4.16). With 250,000 volumes in a process, a crash or a wrong exit takes all of them away until other nodes have opened them. Exiting the process clears all old state today; that safety goes away. Mitigation: exit if a slot cannot be torn down in time, a new verifier and epoch per acquisition, and a default of 1 until the scale test passes.
 4. One lease per node (3.26) covers all its volumes. It rests on the conditional replace of the store: either the owner's beat or the break of its session succeeds, never both. If that fails, two owners can serve reads for a short time. A test runs all orders. A failed beat affects every volume of the node, which can be 250,000. Processes from before and after 3.26 must not run together: stop all, then start ([storage-layout.md](storage-layout.md#sessions-and-claims)).
-5. A moved client that the target already knows under another ID (4.10). How the Linux 4.0 client behaves is not known here. If it fails, such a move uses a grace period instead of handed-over state.
+5. A moved client that the target already knows under another ID (4.10). The Linux 4.0 client uses another name there, and never renews its old ID there, only at the source if it has another volume on it ([R7](plan-items.md#answers-of-411a)). How it takes two IDs with one lease is not known. If it fails, such a move uses a grace period instead of handed-over state.
 6. The trial waits for about twenty format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
 7. Random overwrites on volumes near 10 TiB write 3 to 4 KB of table per changed block, in about 740 to 1,120 small objects per commit of 1,000 blocks, by the model in 3.16. This is accepted, since speed is second.
 8. The controller is the only watcher of all sessions. If it dies together with another node, detection of the second takes up to 15 s longer.
@@ -854,16 +854,17 @@ AWS run.
 11. Closed volumes (V2.1-V2.3) have no owner. A lost answer to the "released" manifest must keep the volume stopped until the result is known, or two nodes serve it.
 12. Density (decision 17). When a node with 250,000 volumes dies, other nodes send about 9 requests for each one that is asked for, 2 million in all, at perhaps $4 (estimate). S3 slows down a bucket whose load rises that fast; RustFS cannot show this. The nodes therefore limit how many volumes they open at once, and those that clients wait for come first. Smaller nodes lose less at a time: the limit per node can be set.
 13. Several items build on today's two threads per volume until 4.19 replaces them. An item that merges before 4.19 must not add a new thread or timer per volume.
-14. Home nodes (decision 18) know a host by its address. Hosts behind NAT, or that share many volumes, need a configured group. It is not known yet whether the Linux client drops a connection that it no longer needs, nor whether it follows a referral for a volume it has mounted (4.11).
+14. Home nodes (decision 18) know a host by its address. Hosts behind NAT, or that share many volumes, need a configured group. The Linux client drops a connection that it no longer needs, and follows a referral for a volume it has mounted, but each volume that moves in this way has a connection of its own ([R2 to R4](plan-items.md#answers-of-411a)). So two targets of the [cluster](#cluster) do not hold for mounted volumes.
 15. The local log (3.33-3.39) is a second way to confirm a change and a second way to recover. A record that replays differently, or a log that is replayed over the work of another owner, damages a volume without an error. What guards against it: one rule for replay, which reads only the manifest; a comparison of every replayed change with its record; kinds without a record wait for the bucket; and the tests of 3.39 before the gate of M3.
 16. With level `local` a takeover by mistake loses confirmed data, where it cost only time before (decision 20). Long pauses of a virtual machine or a laptop are the likely cause. The crash tests count takeovers that nobody wanted, and 6.8 measures them.
 17. Whoever reads only "fsync returned" expects more than `local` gives after a failover. The README, the runbook (5.18) and the output of the command that makes a volume must say it.
-18. Checkpoints and forks with mkdir rest on how the Linux client treats a directory with another fsid, and referrals. That was read in its sources (6.8), not tried. 4.11a tries it before V4.5 is begun; a surprise there changes V4.5, V4.7 and V4.13.
+18. Checkpoints and forks with mkdir rest on how the Linux client treats a directory with another fsid, and referrals. Version 6.8 does what the design needs ([F1 to F9](plan-items.md#answers-of-411a)), against a fake server, on one condition: the handle that mkdir returned always answers with attributes, never MOVED. Otherwise a host gets I/O errors for a fork that it made half a minute before, and a test that uses the fork at once does not show it. Other kernels may not; `e2e/client-questions.sh` asks them. Recursive tools open every fork, and a name from another host unmounts a fork once.
 19. The limits of a tree (V4.15) rest on two manifests: no fork may hold more than its parent has recorded. A mistake in the order breaks the limit without an error, or loses a part of it for good. What guards against it: one order for more and one for less, a simulation that compares the sum after every step, and the check by `churnfs-fsck`.
-20. TLS for NFS is young in the Linux client (K1). A failed handshake is an error for programs, also on a hard mount, and some versions of ktls-utils do not work with certificates of clients. 7.8 lists the pairs that work. All this was read in the sources, not tried; 4.11 tries two points, and a surprise there changes K1.
+20. TLS for NFS is young in the Linux client (K1). A failed handshake is an error for programs, also on a hard mount, and some versions of ktls-utils do not work with certificates of clients. 7.8 lists the pairs that work. With 6.8 a mount and a referral keep TLS and certificate. But a handshake that the server ends can hang a mounted host until `umount -f` ([T3](plan-items.md#answers-of-411a)), so K1 and K7 must refuse a host in the answer, never in the handshake. A connection that breaks at that moment stays a risk.
 21. WireGuard is the way out for clients without TLS, but has no failover until a test in K8 shows one. Such clients mount again after a crash.
 22. Rights (K3) are inherited through several manifests, and a node keeps what it has read. A mistake in the order of reading and withdrawing leaves an old right in force without an error. What guards against it: a record that is entered before the read, reads that are repeated, a node that stops serving when it cannot follow, and tests that hold an opening at each step (K3, K7).
 23. In an `open` cluster a list protects only its own tree. Somebody who registers hosts and sets lists may think that all is closed. The server says so at each start, `report` shows what is still open, and the runbook leads to `closed` (K7). Between K3 and K8 parts are missing: the notes of K3 say which, and the commands say it too.
+24. Two mounted volumes of one host that change places between two nodes can hang the host, and new mounts of these nodes with it ([R6](plan-items.md#answers-of-411a)); so can a circle over three nodes (seen on 7.0). For two nodes `umount -f` ends it on Linux 6.8; on 7.0 it does not, and probably only a restart of the host does. Drains, 4.22 and the takeover of an address (6.5) could cause it. A rule is [proposed](plan-items.md#what-411a-changes); after a crash it cannot always be kept. Decide it before 4.22 is built, and test it in 6.7.
 
 ### Process risks
 
@@ -877,7 +878,7 @@ AWS run.
 
 - Survey figures were spot-checked in the code, not measured. Its prices and latencies are assumptions.
 - Whether RustFS supports versioning as needed. The write-once audit of 3.28 needs it, or the request log instead.
-- How the Linux client treats a plain stat of a junction, and nested referrals; 4.11a, V2.5 and V5.5 check it.
+- How the Linux client treats churnfs itself where 4.11a used a fake server: junctions (V2.5), nested namespace volumes (V5.5), moves and crashes (6.7).
 
 Checked since then:
 

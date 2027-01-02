@@ -145,7 +145,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
     let img = std::env::temp_dir().join(format!("churnfs-it-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
+    let mut fs = format_image(&img, blocks);
     fs.commit().expect("commit fresh image");
     let uuid = fs.uuid();
     drop(fs);
@@ -156,15 +156,27 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
 /// closes its image can keep that image locked for a moment: the new process
 /// holds a copy of the open file until it runs the program. So wait a little.
 pub fn open_image(img: &std::path::Path) -> Fs {
+    when_unlocked(|| Fs::open(img)).expect("open test image")
+}
+
+/// Format an image, with the same patience: an image before it at the same path
+/// can have left its lock for a moment.
+pub fn format_image(img: &std::path::Path, blocks: u64) -> Fs {
+    when_unlocked(|| Fs::format(img, blocks)).expect("format test image")
+}
+
+fn when_unlocked(
+    mut open: impl FnMut() -> Result<Fs, churnfs_core::engine::FsError>,
+) -> Result<Fs, churnfs_core::engine::FsError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        match Fs::open(img) {
+        match open() {
             Err(churnfs_core::engine::FsError::Locked(_))
                 if std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            fs => return fs.expect("open test image"),
+            fs => return fs,
         }
     }
 }
@@ -1129,14 +1141,19 @@ impl NfsClient {
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set read timeout");
-        Ok(NfsClient {
+        Ok(Self::over(stream))
+    }
+
+    /// Go on with a connection on which no reply is under way.
+    pub fn over(stream: TcpStream) -> Self {
+        NfsClient {
             stream,
             rr: RecordReader::new(),
             xid: NEXT_XID.fetch_add(1 << 16, Ordering::Relaxed),
             cred: Some((0, 0, vec![])),
             changes: Vec::new(),
             verifier: [0; 8],
-        })
+        }
     }
 
     /// Send the following calls as this user (the default is root).

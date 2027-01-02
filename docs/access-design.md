@@ -57,7 +57,8 @@ table has a new number. If a registered key no longer leads to the same host, th
 closed.
 
 **An unknown key is let in, without a host.** A refused handshake is an error for programs on
-Linux, also on a hard mount, and is not tried again. An answer `ACCESS` heals as soon as the
+Linux, also on a hard mount, and sometimes hangs the client for good
+([T3](plan-items.md#answers-of-411a)). An answer `ACCESS` heals as soon as the
 key is registered. The log names the fingerprint, so that the operator can register it.
 
 **A new key:** register the second fingerprint, replace the files on the host, remove the
@@ -323,7 +324,8 @@ detached.** To shut a host out everywhere, remove it from the table.
 
 | What happens | What clients see |
 |---|---|
-| tlshd of the host does not run, or the handshake is cut off | Programs get "Permission denied", also on a hard mount. A node that dies during a handshake can cause this on older kernels |
+| tlshd of the host does not run | `mount` says "No such process" |
+| The handshake is cut off or refused | Programs get an error, often "Permission denied", also on a hard mount. Rarely they hang until `umount -f` ([T2, T3](plan-items.md#answers-of-411a)). A node that dies during a handshake can cause this on older kernels |
 | The version of ktls-utils does not send the certificate | The host is unknown. [Item 7.8](plan-items.md#78-client-kernel-matrix-s) lists the good versions |
 | A name in a referral is not in the server's certificate | No connection to that node. The server compares its certificate with `cluster/members` and warns |
 | A build without rights in the cluster | It refuses a volume if it, or a volume in its lineage, has a list, and everything once the cluster is `closed` |
@@ -370,11 +372,14 @@ The tests are with the items.
 
 ## 14. What is known, and from where
 
-**Read in the sources; nothing was tried with a real client yet:**
+**Tried** with Linux 6.8 and ktls-utils 1.0.0 against a fake server: a 4.0 mount with `mtls`, a
+referral that keeps TLS and certificate, failed handshakes, and the answer `ACCESS`
+([T1 to T3](plan-items.md#answers-of-411a)).
+
+**Read in the sources:**
 
 - Linux 6.4, 6.5, 6.8, 6.12, 6.15 to 6.19 and the newest: `xprtsec` exists from 6.5 on.
-  Referrals and forks take over TLS (`nfs4_create_referral_server`). Errors of a handshake are
-  not tried again. Which connection two mounts share (`nfs4_match_client`). Port 2049 after a
+  Which connection two mounts share (`nfs4_match_client`). Port 2049 after a
   referral.
 - [ktls-utils](https://github.com/oracle/ktls-utils) 0.9, 0.11 and the newest: key and
   certificate are read anew for each handshake. 1.2.0 broke `mtls` for one user (issue 108).
@@ -389,4 +394,4 @@ The tests are with the items.
 user IDs (`idmap`). Red Hat supports this from 9.6 on. A version 0.11 of RHEL 9.7 is said not
 to send the certificate. FIPS mode has no ChaCha20.
 
-4.11 and 7.8 try what the design rests on.
+7.8 tries the rest, with the versions that distributions have.

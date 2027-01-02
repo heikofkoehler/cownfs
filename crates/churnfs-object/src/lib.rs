@@ -41,10 +41,13 @@ pub mod keys;
 pub mod liveness;
 pub mod local_log;
 pub mod manifest;
+#[cfg(test)]
+mod mark_model;
 pub mod mem;
 pub mod metered;
 pub mod names;
 pub mod namespace;
+pub mod node_log;
 #[cfg(test)]
 mod numbers_model;
 pub mod pins;
@@ -69,10 +72,11 @@ pub use keys::{ClusterKeys, VolumeId, VolumeKeys};
 pub use liveness::{
     acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
 };
-pub use manifest::{CommitError, Manifest, ManifestLog};
+pub use manifest::{CommitError, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use metered::{MeteredBucket, StoreStats};
 pub use names::VolumeRef;
+pub use node_log::{NodeLog, VolumeLog};
 pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
