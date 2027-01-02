@@ -2041,6 +2041,7 @@ mod tests {
                 added: vec![AddedSegment { segno: 5, held: 20 }],
                 freed: vec![3 * 512 - 2..3 * 512 + 10, 5 * 512 + 1..5 * 512 + 3],
             },
+            seq: None,
         };
         (m, c)
     }
@@ -2292,6 +2293,7 @@ mod tests {
                 meta: meta.clone(),
                 totals: space.totals(),
                 delta: space.take_delta(meta.generation),
+                seq: None,
             };
             sink.commit(&c).unwrap();
             v.wait_gc();
@@ -2369,6 +2371,7 @@ mod tests {
             meta,
             totals,
             delta,
+            seq: None,
         };
         let packs = [
             compacted(8, 0, &[(112, at)]),

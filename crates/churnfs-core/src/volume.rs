@@ -173,6 +173,10 @@ pub struct VolumeCommit {
     pub totals: SpaceTotals,
     /// Since the commit before.
     pub delta: SpaceDelta,
+    /// The number of the last change in it, by the log that the engine gives
+    /// its changes to ([`crate::engine::Fs::set_change_log`]). None: it had none
+    /// when this was staged.
+    pub seq: Option<u64>,
 }
 
 /// Why an object-volume commit failed.

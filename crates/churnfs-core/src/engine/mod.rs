@@ -31,6 +31,9 @@ mod dirs;
 mod files;
 #[cfg(test)]
 mod full_disk;
+mod record;
+#[cfg(test)]
+mod replay_model;
 #[cfg(test)]
 mod snapshot_model;
 mod snapshots;
@@ -38,6 +41,7 @@ mod snapshots;
 pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
+pub use record::{ChangeLog, LogPosition, Op, Record};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
@@ -607,6 +611,11 @@ impl BlockCodec for SnapRecord {
 }
 
 fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = tests::CLOCK.get() {
+        tests::CLOCK.set(Some(now + 1));
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -757,6 +766,12 @@ pub struct Fs {
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
+    /// The time of the change in progress, or 0. See [`Fs::now`].
+    op_time: u64,
+    /// Object volume: where the changes go (see [`Fs::set_change_log`]).
+    log: Option<Box<record::LogState>>,
+    /// See [`Fs::begin_replay`].
+    replaying: Option<Box<record::Replaying>>,
     /// `change_count` when the newest commit was staged, or at the open.
     /// Written with the inflight lock held. See [`Fs::ticket_for_state`].
     staged_changes: std::sync::atomic::AtomicU64,
@@ -796,7 +811,7 @@ pub type OnFailed = Arc<dyn Fn(&str) + Send + Sync>;
 pub const XATTR_FILE: &[u8] = b".xattrs";
 
 /// Optional setattr fields.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetAttrs {
     pub mode: Option<u32>,
     pub uid: Option<u32>,
@@ -1044,6 +1059,9 @@ impl Fs {
             snaps_change,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
+            op_time: 0,
+            log: None,
+            replaying: None,
             staged_changes: std::sync::atomic::AtomicU64::new(0),
             counted: None,
             failed: None,
@@ -1593,8 +1611,12 @@ impl Fs {
 
     /// Current time in seconds, never below a timestamp this volume has
     /// already issued (design: "timestamps never decrease across
-    /// owners"). Advances the high-water mark.
+    /// owners"). Advances the high-water mark. A change has one time: that of
+    /// its start, or of its record.
     fn now(&self) -> u64 {
+        if self.op_time != 0 {
+            return self.op_time;
+        }
         let clock = now_secs();
         let prev = self
             .ts_hwm
@@ -1764,7 +1786,7 @@ impl Fs {
     /// of space must still be able to change the trees, to clean up. A change
     /// that has counted its blocks may take them.
     fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
-        if self.counted.is_none() {
+        if self.counted.is_none() && self.replaying.is_none() {
             let free = self.free_block_count();
             if free <= SHORT && free <= self.tree_reserve()? {
                 return Err(FsError::NoSpace);
@@ -1788,7 +1810,7 @@ impl Fs {
     /// number from there on may be given out. At the limit this asks for a
     /// commit, after which there are more.
     fn next_inode_number(&self) -> Result<u64, FsError> {
-        if self.next_inode >= self.inode_limit {
+        if self.next_inode >= self.inode_limit && self.replaying.is_none() {
             self.mark_txg_dirty();
             return Err(FsError::Later("file numbers"));
         }
@@ -1864,7 +1886,7 @@ impl Fs {
     /// a bug, and [`Fs::change`] treats it like a storage error. A step of a
     /// change that was counted as a whole passes.
     fn check_space(&mut self, change: Change) -> Result<(), FsError> {
-        if self.counted.is_some() {
+        if self.counted.is_some() || self.replaying.is_some() {
             return Ok(());
         }
         let data = match change {
@@ -1961,6 +1983,12 @@ impl Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the next look at the clock sees, in this thread. Each look
+        /// moves it by a second.
+        pub(super) static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
 
     pub(super) fn test_fs(blocks: u64) -> (Fs, std::path::PathBuf) {
         // A counter, not only the clock: macOS clocks tick in

@@ -205,6 +205,8 @@ pub struct BumpSpace {
     delta: Collecting,
     /// What was taken last, and the generation it was taken for.
     in_flight: Option<(u64, SpaceDelta)>,
+    /// See [`Self::set_unlimited`].
+    unlimited: bool,
 }
 
 /// Compares the totals, not how they came about.
@@ -227,6 +229,7 @@ impl BumpSpace {
             in_use: 0,
             delta: Collecting::default(),
             in_flight: None,
+            unlimited: false,
         }
     }
 
@@ -249,7 +252,13 @@ impl BumpSpace {
     }
 
     pub fn alloc(&mut self) -> Option<u64> {
-        (self.in_use < self.logical_size).then(|| self.alloc_beyond())
+        (self.unlimited || self.in_use < self.logical_size).then(|| self.alloc_beyond())
+    }
+
+    /// Let every allocation be like [`Self::alloc_beyond`], or not any more:
+    /// for changes that found their space before, and are only repeated.
+    pub fn set_unlimited(&mut self, unlimited: bool) {
+        self.unlimited = unlimited;
     }
 
     /// [`Self::alloc`], also in a full volume: for what must be written down

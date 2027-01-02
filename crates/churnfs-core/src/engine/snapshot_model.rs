@@ -339,8 +339,10 @@ impl Model {
 
     fn snapshot(&mut self) -> u64 {
         let space = self.fs.volume_space().unwrap();
-        let info = counted(&self.fs, space.next_block().next_multiple_of(SEGMENT));
+        let mut info = counted(&self.fs, space.next_block().next_multiple_of(SEGMENT));
         let id = self.fs.snapshot_create(b"s").unwrap();
+        // A change begins with a look at the clock.
+        info.time_high_water = self.fs.timestamp_high_water();
         let files = self.now.files.clone();
         let copy = Copy { files, info };
         self.now.snaps.insert(id, copy);

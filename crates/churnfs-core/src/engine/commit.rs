@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::record::{Logged, Op};
 use super::{now_secs, CommitParts, DeadKey, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
@@ -224,6 +225,7 @@ impl Fs {
             },
             totals,
             delta,
+            seq: self.log_seq(),
         })
     }
 
@@ -616,6 +618,9 @@ impl Fs {
         if self.foreign_flags.load(SeqCst) {
             return Err(FsError::ReadOnly);
         }
+        if self.replaying.is_some() {
+            return Err(FsError::Invalid("a replay has not ended".into()));
+        }
         Ok(())
     }
 
@@ -632,21 +637,36 @@ impl Fs {
     ///
     /// A commit staged before the change is good. If its write has begun it
     /// may complete and be finished; if not, it is not written any more.
+    ///
+    /// For a log of changes this one is a barrier. One that can be repeated
+    /// goes through [`Self::change_op`].
     pub(super) fn change<R>(
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         self.check_writable()?;
         self.check_change_values()?;
-        self.run_change(op)
+        self.run_change(Logged::Barrier, |_| 0, op)
     }
 
-    /// The same for a change that issues no change value. The caller has
-    /// called [`Self::check_writable`].
+    /// The same for a change that a log can repeat. Returns the number of the
+    /// new inode, or 0.
+    pub(super) fn change_op(&mut self, op: Op) -> Result<u64, FsError> {
+        self.check_writable()?;
+        self.check_change_values()?;
+        self.run_change(Logged::Record(&op), |ino| *ino, |fs| fs.apply(&op))
+    }
+
+    /// The core of both, without the checks. `ino` says which inode was made,
+    /// for the record.
     pub(super) fn run_change<R>(
         &mut self,
+        what: Logged,
+        ino: impl FnOnce(&R) -> u64,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
+        self.log_others();
+        self.op_time = self.now();
         let before = self.change_count();
         let r = patiently(|| op(self));
         let counted = self.counted.take();
@@ -674,6 +694,10 @@ impl Fs {
                 }
             }
         }
+        if self.failed.is_none() {
+            self.log_change(what, r.as_ref().ok().map(ino));
+        }
+        self.op_time = 0;
         r
     }
 
@@ -710,12 +734,16 @@ impl Fs {
 
     /// Changes made in memory so far. Only useful to compare.
     pub(super) fn change_count(&self) -> u64 {
+        self.changes_but_dead() + self.of_dead(|arena| arena.changes())
+    }
+
+    /// The same without the tree of the dead lists, which a stage changes too.
+    pub(super) fn changes_but_dead(&self) -> u64 {
         self.changes
             + self.inodes.store_handle().changes()
             + self.dirs.store_handle().changes()
             + self.extents.store_handle().changes()
             + self.snaps.store_handle().changes()
-            + self.of_dead(|arena| arena.changes())
     }
 
     pub(super) fn fail(&mut self, reason: String) {
