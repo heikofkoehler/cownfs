@@ -135,7 +135,9 @@ CHURNFS_MEASURE_SECS=2 cargo test --release -p churnfs-nfs --test p96_durable_na
 
 *Make*: OPEN with CREATE and CLOSE. *Tar*: also 4 KiB of data with a COMMIT, and a
 SETATTR, so three commits for each file. The bucket is in memory and each request to it
-takes the time in the first column. *Off* is `--metadata-sync off`.
+takes the time in the first column. *Off* is `--metadata-sync off`, which a server now
+takes for image files only. A bucket was measured at the level `s3`. `local` is not
+measured yet ([3.39](plan-items.md)).
 
 | Store | Clients | Make: files/s (off) | Tar: files/s (off) | Make: commits/s | Make: requests/s |
 |---|---|---|---|---|---|

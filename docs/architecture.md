@@ -152,7 +152,8 @@ before it wait, and many writes of one connection share a commit.
 
 A reply waits
 
-- for a commit, if it stands for something [durable](#what-a-reply-stands-for);
+- for a commit or for the [log of the node](#replies-from-the-log), if it stands for
+  something [durable](#what-a-reply-stands-for);
 - until the node knows that it still has the volume, if the request changed
   something (see [ownership](#when-the-store-does-not-answer)).
 
@@ -168,7 +169,7 @@ one commit; if it fails, the first of them has the error. Any other change begin
 the one before it is durable.
 
 Up to 4 threads for the whole process, the *settler*, keep these replies, each thread
-those of its share of the connections. A commit wakes them, and they never wait for a
+those of its share of the connections. A commit or the log wakes them, and they never wait for a
 client: what one does not take is sent when it reads on
 ([outbox.rs](../crates/churnfs-nfs/src/server/outbox.rs)). Before a reply is sent, it is
 remembered for a repeated request. A waiting reply takes about 4 KiB and its results.
@@ -254,7 +255,16 @@ about 10 MB for each CPU, and at most about 320 MB.
 | WRITE with `UNSTABLE` | The data is in memory, until a COMMIT |
 | Anything else | Nothing about durability |
 
-With `--metadata-sync off` the first row waits for nothing, and a crash takes back what
+*Durable* depends on the **level** of the server, for a volume in a bucket:
+
+| `--durability` | The change is | The server crashes and is back on its disk before another node has the volume | Another node takes the volume over |
+|---|---|---|---|
+| `local`, the default | in the [log](#replies-from-the-log) on the disk of the server, or in the bucket | Nothing is lost | What is not in the bucket yet is lost: normally the last second or less, never more than the last 10 or so. The volume goes back to one earlier state, in which nothing is missing in between |
+| `s3` | in the bucket | Nothing is lost | Nothing is lost |
+
+The level is one for the whole process. To change it, stop the server cleanly and start
+it with the other value. For an image file, durable means in the image. There
+`--metadata-sync off` makes the first row wait for nothing, and a crash takes back what
 was answered since the last commit.
 
 What the first row means for clients:
@@ -264,7 +274,7 @@ What the first row means for clients:
   and a crash can take back what they showed. Waiting there would cost every reader a
   commit next to a busy writer.
 - **What a client builds on that is safe.** A commit has everything that came before
-  it in its volume. So once a client has the reply to a change of its own, or to a
+  it in its volume, and so has the log. So once a client has the reply to a change of its own, or to a
   COMMIT, all that it saw in that volume before is durable too. Between two volumes
   there is no such order.
 - **Nobody is held up**: no lock of the volume, a file or an open is held while a
@@ -284,10 +294,54 @@ a commit, and waits for it, whenever the volume has changes that are not durable
 those of other clients to other files. That commit has all unsynced data of the volume,
 up to 256 MiB by default. So `echo >> log` can be slow next to a client that writes a lot.
 
-The price is time. A client that makes one change after the other waits for a commit
-each time, but all clients share the commits
+The price is time. A client that makes one change after the other waits for a sync of the
+log each time, or at `s3` for a commit, but all clients share them
 ([numbers](benchmark.md#files-made-with-durable-replies)). NFSv4.0 has each user of a
 client send OPENs one after the other, so one user's parallel programs do not share.
+
+#### Replies from the log
+
+At the level `local` the server keeps one log for all its volumes, in `--log-dir`
+([how it is written](local-log-design.md#3-one-log-per-node)). Every change goes into it.
+A reply that waits for a commit waits for the log too, and whichever has the change first
+confirms it. One thread writes the log, and one sync serves all clients of all volumes
+that wait. A volume that nobody waits for costs nothing here.
+
+The log confirms a change only if all of this holds
+([slot.rs](../crates/churnfs-nfs/src/slot.rs), [waiting.rs](../crates/churnfs-nfs/src/server/waiting.rs)):
+
+- The log has every change of the volume up to this one, or the bucket has what is missing.
+- Every manifest that may be the newest has the [mark](local-log-design.md#4-who-may-replay)
+  of this log. Without it the next start would not look into the log.
+- The oldest change of the volume that is not in the bucket is younger than 10 s. That
+  limits what a takeover can lose.
+- The server has not begun the last commit of its stop.
+- The node still has the volume. This is asked after the sync, right before the reply is
+  sent, also for what the log confirmed in the middle of a compound.
+
+Otherwise the reply waits for a commit, as at `s3`. So these wait for the bucket at
+`local` too:
+
+- the first change after a rest, because its commit has to set the mark;
+- setxattr and removexattr, a snapshot, the start of its deletion, a write that ran out of
+  space halfway, and everything after them until the next commit;
+- a planned move and a clean stop.
+
+**A waiting client does not start a commit if the log will answer it.** Commits then
+follow the interval (`--txg-interval-ms`), many changes at a time. If the log needs longer
+than 1 s, or refuses, the client asks for a commit as well.
+
+| What happens | Replies |
+|---|---|
+| The bucket does not answer | The log goes on until the oldest change is 10 s old, or the node cannot confirm any more that it has the volume. Then they wait, as [at `s3`](#when-the-store-does-not-answer) |
+| The log is full, because the bucket does not take what is in it | They wait for commits. Each commit makes room, and then the log confirms again |
+| A sync is slow, or the disk hangs | After 1 s they ask for a commit, and take what comes first |
+| A write or sync of the log fails | The log confirms nothing more until the next start of the server: what a disk has after a failed sync is not known. The server goes on at `s3`, and says so on [`/healthz`](metrics.md#replies-and-the-local-log) |
+| There is no usable directory at the start | The same, and the line `durability:` at the start says why |
+
+**A volume at rest has no mark.** After a minute without a change the thread of the volume
+makes one commit without it. The same happens before a planned move, at a clean stop, and
+when the log fails. So the next owner knows that nothing is lost.
 
 ### Storage backends
 
@@ -300,7 +354,8 @@ space is allocated, and what makes a commit durable.
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
 
-A commit begins as soon as a client [waits for one](#what-a-reply-stands-for). It lets
+A commit begins as soon as a client [waits for one](#what-a-reply-stands-for), but not if
+the [log](#replies-from-the-log) will answer that client. It lets
 others join for an eighth of the time that the last commit took, at least 1 ms and at
 most 10 ms, and two commits begin at least 10 ms apart. If nobody has joined after 1 ms,
 it begins at once: one client alone would only wait longer. After a commit that failed
@@ -570,7 +625,7 @@ deleted blocks come back only with the commits after the outage.
 | Request | During an outage |
 |---|---|
 | Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
-| WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
+| WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s. The [log](#replies-from-the-log) can confirm it before that, for 10 s at most |
 | Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume. The reply waits like that of a COMMIT |
 
 This holds for requests that begin in the first 10 s or so. After that the server cannot
@@ -647,12 +702,16 @@ On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
    needs that long;
 3. stops confirming changes, except those that are durable already: it closes the
    connections of the replies that still wait;
-4. makes the last commit, for which it has another 30 s;
-5. ends its [session](#who-a-node-is) with `stopped`, so that the next owner need
+4. makes the last commit, for which it has another 30 s. Its manifest says that no
+   [log](#replies-from-the-log) has more, also if nothing else has changed;
+5. ends the log, which may take 5 s if the disk hangs. Nothing is lost by that: all is in
+   the bucket;
+6. ends its [session](#who-a-node-is) with `stopped`, so that the next owner need
    not wait, and exits with status 0.
 
 So every change that a client was told of is in the last commit. If that commit
-fails, the server logs that what was not committed is lost and exits with status 1,
+fails, the server logs that what was not committed is lost, or at the level `local` that
+it is in the log and comes back with the next start, and exits with status 1,
 without ending its session: a taker then waits as after a crash. A listener that
 broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
@@ -851,7 +910,7 @@ logs an error again only if it is another one.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit, so at the level `local` [the last moments are lost](#what-a-reply-stands-for): about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
@@ -949,7 +1008,7 @@ The accepted design changes this:
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
-| When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
+| When fsync returns | When the change is in the log on the server's own disk, or for all volumes of the server when it is in the bucket | The same, as a setting of each volume |
 | Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
 | Access | Every host that `--export` lets in may use every volume of the node, and is believed who its users are | One key per host, over TLS. Rights per volume, which its forks inherit, and a range of user IDs for each host |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
@@ -975,7 +1034,7 @@ that maps directories to servers. Nothing moves by itself there. See
   millions of volumes, constant-time snapshots and branches. Creating and deleting
   snapshots is built, most of the rest is not
 - [local-log-design.md](local-log-design.md): the design for replies from
-  a log on the server's disk. The file is built, nothing uses it yet
+  a log on the server's disk, with the reasons
 - [access-design.md](access-design.md): the design for a key per host and rights
   per volume, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed

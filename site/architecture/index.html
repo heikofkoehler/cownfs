@@ -241,7 +241,7 @@
 <div class="bx gold step d2" style="left:1156px;top:0;width:508px;height:190px"><h3>3. Manifest 42</h3><p class="mono">PUT manifest/…42<br>If-None-Match: *</p></div>
 <table style="position:absolute;left:0;top:240px">
 <tr><th style="width:420px">Answer from the store</th><th style="width:560px">What it means</th><th>What the owner does</th></tr>
-<tr><td>Created</td><td>The commit is durable</td><td>Answers the waiting clients</td></tr>
+<tr><td>Created</td><td>The commit is durable</td><td>Answers the clients that still wait</td></tr>
 <tr><td>Exists already</td><td>Another node owns the volume now</td><td>Stops serving: it is fenced</td></tr>
 <tr><td>No answer</td><td>It may or may not have arrived</td><td>Sends the identical manifest again</td></tr>
 </table>
@@ -249,7 +249,7 @@
 </div>
 </section>
 </div></div>
-<figcaption class="notes"><a class="number" href="#manifest" aria-label="Link to slide 9">9</a><p class="note">The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</p></figcaption>
+<figcaption class="notes"><a class="number" href="#manifest" aria-label="Link to slide 9">9</a><p class="note">The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. At the level local most clients do not wait for this: the log on the disk of the server has answered them already. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</p></figcaption>
 </figure>
 <figure class="item" id="gc">
 <div class="frame" tabindex="0" role="group" aria-label="Slide 10 of 15"><div class="slide">
@@ -328,12 +328,12 @@
 <tr><th style="width:420px"></th><th style="width:600px">Planned move</th><th>Owner crashes</th></tr>
 <tr><td><b>Wait</b></td><td>None, beyond the move itself</td><td>At most about 30 s</td></tr>
 <tr><td><b>Opens and locks</b></td><td>Kept</td><td>Lost, then reclaimed by the clients</td></tr>
-<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept that were confirmed as stored</td></tr>
+<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept at <span class="mono">s3</span>. At <span class="mono">local</span> the last seconds are lost</td></tr>
 </table>
 </div>
 </section>
 </div></div>
-<figcaption class="notes"><a class="number" href="#handoff" aria-label="Link to slide 13">13</a><p class="note">A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</p></figcaption>
+<figcaption class="notes"><a class="number" href="#handoff" aria-label="Link to slide 13">13</a><p class="note">A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. At the level local, which is the default, fsync returns once a change is on the disk of the server. If that server comes back with its disk before another node has the volume, nothing is lost. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</p></figcaption>
 </figure>
 <figure class="item" id="controller">
 <div class="frame" tabindex="0" role="group" aria-label="Slide 14 of 15"><div class="slide">

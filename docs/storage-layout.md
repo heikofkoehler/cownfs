@@ -460,9 +460,9 @@ number (2), a length (4) and its content.
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 
-No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
-and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
-written only when a volume with a mark is taken over, so no volume has one either.
+Only a server at the level `local` sets a mark (section 19), and only in a volume that was
+changed in the last minute or so. Section 20 is written when a volume with a mark is taken
+over.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
@@ -578,8 +578,8 @@ each level of its tree.
 
 ## The local log
 
-Files in a directory of the node, not in the bucket. No server writes them yet (3.36
-and 3.37). How the log works is in
+Files in a directory of the node (`--log-dir`), not in the bucket. A server writes them at
+the level `local`. How the log works is in
 [local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
 little-endian.
 

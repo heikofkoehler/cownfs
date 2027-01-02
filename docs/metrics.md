@@ -76,8 +76,29 @@ away. Image files and read replicas have none.
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
 | `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
 | `churnfs_volume_serving` | gauge | 1 while requests are answered, 0 while clients are told to wait |
+| `churnfs_volume_unsaved_seconds`, `churnfs_volume_unsaved_bytes` | gauge | age of the oldest change that is in the local log and not in the bucket, and the size of all of them: what a takeover by another node would lose now. 0 if there is none. From 10 s on the log confirms nothing more |
 | `churnfs_gc_runs_total` | counter | housekeeping passes |
 | `churnfs_gc_errors_total` | counter | failed steps, by `step`: `orphans`, `trim`, `pins`, `compact`, `delete` (one for each round of up to 8,000 objects, also if many of them fail). Each is tried again, and printed at most once a minute |
+
+## Replies and the local log
+
+What confirmed the changes of clients, and the [log](architecture.md#replies-from-the-log)
+that does it at the level `local`. The numbers of the log are missing if there is none.
+
+| Name | Type | Labels | For |
+|---|---|---|---|
+| `churnfs_log_in_use` | gauge | | 1 if the log may confirm changes, else 0: then everything waits for the bucket. 0 at the level `local`: look at `/status` for the reason |
+| `churnfs_replies_confirmed_total` | counter | `by` | replies to changes of volumes in a bucket, confirmed by the `log` or by the `bucket`. At `local` many by the bucket mean: volumes that are changed once a minute or less, or a log that is slow or full |
+| `churnfs_log_refused_total` | counter | `why` | times the log could not confirm what a client waited for. `gap`: a change before it is not in the log, normal after setxattr and snapshots. `full`: the bucket does not take what is in the log. `given_up`: the disk failed. `old_epoch`, `too_large`: never in normal use |
+| `churnfs_log_syncs_total`, `churnfs_log_sync_seconds_total` | counter | | syncs of the log, and their time with the write before each. Their quotient is the time of one sync, and the least that a client waits |
+| `churnfs_log_changes_total` | counter | | changes written to the log. Divided by the syncs: how many share one |
+| `churnfs_log_sync_running_seconds` | gauge | | how long the sync that runs now has taken. Above 1 for long: the disk hangs |
+| `churnfs_log_bytes` | gauge | `kind` | `disk`: size of the files. `waiting`: changes that are in memory only |
+| `churnfs_log_segments` | gauge | | files of 64 MiB that hold something the bucket does not have yet. Near `--log-size`: soon the log refuses |
+
+`GET /status` has the level and the reason in one line, `churnfs_durability`. `GET /healthz`
+always answers 200 and `ok`, since the server serves correctly. It has a second line if the
+level is `local` and the log is not in use, except with `--log-dir none`.
 
 ## Server
 
@@ -105,7 +126,7 @@ away. Image files and read replicas have none.
 
 Labels never hold a key, a client, a node or the text of an error, so the number
 of series is bounded: at most 648 for `churnfs_s3_calls_total` (about 40 in
-practice), 234 for the histogram and 21 per volume.
+practice), 234 for the histogram and 23 per volume.
 
 ## Formulas
 
@@ -152,6 +173,8 @@ creates a file, and snapshots made by the scheduler are not in it:
 5. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
    limit is too low, or a client does too much. For `limit="uncommitted"` look
    at the store.
-6. `churnfs_missing_object_reads_total` rises at all: an object of a volume is
+6. `churnfs_log_in_use` is 0 on a server that should run at the level `local`: it is slower
+   than it has to be, and its disk may be broken.
+7. `churnfs_missing_object_reads_total` rises at all: an object of a volume is
    lost. `churnfs-fsck` lists all that are missing, but only the first one if that is a
    page of the segment table.

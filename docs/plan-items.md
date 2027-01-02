@@ -307,7 +307,7 @@ Left open:
 - NFSv4.1 sessions still wait on the thread of their connection.
 - After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
 
-*Local log*: what this item builds is the level `s3`, and the way to wait that `local` uses too. 3.37 lets the same ticket be settled by the log. So a reply asks only "is this ticket settled?" and never looks at a commit itself. `--metadata-sync off` goes away for volumes in a bucket with 3.37; do not build on it.
+*Local log*: what this item builds is the level `s3`, and the way to wait that `local` uses too. 3.37 lets the same ticket be settled by the log. So a reply asks only "is this ticket settled?" and never looks at a commit itself. `--metadata-sync off` is for image files only since 3.37.
 
 ### 3.28 M3 measurement on RustFS (S)
 
@@ -469,22 +469,31 @@ The list of volumes in the session stays until 4.16. Tests: C of the log design.
 
 ### 3.37 Local log (4 of 5): replies from the log, `local` is the default (M)
 
+*Merged.*
+
 From here on a small file costs syncs of the local disk instead of requests to the bucket.
 
-server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36a; merges after 3.36b, and its tests that start again on the same disk need that part. After 5.16, which makes the image and the example.
+nfs/local_log.rs, server/{commit_loop,waiting}.rs, slot.rs, txg.rs, the binary. How it works is in [architecture.md](architecture.md#replies-from-the-log), the options are in the [README](../README.md#what-fsync-promises), the numbers in [metrics.md](metrics.md#replies-and-the-local-log).
 
-- `--durability local|s3` for the process, `local` by default; per volume with 5.20 and V2.9. `--log-dir` (`none` for no log), `--log-size`, `--log-dir-may-vanish`. Without a directory that lasts the server runs at `s3` and says so.
-- A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
-- **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
-- The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
-- A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
-- The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
-- **Update every node to a build with 3.36a before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
-- Server image: it starts the server with `--log-dir none`, so at `s3`, unless it is given a directory (decision 24). The example passes `--log-dir` with its named volume. Test both. Two servers must not share a directory: the second finds the lock held and refuses to start.
-- Metrics: age and bytes of what is not in the bucket, time of a sync, changes per sync, replies confirmed by log and by bucket, and why the log was not used.
-- The README says in its first section on durability what a takeover loses, in the words of the log design. The slide of the handoff says for a crash: all kept at `s3`, the last seconds lost at `local`.
+As built, for those who go on here:
 
-Tests: D of the log design; p75 and the e2e ledger at both levels. All present tests that kill a node and let another one take over run at `s3` and say so.
+- A `Ticket` is settled by the txg or by `logged(seq)` of the same `TxgCoord`. `Fate::Logged` is not `Fate::Durable`: `Unsettled::verdict` skips the question for the owner only for what is in the bucket. `Session::ask_owner` keeps that question for a compound that goes on after a reply of the log.
+- `seq` and the ticket are read under the same lock (`Fs::logged_state`, `Fs::quiet_ticket_for_state`). A quiet ticket marks the txg as used and wakes nobody. `TxgCoord::ask` makes it a loud one later. The models are T4.15 to T4.17 in core/tests/t4_loom.rs.
+- `LocalReplies` is the only `LogNotify`. It has an entry for a volume only while somebody waits. `use_log` is called in one place, `open_log` of the binary: whoever calls it promises that the next start replays the log. `LocalReplies::default` is the level `s3`, so a test without more words runs at `s3`.
+- The thread of the volume looks at its mark when it looks for work: after a minute without a change, or once the log has given up, it commits without the mark.
+- Tests: nfs/tests/p99_log_replies.rs on a disk in memory that can hang, fail or be full (tests/common/log_disk.rs).
+
+**Until 3.36b is in, `open_log` gives the server no log**, and it says `durability: s3, because this build cannot repeat a log at the next start`. What 3.36b puts there: `LogDir::lock` and its session with this log, `LocalReplies` as `notify`, then `use_log`. A directory that another process has, or a log of another version with records, ends the start with status 1. With any other problem the server runs at `s3`, and `no_log` has the reason.
+
+Limits, and who takes them over:
+
+- V2.7: commits follow the interval of 100 ms, so a busy volume still makes up to ten a second.
+- 4.19: the thread of the volume clears the mark and sees that the log has failed. The queue has to do both, the minute after the last change and at once.
+- 4.21: a stop commits all volumes at the same time. A volume that is not done within 30 s keeps its mark, and its next owner reports a loss that was none. Also the two series per volume in the metrics.
+- 3.38: one volume whose uploads fail holds its records, until the log is full for all.
+- 5.20, V2.9: the level is one for the process.
+- A process that is paused for more than 5 s between the last look at its lease and the write to the socket can confirm a change that the new owner never saw. Accepted.
+- Nobody limits the log to a tenth of the disk, as the design says; only `--log-size` counts.
 
 ### 3.38 Local log (5 of 5): many volumes (M)
 
@@ -1075,7 +1084,7 @@ deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the
 
 As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
 
-- 3.37: the directories are there and empty: `StateDirectory=churnfs/%i` in the unit, which is the default path of `--log-dir`, and one named volume for each server in the example. `--log-dir none` belongs behind `churnfs-server` in the `ENTRYPOINT`. But the server takes the **first** value of an option that is given twice (`position` in churnfs-server.rs), so a directory given later would be ignored: let the last one win, and test it. deploy_files.rs adds up the three limits of today: add every new step of a stop to that sum (the commit that clears the mark, the last sync of the log).
+- 3.37 (done): the log of a server is in `StateDirectory=churnfs/%i` of the unit, which is the default path of `--log-dir`, and in one named volume for each server in the example. The `ENTRYPOINT` ends with `--log-dir none`; of this option alone the last value counts (`last_wins` of `Options::parse`), and any other one given twice is an error. deploy_files.rs adds up the limits of a stop, now with 5 s for the log: add every new step there.
 - 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
 - 3.38: `churnfs-log` gets into the image by itself.
 - 4.14, 4.21: status 4 ends a node with all its volumes, and the unit keeps it down. Docker restarts it, since it cannot tell codes apart. Change the unit and the table in deploy/README.md together with the code. The new order of a stop in 4.21 belongs in the sum of deploy_files.rs as well.
@@ -1098,7 +1107,7 @@ As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes
 
 With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
 
-*Local log*: these are tests of `s3`, and 3.37 makes them say so. `Ledger` keeps only the last confirmed write of each block and accepts nothing older. 3.39 adds the history of states and the level.
+*Local log*: these are tests of `s3`, and say so. `Ledger` keeps only the last confirmed write of each block and accepts nothing older. 3.39 adds the history of states and the level.
 
 ### 5.18 Versioning runbook; fsck names lost objects (S)
 

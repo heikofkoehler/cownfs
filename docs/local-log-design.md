@@ -3,9 +3,10 @@
 Date: 2027-01-01. Status: the owner decided the promise on the same day
 ([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
-**Built, but not used by the server yet:** the file (3.34: section 3 without the `tail-…`
-files), and records and replay in the engine (3.35: section 2).
-Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
+**Built:** the file (3.34: section 3 without the `tail-…` files), records and replay in the
+engine (3.35: section 2), the mark and the loss (3.36a), and the replies (3.37: [how they
+work](architecture.md#replies-from-the-log)).
+Items 3.36b, 3.38, 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
 [plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
 day. Figures marked *est.* are estimates.
 
@@ -460,8 +461,8 @@ is answered. If that commit fails, the volume goes on waiting for the bucket. To
 the manifest with the setting and the mark is stored first, and only then does the log
 confirm replies. So a crash at any point finds a manifest that says what was promised.
 
-**`--metadata-sync off`** (3.27) goes away for volumes in a bucket: a third, weaker promise
-that no setting names. It stays for image files.
+**`--metadata-sync off`** (3.27) is refused for volumes in a bucket: it would be a third,
+weaker promise that no setting names. It stays for image files.
 
 ## 7. Image files
 

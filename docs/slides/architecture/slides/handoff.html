@@ -11,8 +11,8 @@
 <tr><th style="width:420px"></th><th style="width:600px">Planned move</th><th>Owner crashes</th></tr>
 <tr><td><b>Wait</b></td><td>None, beyond the move itself</td><td>At most about 30 s</td></tr>
 <tr><td><b>Opens and locks</b></td><td>Kept</td><td>Lost, then reclaimed by the clients</td></tr>
-<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept that were confirmed as stored</td></tr>
+<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept at <span class="mono">s3</span>. At <span class="mono">local</span> the last seconds are lost</td></tr>
 </table>
 </div>
-<aside>A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</aside>
+<aside>A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. At the level local, which is the default, fsync returns once a change is on the disk of the server. If that server comes back with its disk before another node has the volume, nothing is lost. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</aside>
 </section>
