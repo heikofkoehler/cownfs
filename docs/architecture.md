@@ -130,7 +130,7 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
-| is a state ID that this node does not know, from a client that it does know: on this connection it registered, renewed its lease, or named a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
+| is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
 earlier one and they stay valid. After a move that holds for the volume that

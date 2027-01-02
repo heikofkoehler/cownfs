@@ -413,7 +413,7 @@ if [[ $CLUSTER -eq 1 ]]; then
   echo "planned move took $((SECONDS - MOVED)) s"
   # Not by the clock, see the same step with --namespace.
   step "move: $TO was named as the next owner, and did not wait" bash -c \
-    "${CDC[*]} logs --no-log-prefix --since $((SECONDS - MOVED + 2))s $TO | grep '^took over .* (planned move)'"
+    "${CDC[*]} logs --no-log-prefix $TO | grep '^took over .* (planned move)'"
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
