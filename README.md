@@ -4,12 +4,12 @@
 
 <h1 align="center">ChurnFS</h1>
 
-<p align="center"><strong>Millions of volumes, one namespace.</strong></p>
+<p align="center"><strong>Branch your filesystem like you branch your code</strong><br>
+Your data stays in your S3 bucket. Mount it with the NFS client you already have.</p>
 
 ChurnFS is being built to hold millions of NFS volumes, and one day billions, in
 a single directory tree, and to snapshot or branch any of them in under a
-second. The data sits in an S3 bucket, and you mount it with the NFS client you
-already have.
+second.
 
 Give everything its own volume: one per user, per project, per build. Each is a
 complete copy-on-write filesystem with its own snapshots, commits and owner, in
