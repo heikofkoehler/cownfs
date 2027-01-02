@@ -125,7 +125,7 @@ docker run -d --name churnfs --network host --restart unless-stopped \
 
 | Signal | What happens |
 |---|---|
-| SIGTERM, SIGINT | A [clean stop](../docs/architecture.md#stopping-a-server). It may take up to 81 s if the store and the disk hang, so give it 90 s, as the unit and the example do. A server that does not serve yet, because it waits for its volume, ends at once. Nothing was confirmed then, but the next process with its node ID may wait 15 s |
+| SIGTERM, SIGINT | A [clean stop](../docs/architecture.md#stopping-a-server). It may take up to 89 s if the store and the disk hang, so give it 90 s, as the unit and the example do. A server that does not serve yet, because it waits for its volume, ends at once. Nothing was confirmed then, but the next process with its node ID may wait 15 s |
 | SIGKILL, SIGHUP, SIGQUIT | A crash. Nothing that was confirmed is lost if this server is back on its disk before another has the volume. Without a log it waits 15 s. Otherwise it depends on the [level](#what-is-on-the-servers-disk) |
 
 | Status | Meaning | The unit | Docker |

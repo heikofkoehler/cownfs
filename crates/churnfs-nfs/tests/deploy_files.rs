@@ -26,10 +26,12 @@ fn a_supervisor_waits_longer_than_a_stop_can_take() {
     let img = std::env::temp_dir().join(format!("deploy-files-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let shared = Shared::new(churnfs_core::engine::Fs::format(&img, 4096).expect("format"));
-    // The round that runs, and three tries of the last beat: at most two
-    // calls each.
-    let call = LivenessPolicy::default().limits().call_timeout.unwrap();
-    let stop = shared.drain_limit + shared.last_commit_limit + CLOSE_LIMIT + 8 * call;
+    // The round that runs, the volume at which the last pass over the log ends, and
+    // three tries of the last beat: at most two calls each.
+    let policy = LivenessPolicy::default();
+    let call = policy.limits().call_timeout.unwrap();
+    let log = policy.last_pass() + CLOSE_LIMIT;
+    let stop = shared.drain_limit + shared.last_commit_limit + log + 10 * call;
     drop(shared);
     let _ = std::fs::remove_file(&img);
 

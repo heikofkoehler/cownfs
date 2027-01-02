@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{FsError, Record};
 
-use super::{hex_id, io_err, no_longer, Failed, Free, NodeLease, Waiter};
+use super::{hex_id, io_err, no_longer, Failed, Free, LivenessPolicy, NodeLease, Waiter};
 use crate::gc::now_secs;
 use crate::keys::{VolumeId, VolumeKeys};
 use crate::local_log::{Found, LocalLog};
@@ -93,10 +93,18 @@ struct Known {
     needed: HashSet<VolumeId>,
 }
 
-/// The longest time for the last pass, at the stop. By then there are no beats, so it
-/// is also never longer than a third of the time after which others may break the
-/// session.
+/// The longest time for the last pass: [`LivenessPolicy::last_pass`].
 const LAST_PASS: Duration = Duration::from_secs(5);
+
+impl LivenessPolicy {
+    /// How long [`NodeLease::stop_clean`] judges the records that are left, and the
+    /// volume that it is at when that is over. By then there are no beats, so it is
+    /// also never longer than a third of the time after which others may break the
+    /// session.
+    pub fn last_pass(&self) -> Duration {
+        LAST_PASS.min(self.stale_after / 3)
+    }
+}
 
 /// One pass over the records from before the start.
 struct Pass {
@@ -438,12 +446,11 @@ impl NodeLease {
     /// The last pass, when the process stops. It reads through the bucket of the beats:
     /// with a store that does not answer, no request there takes long.
     pub(super) fn judge_last_records(&self) {
-        let most = LAST_PASS.min(self.policy.stale_after / 3);
         self.judge_all(&Pass {
             now: now_secs(),
             passed: Duration::ZERO,
             bucket: Arc::clone(&self.bucket),
-            end: Some(Instant::now() + most),
+            end: Some(Instant::now() + self.policy.last_pass()),
         });
     }
 
