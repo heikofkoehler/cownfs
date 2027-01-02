@@ -125,6 +125,24 @@ fn cluster_needs_a_node_id() {
     assert!(err.contains("error: --cluster needs --node-id\n"), "{err}");
 }
 
+/// Exit 2, as for every wrong call: a supervisor does not repeat it.
+#[test]
+fn a_start_without_a_volume_is_a_wrong_call() {
+    let cases: [&[&str]; 4] = [
+        &[],
+        &["--node-id", "n1"],
+        &["--cluster", "--node-id", "n1"],
+        &["--read-only"],
+    ];
+    for args in cases {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        let named = err.contains("error: no image or volume given\n");
+        assert_eq!(named, !args.is_empty(), "{args:?}: {err}");
+    }
+}
+
 #[test]
 fn a_node_id_that_does_not_resolve_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))

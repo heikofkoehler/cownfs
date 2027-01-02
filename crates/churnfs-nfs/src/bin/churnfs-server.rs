@@ -64,7 +64,7 @@ fn main() {
     cli::help(&args[1..], USAGE);
     if args.len() < 2 {
         eprintln!("{USAGE}");
-        std::process::exit(1);
+        std::process::exit(2);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
     let ds_addr = args
@@ -372,6 +372,9 @@ fn main() {
     // Other nodes send clients to the address the id resolves to.
     if bad_flags.is_empty() && cluster && node_id.is_none() {
         bad_flags.push("--cluster needs --node-id".into());
+    }
+    if bad_flags.is_empty() && positional.is_empty() {
+        bad_flags.push("no image or volume given".into());
     }
     if !bad_flags.is_empty() {
         for e in &bad_flags {
