@@ -42,6 +42,7 @@ pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
 pub use record::{ChangeLog, LogPosition, Op, Record};
+pub use snapshots::{check_snapshot_name, Made, MadeBy, SnapEntry, SnapInfo, SnapOrigin};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
