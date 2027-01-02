@@ -199,16 +199,11 @@ impl Session {
         } = space;
         let fs_uuid = self.slot().uuid();
         let block_size: u64 = 4096;
-        let mounted_on = if ino == ROOT_INO && self.shared.cluster.is_some() {
-            junction_fileid(&fs_uuid)
-        } else {
-            ino
-        };
         FileAttrs {
             ftype,
             size: inode.size,
             fileid: ino,
-            mounted_on,
+            mounted_on: ino,
             mode: inode.mode,
             nlink: inode.nlink,
             fsid_major: u64::from_be_bytes(fs_uuid[..8].try_into().unwrap()),
@@ -268,6 +263,9 @@ impl Session {
         };
         let fh_bytes = self.fh_attr_bytes(&fh, &inode);
         let mut fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        if fh == Fh::Live(ROOT_INO) && self.shared.cluster.is_some() {
+            fa.mounted_on = junction_fileid(&self.slot().uuid());
+        }
         if mask.wants(FATTR4_FS_LOCATIONS) && fa.fs_locations.is_none() {
             fa.fs_locations = self.own_place();
         }

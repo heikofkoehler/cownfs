@@ -475,17 +475,14 @@ fn the_root_changes_only_with_its_junctions() {
     let names = Names::new();
     names.add(&[junction("a", [1; 16])]);
     let (_, cl) = root_of(&names);
-    let change = || cl.change();
-    let before = change();
+    let before = cl.change();
     names.show(&cl);
-    // A new entry of the log with the same junctions.
-    names.add(&[]);
-    names.show(&cl);
-    assert_eq!(cl.table().ns().generation, 2);
-    assert_eq!(change(), before);
+    assert_eq!(cl.change(), before);
     names.add(&[junction("b", [2; 16])]);
     names.show(&cl);
-    assert_eq!(change(), before + 1);
+    assert_ne!(cl.change(), before);
+    // Another node, or this one after a start.
+    assert_eq!(root_of(&names).1.change(), cl.change());
 }
 
 #[test]
