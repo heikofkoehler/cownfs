@@ -127,7 +127,10 @@ impl Session {
         // cookie 0 starts at the beginning; otherwise resume after the
         // entry whose cookie matches.
         let start = cookie.saturating_sub(2) as usize;
-        let max = maxcount.min(1024 * 1024);
+        let max = match self.room_for(maxcount.min(1024 * 1024) as usize) {
+            Ok(n) => n as u32,
+            Err(st) => return OpResult::err(OP_READDIR, st),
+        };
         let mut w = Writer::new();
         w.u64(0); // cookieverf (we don't change directories mid-read)
         let mut bytes_used: u32 = 16; // cookieverf + eof flag estimate
@@ -192,6 +195,7 @@ impl Session {
         };
         w.u32(0); // no more entries
         w.bool(eof);
+        self.take_room(w.bytes().len());
         OpResult::ok(OP_READDIR, w.into_bytes())
     }
 }

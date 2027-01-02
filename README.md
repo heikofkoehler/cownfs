@@ -401,9 +401,12 @@ churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.
 # Limits: 500 requests (COMPOUNDs) and 200 written MiB per second for each client
 # address, 100 written MiB per second and 8 writers for each file. 0 means no
 # limit and is the default. A client over a limit is told to try again later.
-# At most 4096 connections are served unless --max-connections says otherwise.
+# At most 20000 connections are served unless --max-connections says otherwise.
 # Each needs an open file, and 256 more are kept for the store: the server raises
-# its limit (ulimit -n) as far as it may, and serves fewer if that is not enough
+# its limit (ulimit -n) as far as it may, and serves fewer with a warning if that is
+# not enough (ulimit -Hn, LimitNOFILE in systemd). Each also needs a thread: see the
+# limit of processes of the container, TasksMax in systemd, and vm.max_map_count (two
+# for each thread; 65530 is enough for 20000). Without a thread a connection is closed
 churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
     --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
     /data/churn.img 0.0.0.0:2049

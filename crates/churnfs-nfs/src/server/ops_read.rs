@@ -11,8 +11,8 @@ use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
     AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, LAYOUT4_NFSV4_1_FILES,
     NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION, NFS4ERR_INVAL, NFS4ERR_ISDIR,
-    NFS4ERR_NOTSUPP, NFS4ERR_ROFS, OP_ACCESS, OP_GETATTR, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_READ,
-    OP_READLINK,
+    NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, OP_ACCESS, OP_GETATTR, OP_LAYOUTGET,
+    OP_LAYOUTRETURN, OP_READ, OP_READLINK,
 };
 use crate::perm;
 use crate::xdr::Writer;
@@ -280,7 +280,11 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        let count = count.min(1024 * 1024) as usize;
+        // Less than was asked for is right: `eof` says whether more is there.
+        let count = match self.room_for(count.min(1024 * 1024) as usize) {
+            Ok(n) => n,
+            Err(st) => return OpResult::err(OP_READ, st),
+        };
         let ahead = Cell::new(None);
         let read = self.look(|fs| match Self::inode_of(fs, fh)?.ftype {
             FTYPE_FILE => self.read_file(fs, fh, offset, count, &ahead),
@@ -291,6 +295,7 @@ impl Session {
             Ok(r) => r,
             Err(st) => return OpResult::err(OP_READ, st),
         };
+        self.take_room(data.len());
         let eof = offset.saturating_add(data.len() as u64) >= size;
         let mut w = Writer::new();
         w.bool(eof);
@@ -305,6 +310,7 @@ impl Session {
             let read = self.look(|fs| {
                 let inode = Self::inode_of(fs, fh)?;
                 match inode.ftype {
+                    FTYPE_SYMLINK if inode.size > self.room.get() as u64 => Err(NFS4ERR_RESOURCE),
                     FTYPE_SYMLINK => self.read_file(fs, fh, 0, inode.size as usize, &ahead),
                     _ => Err(NFS4ERR_INVAL),
                 }
@@ -313,6 +319,7 @@ impl Session {
         });
         match target {
             Ok((target, _)) => {
+                self.take_room(target.len());
                 let mut w = Writer::new();
                 w.opaque(&target);
                 OpResult::ok(OP_READLINK, w.into_bytes())

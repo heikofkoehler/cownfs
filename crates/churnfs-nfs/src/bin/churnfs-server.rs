@@ -55,11 +55,12 @@ const LIMIT_FLAGS: &[&str] = &[
 ];
 
 const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
-limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
+limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
 --metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
 --segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
 
 fn main() {
+    server::limit_heaps();
     let args: Vec<String> = env::args().collect();
     cli::help(&args[1..], USAGE);
     if args.len() < 2 {
@@ -1025,7 +1026,8 @@ impl Limits {
         (self.max_connections < wanted).then(|| {
             format!(
                 "warning: at most {} connections instead of {wanted}: this process may open only \
-                 {files} files (see ulimit -n, or LimitNOFILE in systemd)",
+                 {files} files, and it has raised its limit as far as it may (see ulimit -Hn, or \
+                 LimitNOFILE in systemd)",
                 self.max_connections
             )
         })
@@ -1325,7 +1327,7 @@ mod tests {
         assert_eq!(
             parse("churnfs-server img").unwrap(),
             "limits: client-ops/s off, client-MiB/s off, file-MiB/s off, \
-             writers per file off, connections 4096"
+             writers per file off, connections 20000"
         );
         assert_eq!(
             parse(
@@ -1343,18 +1345,27 @@ mod tests {
         let fit = |wanted: usize, files: u64| {
             let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
             let mut l = parse_limits(&args).unwrap();
-            let warned = l.fit(files).is_some();
-            (l.max_connections, warned)
+            let warning = l.fit(files);
+            if let Some(w) = &warning {
+                let begin = format!(
+                    "warning: at most {} connections instead of {wanted}: this process may open \
+                     only {files} files, and it has raised its limit as far as it may",
+                    l.max_connections
+                );
+                assert!(w.starts_with(&begin), "{w}");
+            }
+            (l.max_connections, warning.is_some())
         };
-        assert_eq!(fit(4096, 1 << 20), (4096, false));
-        assert_eq!(fit(4096, 4096 + 256), (4096, false));
-        assert_eq!(fit(4096, 1024), (768, true));
-        assert_eq!(fit(4096, 256), (128, true));
+        assert_eq!(fit(20_000, 1 << 20), (20_000, false));
+        assert_eq!(fit(20_000, 20_256), (20_000, false));
+        assert_eq!(fit(20_000, 20_255), (19_999, true));
+        assert_eq!(fit(20_000, 1024), (768, true));
+        assert_eq!(fit(20_000, 256), (128, true));
         assert_eq!(fit(100, 1024), (100, false));
         // No limit was asked for: what there is room for.
         assert_eq!(fit(0, 1024), (768, false));
         // 0 would mean no limit.
-        assert_eq!(fit(4096, 0), (1, true));
+        assert_eq!(fit(20_000, 0), (1, true));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Connections: listeners, admission by export rule, and around each COMPOUND
 //! the RPC framing and the duplicate request cache.
 
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::FsError;
 use churnfs_core::health::Pauses;
 
-use super::outbox::{Outbox, Room};
+use super::budget::{Budget, Permit, Side};
+use super::outbox::{Outbox, Room, MAX_REPLY};
 use super::waiting::Reply;
 use super::{ServerError, Session, Shared};
 use crate::drc::{Claimed, Follow};
@@ -22,7 +23,7 @@ use crate::nfs4::{
     NFS4ERR_RESOURCE, NFS4_OK,
 };
 use crate::perm::Cred;
-use crate::rpc::{self, Call, RecordReader, RpcError};
+use crate::rpc::{self, Call, RecordReader, RpcError, SMALL};
 use crate::slot::VolumeSlot;
 
 /// Whether a repeated `c` must get the first reply again. Not if it changes
@@ -59,7 +60,28 @@ pub(super) fn only_reads(op: &Op) -> bool {
 }
 
 /// Default of [`Shared::max_connections`].
-pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 20_000;
+
+/// Keep the memory that glibc holds back small, for the whole process. Call
+/// this first in `main`.
+///
+/// It keeps freed memory in up to 8 heaps for each CPU, several MB in each
+/// once large requests went through: hundreds of MB with 18 CPUs. Now it is
+/// about 10 MB in each of at most 32. The thresholds are needed too. Without
+/// them glibc takes them from the largest block that was ever freed, and can
+/// shrink and grow a heap again for each request.
+pub fn limit_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // SAFETY: these calls only set numbers of the allocator.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, cpus.clamp(4, 32) as libc::c_int);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 8 << 20);
+        }
+    }
+}
 
 /// Open files kept back for the store, the admin port and local files.
 const RESERVED_FILES: u64 = 256;
@@ -106,6 +128,9 @@ pub struct ConnStats {
     refused: AtomicU64,
     /// The replies that wait, of all connections.
     waiting: Arc<Room>,
+    /// The memory of large requests, and of large replies that do not wait.
+    requests: Arc<Budget>,
+    replies: Arc<Budget>,
     /// See [`Self::drain`].
     draining: AtomicBool,
     /// [`Self::drain`] shuts down the first end. Every connection that waits
@@ -119,6 +144,8 @@ impl Default for ConnStats {
             active: AtomicUsize::new(0),
             refused: AtomicU64::new(0),
             waiting: Arc::default(),
+            requests: Arc::default(),
+            replies: Arc::default(),
             draining: AtomicBool::new(false),
             wake: UnixStream::pair().expect("two descriptors"),
         }
@@ -141,6 +168,17 @@ impl ConnStats {
     /// a client that does not take them.
     pub fn waiting(&self) -> usize {
         self.waiting.replies()
+    }
+
+    /// Memory given to large requests, and to large replies.
+    pub fn memory(&self) -> [usize; 2] {
+        [self.requests.used(), self.replies.used()]
+    }
+
+    /// Connections closed because they held memory that others waited for,
+    /// and their clients neither sent nor read.
+    pub fn stalled(&self) -> u64 {
+        self.requests.stalled() + self.replies.stalled() + self.waiting.stalled()
     }
 
     /// Count one more connection, unless there are `max` (0: no limit).
@@ -201,7 +239,7 @@ impl Drop for ConnPlace {
 
 /// Lets one line a minute into the log.
 #[derive(Default)]
-struct LogRate {
+pub(super) struct LogRate {
     last: Option<Instant>,
     /// Events since the last line.
     since: u64,
@@ -209,7 +247,7 @@ struct LogRate {
 
 impl LogRate {
     /// Count an event. Some(events since the last line): log one now.
-    fn event(&mut self, now: Instant) -> Option<u64> {
+    pub(super) fn event(&mut self, now: Instant) -> Option<u64> {
         self.since += 1;
         if self
             .last
@@ -246,6 +284,19 @@ impl Drop for Closing {
     }
 }
 
+/// Read once from `stream`, to the end of `into`, which has room for `most`
+/// bytes.
+fn read_some(stream: &TcpStream, into: &mut Vec<u8>, most: usize) -> io::Result<usize> {
+    let room = into.spare_capacity_mut();
+    let (to, most) = (room.as_mut_ptr(), most.min(room.len()));
+    // SAFETY: `to` has room for `most` bytes, and the call only writes there.
+    let n = unsafe { libc::recv(stream.as_raw_fd(), to.cast(), most, 0) };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: the call has written the next `n` bytes.
+    unsafe { into.set_len(into.len() + n) };
+    Ok(n)
+}
+
 /// Serve one TCP connection to completion (client close or fatal error).
 fn serve_connection(
     stream: TcpStream,
@@ -266,13 +317,19 @@ fn serve_connection(
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, client_ip, export);
     session.peer = Some(fd);
-    let mut buf = [0u8; 64 * 1024];
+    let connections = &shared.connections;
+    // Nobody needs what this connection waits for.
+    let gone = || connections.draining() || peer_gone(fd) || outbox.is_closed();
+    // The memory of a large request that is not complete.
+    let mut held: Option<Permit> = None;
     let finish = || {
         outbox.wait_empty(shared.drain_limit, || peer_gone(fd));
         hang_up(&stream);
     };
     loop {
-        match shared.connections.wait(&stream, idle_limit) {
+        // Nothing large stays while the client does nothing.
+        rr.rest();
+        match connections.wait(&stream, idle_limit) {
             Ok(true) => {}
             Ok(false) => {
                 finish();
@@ -282,7 +339,21 @@ fn serve_connection(
             Err(e) if e.kind() == ErrorKind::TimedOut && outbox.waiting() => continue,
             Err(e) => return Err(e.into()),
         }
-        let n = match (&*stream).read(&mut buf) {
+        if rr.is_large() && held.is_none() {
+            // First this, so that no memory is held meanwhile.
+            if !outbox.wait_for_room(|| peer_gone(fd)) {
+                return Ok(());
+            }
+            let wants = rr.wants();
+            held = (connections.requests).acquire(client_ip, wants, &outbox, Side::Receive, gone);
+            if held.is_none() {
+                if connections.draining() {
+                    finish();
+                }
+                return Ok(());
+            }
+        }
+        let n = match rr.fill(|into, most| read_some(&stream, into, most)) {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 continue
             }
@@ -291,12 +362,18 @@ fn serve_connection(
         if n == 0 {
             return Ok(());
         }
-        rr.feed(&buf[..n]);
+        if let Some(held) = &mut held {
+            held.moved(n);
+        }
         while let Some(record) = rr.next_record()? {
+            let held = held.take();
+            if let Some(held) = &held {
+                held.servers_turn();
+            }
             if !outbox.wait_for_room(|| peer_gone(fd)) {
                 return Ok(());
             }
-            if shared.connections.draining() {
+            if connections.draining() {
                 finish();
                 return Ok(());
             }
@@ -306,12 +383,18 @@ fn serve_connection(
             if debug_rpc() {
                 eprintln!("RPC> {} bytes: {}", record.len(), hex(&record));
             }
-            match handle_record(&record, &mut session, &outbox) {
-                Handled::Done(reply) => outbox.send(reply)?,
+            match handle_record(record, held, &mut session, &outbox, gone) {
+                Handled::Done(reply, memory) => outbox.send(reply, memory)?,
                 Handled::Later => {}
+                Handled::NotRun => {
+                    if connections.draining() {
+                        finish();
+                    }
+                    return Ok(());
+                }
                 Handled::Close => return Ok(()),
             }
-            if shared.connections.draining() {
+            if connections.draining() {
                 finish();
                 return Ok(());
             }
@@ -325,7 +408,8 @@ fn serve_connection(
 fn hang_up(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
     let end = Instant::now() + Duration::from_secs(1);
-    let mut buf = [0u8; 64 * 1024];
+    // Not on the stack, which every connection would have to pay for.
+    let mut buf = vec![0u8; SMALL];
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -441,11 +525,43 @@ pub(crate) fn op_name(op: u32) -> &'static str {
 
 /// What became of a request.
 enum Handled {
-    /// Send this, with its record mark. Nothing if it is empty.
-    Done(Arc<[u8]>),
+    /// Send this, with its record mark. Nothing if it is empty. And the
+    /// memory it takes, if it is large.
+    Done(Arc<[u8]>, Option<Permit>),
     /// Somebody else sends the reply, or closes the connection.
     Later,
+    /// It did not begin: the server stops, or the client is gone. What came
+    /// before it may still be sent.
+    NotRun,
     Close,
+}
+
+impl Handled {
+    /// `memory` is what was taken for the largest reply there could be.
+    fn done(reply: Arc<[u8]>, memory: Option<Permit>) -> Handled {
+        let mut memory = memory.filter(|_| reply.len() > SMALL);
+        if let Some(m) = &mut memory {
+            m.keep(reply.len());
+        }
+        Handled::Done(reply, memory)
+    }
+
+    fn small(reply: Arc<[u8]>) -> Handled {
+        Handled::Done(reply, None)
+    }
+}
+
+/// The most that the data in the reply to `ops` may take, besides what fits
+/// into a small reply. More is not read: see [`Session::room`].
+fn reply_room(ops: &[Op]) -> usize {
+    let most = |op: &Op| match op {
+        Op::Read { count: n, .. } | Op::ReadDir { maxcount: n, .. } => (*n).min(1 << 20) as usize,
+        // A repeated request of an NFSv4.1 session gets the first reply,
+        // whatever else it asks for.
+        Op::Sequence { .. } => MAX_REPLY,
+        _ => 0,
+    };
+    ops.iter().map(most).sum::<usize>().min(MAX_REPLY)
 }
 
 /// The reply to a COMPOUND, with its record mark.
@@ -483,16 +599,24 @@ fn record(reply: &[u8]) -> Arc<[u8]> {
     record
 }
 
-fn handle_record(raw: &[u8], session: &mut Session, outbox: &Arc<Outbox>) -> Handled {
-    let call = match Call::decode(raw) {
+/// Run the request in `raw`. `held` is its memory, if it is large. Who waits
+/// for the memory of the reply stops once `gone` says so.
+fn handle_record(
+    raw: Vec<u8>,
+    held: Option<Permit>,
+    session: &mut Session,
+    outbox: &Arc<Outbox>,
+    gone: impl Fn() -> bool,
+) -> Handled {
+    let call = match Call::decode(&raw) {
         Ok(c) => c,
         Err(RpcError::BadProgram) => {
             // Best-effort xid extraction for the reject.
             let xid = u32::from_be_bytes(raw[..4].try_into().unwrap_or([0; 4]));
-            return Handled::Done(record(&rpc::encode_reject(xid, 1))); // PROG_UNAVAIL
+            return Handled::small(record(&rpc::encode_reject(xid, 1))); // PROG_UNAVAIL
         }
         // drop malformed records silently
-        Err(_) => return Handled::Done(Arc::default()),
+        Err(_) => return Handled::small(Arc::default()),
     };
     // One connection can carry calls of many users.
     session.cred = Cred {
@@ -501,13 +625,34 @@ fn handle_record(raw: &[u8], session: &mut Session, outbox: &Arc<Outbox>) -> Han
         groups: call.auth.gids,
     };
     session.export.squash(&mut session.cred);
+    let xid = call.xid;
     if call.proc != rpc::PROC_COMPOUND {
-        return Handled::Done(framed(call.xid, &[]));
+        return Handled::small(framed(xid, &[]));
     }
     let mut params = call.params;
     // Goes back to the client even if the rest cannot be read.
-    let tag = params.clone().string().unwrap_or_default();
-    let c = match Compound::decode(&mut params) {
+    let tag = params.clone().string().unwrap_or_default().to_vec();
+    let drc = &session.shared.drc;
+    let decoded = Compound::decode(&mut params).map(|c| {
+        let id = must_cache(&c).then(|| drc.id(xid, call.cred, call.rest));
+        (c.ops, id)
+    });
+    // The operations have their own copy of the data.
+    drop(raw);
+
+    let room = decoded.as_ref().map_or(0, |(ops, _)| reply_room(ops));
+    session.room.set(room.max(SMALL));
+    let mut memory = None;
+    if room + tag.len() > SMALL {
+        let replies = &session.shared.connections.replies;
+        let (ip, most) = (session.client_ip, room + tag.len());
+        memory = replies.acquire(ip, most, outbox, Side::Send, gone);
+        match &memory {
+            Some(m) => m.servers_turn(),
+            None => return Handled::NotRun,
+        }
+    }
+    let (ops, id) = match decoded {
         Ok(c) => c,
         Err(e) => {
             if debug_rpc() {
@@ -518,51 +663,58 @@ fn handle_record(raw: &[u8], session: &mut Session, outbox: &Arc<Outbox>) -> Han
                 NfsError::TooManyOps => NFS4ERR_RESOURCE,
                 _ => NFS4ERR_BADXDR,
             };
-            return Handled::Done(framed(call.xid, &encode_compound(tag, status, &[])));
+            let reply = framed(xid, &encode_compound(&tag, status, &[]));
+            return Handled::done(reply, memory);
         }
     };
-    if must_cache(&c) {
-        let drc = &session.shared.drc;
-        let id = drc.id(call.xid, call.cred, call.rest);
-        match drc.claim(session.client_ip, id) {
+    if let Some(id) = id {
+        match session.shared.drc.claim(session.client_ip, id) {
             Claimed::Run(claim) => session.claim = Some(claim),
-            Claimed::Reply(reply) => return Handled::Done(reply),
-            Claimed::Running(first) => return follow(first, session, outbox),
+            Claimed::Reply(reply) => return Handled::done(reply, memory),
+            Claimed::Running(first) => return follow(first, session, outbox, memory),
         }
     }
-    let results = session.run(&c);
+    let results = session.run(&Compound { tag: &tag, ops });
+    // Before this waits for a commit or for the client.
+    drop(held);
     let claim = session.claim.take();
     if let Some(what) = session.unsettled.take() {
         let reply = Reply {
             what,
             results,
-            xid: call.xid,
-            tag: c.tag.to_vec(),
+            xid,
+            tag,
             claim,
         };
-        return wait_off_connection(reply, session, outbox);
+        return wait_off_connection(reply, session, outbox, memory);
     }
     // One that says that nothing ran, or that is not sent, is forgotten: then
     // a repeated request has to run.
     if session.close {
         return Handled::Close;
     }
-    let reply = encode_reply(call.xid, c.tag, &results);
+    let reply = encode_reply(xid, &tag, &results);
     // Before the reply is sent, since it may get lost.
     if let Some(claim) = claim.filter(|_| !session.refused) {
         claim.finish(Arc::clone(&reply));
     }
-    Handled::Done(reply)
+    Handled::done(reply, memory)
 }
 
 /// Leave a finished reply to the settler, so that this connection can take the
 /// next request. If that has no room or no threads, wait here.
-fn wait_off_connection(reply: Reply, session: &mut Session, outbox: &Arc<Outbox>) -> Handled {
+fn wait_off_connection(
+    reply: Reply,
+    session: &mut Session,
+    outbox: &Arc<Outbox>,
+    memory: Option<Permit>,
+) -> Handled {
     let shared = &session.shared;
     let (health, metrics) = (shared.state.health(), &shared.metrics);
     let desks = shared.settler.desks(health, metrics);
     let place = outbox.place(&shared.connections.waiting, reply.bytes());
     let mut reply = match (desks, place) {
+        // Its bytes count there from now on, so `memory` goes back.
         (Some(desks), Some(place)) => match desks.add(reply, outbox, place) {
             Ok(()) => return Handled::Later,
             Err(reply) => *reply,
@@ -575,24 +727,31 @@ fn wait_off_connection(reply: Reply, session: &mut Session, outbox: &Arc<Outbox>
     let verdict = reply.what.wait(health, || session.nobody_waits());
     reply.claim = session.claim.take();
     match reply.end(verdict, metrics) {
-        Some(reply) => Handled::Done(reply),
+        Some(reply) => Handled::done(reply, memory),
         None => Handled::Close,
     }
 }
 
 /// A repeated request whose first one still runs, or waits: it gets the same
-/// reply. If there is none, the connection is closed, so that the client sends
-/// the request once more and it runs then.
-fn follow(first: Follow, session: &Session, outbox: &Arc<Outbox>) -> Handled {
+/// reply. If there is none, or no room for it, the connection is closed, so
+/// that the client sends the request once more: then it runs, or gets the
+/// reply from the cache.
+fn follow(
+    first: Follow,
+    session: &Session,
+    outbox: &Arc<Outbox>,
+    memory: Option<Permit>,
+) -> Handled {
     let shared = &session.shared;
     let desks = shared.settler.desks(shared.state.health(), &shared.metrics);
-    // The cache and everyone who waits share the bytes of the reply.
+    // How long the reply will be is not known yet.
     let place = outbox.place(&shared.connections.waiting, 0);
-    if let (Some(desks), Some(place)) = (desks, place) {
+    if let (Some(desks), Some(mut place)) = (desks, place) {
         let outbox = Arc::clone(outbox);
         first.then(move |reply| match reply {
-            Some(reply) => desks.send(&outbox, reply, place),
-            None => outbox.close(),
+            // The cache may forget it before this client has taken it.
+            Some(reply) if place.add(reply.len()) => desks.send(&outbox, reply, place),
+            _ => outbox.close(),
         });
         return Handled::Later;
     }
@@ -603,7 +762,7 @@ fn follow(first: Follow, session: &Session, outbox: &Arc<Outbox>) -> Handled {
     });
     loop {
         match end.recv_timeout(Duration::from_secs(1)) {
-            Ok(Some(reply)) => return Handled::Done(reply),
+            Ok(Some(reply)) => return Handled::done(reply, memory),
             Err(mpsc::RecvTimeoutError::Timeout) if !session.hung_up() => {}
             _ => return Handled::Close,
         }
