@@ -338,6 +338,7 @@ fn serve_connection(
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, client_ip, export);
     session.peer = Some(fd);
+    session.server_ip = stream.local_addr().ok().map(|a| a.ip());
     let connections = &shared.connections;
     // Nobody needs what this connection waits for.
     let gone = || connections.draining() || peer_gone(fd) || outbox.is_closed();

@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
-    self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
+    self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_NOENT, NFS4ERR_STALE_CLIENTID,
+    NFS4_OK,
 };
 use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{
@@ -54,9 +55,14 @@ fn status(c: &mut NfsClient, ask: impl FnOnce(&mut Ops)) -> u32 {
     c.call(b"status", ops).0
 }
 
-/// The question of a client that got MOVED for a handle of `uuid`: the address
-/// it is sent to, or the error. With `renew`, as Linux asks it.
-fn place(c: &mut NfsClient, uuid: &[u8; 16], renew: Option<u64>) -> Result<String, u32> {
+/// The question of a client that got MOVED for a handle of `uuid`: the addresses
+/// it is sent to with the path there, or the error. With `renew`, as Linux asks
+/// it.
+fn places(
+    c: &mut NfsClient,
+    uuid: &[u8; 16],
+    renew: Option<u64>,
+) -> Result<Vec<(String, String)>, u32> {
     let mut ops = Ops::new();
     ops.putfh(uuid, ROOT_INO);
     ops.getattr(&[nfs4::FATTR4_FSID, nfs4::FATTR4_FS_LOCATIONS]);
@@ -68,9 +74,14 @@ fn place(c: &mut NfsClient, uuid: &[u8; 16], renew: Option<u64>) -> Result<Strin
         return Err(status);
     }
     match &res[1] {
-        Reply::Attrs(a) => Ok(locations(a)[0].0.clone()),
+        Reply::Attrs(a) => Ok(locations(a)),
         r => panic!("{r:?}"),
     }
+}
+
+/// The first of them.
+fn place(c: &mut NfsClient, uuid: &[u8; 16], renew: Option<u64>) -> Result<String, u32> {
+    places(c, uuid, renew).map(|p| p[0].0.clone())
 }
 
 /// What a client with a handle of `uuid` gets for any other request.
@@ -128,6 +139,63 @@ fn the_question_for_a_new_place_is_answered_at_once() {
         o.renew(id);
     });
     assert_eq!(root, NFS4ERR_STALE_CLIENTID);
+    drop(c);
+    n1.stop();
+    n2.stop();
+}
+
+/// A request that was on its way when the client moved gets MOVED from the old
+/// owner. Linux handles that as if the new one had said it, and asks there for
+/// the place. It needs one, other than the address that it uses already.
+#[test]
+fn a_client_that_has_come_gets_a_second_address() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1, &n2], "va moved", || owns(&n2));
+    let mut c = NfsClient::connect(&n2.addr);
+    let here = |ip: &str| (ip.to_string(), "/a".to_string());
+    let both = Ok(vec![here("127.0.0.1"), here("::ffff:127.0.0.1")]);
+    let unknown = 1 << 40;
+    assert_eq!(places(&mut c, &va, Some(unknown)), both);
+    // No other RENEW says that the client is known.
+    let status = status(&mut c, |o| {
+        o.putfh(&va, ROOT_INO);
+        o.getattr(&[nfs4::FATTR4_FSID]);
+        o.renew(unknown);
+    });
+    assert_eq!(status, NFS4ERR_STALE_CLIENTID);
+    drop(c);
+    n1.stop();
+    n2.stop();
+}
+
+/// The kernel of Linux can crash if it gets MOVED for a LOOKUP in a volume that
+/// it moves at the same time: it takes that for a referral.
+#[test]
+fn a_lookup_in_a_volume_that_moved_is_no_referral() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    let mut c = NfsClient::connect(&n2.addr);
+    let lookup = |c: &mut NfsClient| {
+        status(c, |o| {
+            o.putfh(&va, ROOT_INO);
+            o.lookup(b"x");
+            o.getfh();
+        })
+    };
+    assert_eq!(lookup(&mut c), NFS4ERR_LEASE_MOVED);
+    // So Linux looks at its volumes, and hears of this one here.
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
+    assert_eq!(place(&mut c, &va, None), at("n1"));
+    // By its name it is a referral.
+    assert_eq!(by_name(&mut c), NFS4_OK);
+    // It waits as others do while there is nobody to name.
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1], "va released", || n1.released());
+    assert_eq!(lookup(&mut c), NFS4ERR_DELAY);
+    rounds(&[&n2], "va taken", || owns(&n2));
+    assert_eq!(lookup(&mut c), NFS4ERR_NOENT);
     drop(c);
     n1.stop();
     n2.stop();

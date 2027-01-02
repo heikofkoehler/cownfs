@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -768,6 +769,9 @@ impl Session {
                 if !self.changed && self.slot.as_ref().is_some_and(|s| !s.serving()) {
                     return Some(self.keep_out_of_volume(opnum));
                 }
+                if matches!(op, Op::GetAttr(mask) if mask.wants(FATTR4_FS_LOCATIONS)) {
+                    self.located = self.own_place().is_some();
+                }
                 None
             }
         }
@@ -783,8 +787,7 @@ impl Session {
 
     /// The answer to an operation on a volume that is not served here. MOVED
     /// makes a client with a mounted volume ask for its new place, and Linux
-    /// gives up if it gets none, for example because it asks here when the
-    /// volume has just arrived. So it hears MOVED only if there is a place to
+    /// gives up if it gets none. So it hears MOVED only if there is a place to
     /// name, and else waits.
     fn moved(&mut self, cl: &ClusterView, uuid: &[u8; 16], opnum: u32) -> OpResult {
         if self.by_handle && cl.owners.is_some() {
@@ -794,6 +797,14 @@ impl Session {
             if self.place_of(cl, &j).is_none() {
                 self.kept_out = true;
                 return OpResult::err(opnum, NFS4ERR_DELAY);
+            }
+            // After MOVED for a LOOKUP Linux takes the name for a referral and
+            // asks for its place here, while another thread moves the mount and
+            // frees what that request uses. Its kernel has crashed there. With
+            // this it looks where its volumes are, and then repeats the LOOKUP.
+            // In NFSv4.1 only SEQUENCE may say so.
+            if opnum == OP_LOOKUP && self.session41.is_none() {
+                return OpResult::err(opnum, NFS4ERR_LEASE_MOVED);
             }
         }
         OpResult::err(opnum, NFS4ERR_MOVED)
@@ -814,6 +825,32 @@ impl Session {
         let place = cl.locate_since(j, asking.since)?;
         asking.told.get_or_insert_with(Instant::now);
         Some(place)
+    }
+
+    /// The place of the current volume, which is served here: this server, under
+    /// two addresses.
+    ///
+    /// A client asks for it if it got MOVED from the last owner, but has come
+    /// here meanwhile: Linux takes the error for one of the server that it uses
+    /// when it handles it. Without an address other than that one the mount
+    /// gives I/O errors from then on. The second address leads here too, but is
+    /// another one for Linux. For a server with an IPv6 address there is none.
+    ///
+    /// It is the address at which the client has come, not the node's name: that
+    /// often leads to an address that only the node itself can reach.
+    pub(super) fn own_place(&self) -> Option<Place> {
+        let cl = self.shared.cluster.as_ref()?;
+        if self.session41.is_some() {
+            return None;
+        }
+        let j = cl.by_uuid(&self.slot.as_ref()?.uuid())?;
+        let ip = self.server_ip?.to_canonical();
+        let path = format!("/{}", j.name);
+        let mut servers = vec![(ip.to_string(), path.clone())];
+        if let IpAddr::V4(ip) = ip {
+            servers.push((ip.to_ipv6_mapped().to_string(), path.clone()));
+        }
+        Some((path, servers))
     }
 
     fn enter_ns(&mut self, ns: NsFh) {

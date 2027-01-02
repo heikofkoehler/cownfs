@@ -1309,11 +1309,13 @@ pub struct FileAttrs {
     pub files_total: u64,
     pub files_free: u64,
     /// fs_locations for referrals (None = not a referral).
-    /// Encoded as fs_locations4: `fl_root`, the path of the absent
-    /// filesystem on this server (Linux follows a referral only when it
-    /// names the directory it walked into), then (server, path) pairs.
-    pub fs_locations: Option<(String, Vec<(String, String)>)>,
+    pub fs_locations: Option<Place>,
 }
+
+/// Encoded as fs_locations4: `fl_root`, the path of the absent
+/// filesystem on this server (Linux follows a referral only when it
+/// names the directory it walked into), then (server, path) pairs.
+pub type Place = (String, Vec<(String, String)>);
 
 impl AttrValues {
     /// Encode `requested` attributes of an inode. Unknown/unset

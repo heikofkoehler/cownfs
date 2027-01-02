@@ -578,6 +578,8 @@ struct Session {
     refused: bool,
     /// The descriptor of the connection, to see whether it is still open.
     peer: Option<RawFd>,
+    /// The address at which the client reaches this server.
+    server_ip: Option<IpAddr>,
     /// Close the connection instead of sending the reply: what the compound
     /// did may be lost, so the client must send it again.
     close: bool,
@@ -660,6 +662,7 @@ impl Session {
             cred: Cred::nobody(),
             refused: false,
             peer: None,
+            server_ip: None,
             close: false,
             changed: false,
             settled: false,
