@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
+use churnfs_object::manifest::utc;
+
 use super::conn::accept_until;
 use super::{ServerError, Shared};
 use crate::admin_client::{FORWARDED, NOT_HERE};
@@ -146,6 +148,9 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         if let Some(cache) = churnfs_object::process_cache() {
             cache.render(&mut text);
         }
+        if let Some(lease) = shared.lease.as_ref().and_then(|l| l.upgrade()) {
+            crate::metrics::render_log(&lease, &mut text);
+        }
         crate::metrics::render_volumes(&shared.slots.all(), &mut text);
         ("200 OK", "text/plain", text)
     } else if req.starts_with("GET /status") {
@@ -213,5 +218,40 @@ fn render_status(shared: &Shared) -> String {
         "churnfs_read_only {}\n",
         shared.read_only.load(std::sync::atomic::Ordering::Relaxed) as u8
     ));
+    render_losses(shared, &mut out);
     out
+}
+
+/// What of the volumes here may be lost, and what the log of this node is waiting
+/// for. A line for each, and none if there is nothing to say.
+fn render_losses(shared: &Shared, out: &mut String) {
+    let slots = shared.slots.all();
+    let mut lines: Vec<String> = (slots.iter())
+        .filter_map(|slot| {
+            let volume = slot.volume()?;
+            let loss = volume.loss()?;
+            let (at, kept) = (utc(loss.at), utc(loss.kept));
+            Some(format!(
+                "loss {}: at \"{at}\", kept \"{kept}\", node {}, open {}\n",
+                volume.vol_id(),
+                loss.node,
+                u8::from(loss.open)
+            ))
+        })
+        .collect();
+    lines.sort_unstable();
+    out.extend(lines);
+    let Some(lease) = shared.lease.as_ref().and_then(|l| l.upgrade()) else {
+        return;
+    };
+    for (vol, refusal) in lease.refused() {
+        out.push_str(&format!("refused {vol}: {}\n", refusal.why));
+    }
+    if let Some(why) = lease.log_not_used() {
+        out.push_str(&format!("log_not_used {why}\n"));
+    }
+    let holders: Vec<String> = lease.holders().iter().map(|v| v.to_string()).collect();
+    if !holders.is_empty() {
+        out.push_str(&format!("log_oldest_segment {}\n", holders.join(" ")));
+    }
 }

@@ -30,6 +30,13 @@ pub struct Call {
     expected: Option<ETag>,
 }
 
+impl Call {
+    /// What it writes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Has not reached the store.

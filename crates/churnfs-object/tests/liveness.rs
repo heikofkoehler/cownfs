@@ -169,7 +169,7 @@ fn clean_stop_and_restart_need_no_wait() {
 
     // a stops cleanly and starts again: no wait.
     drop(fs_a);
-    lease_a.stop().unwrap();
+    lease_a.stop_clean().unwrap();
     assert_eq!(session_of(&store, &lease_a).state, SessionState::Stopped);
     let start = Instant::now();
     let lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
@@ -185,7 +185,7 @@ fn clean_stop_and_restart_need_no_wait() {
     let start = Instant::now();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let (_fs_b, sink_b, why) = acquire_volume(&store, "r", test_id("v"), &lease_b, |_| {}).unwrap();
-    assert_eq!(why, Free::Stopped);
+    assert_eq!(why, Free::Unclean, "it promised nothing");
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
 }
@@ -346,6 +346,15 @@ fn a_session_is_not_created_twice() {
 const SYNCED: &str = "synced=0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b:9:4096:0000001f";
 const PROOF: &str = "run=00000000000000ab lock=b-1:16:17";
 
+/// `text` without the two words that differ in each process and each beat.
+fn without_run(text: &str) -> String {
+    let random = |w: &&str| w.starts_with("run=") || w.starts_with("beat=");
+    let words = || text.trim_end().split(' ');
+    assert_eq!(words().filter(random).count(), 2, "{text}");
+    let rest: Vec<&str> = words().filter(|w| !random(w)).collect();
+    rest.join(" ") + "\n"
+}
+
 /// Node `a` had session 7, with these words about its log.
 fn last_session(store: &Arc<dyn Bucket>, state: &str, words: &str) {
     let keys = ClusterKeys::new("r").unwrap();
@@ -373,10 +382,13 @@ fn a_session_repeats_how_far_the_log_was() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     last_session(&store, "live", &format!("{PROOF} {SYNCED} load=7"));
     let repeats = |lease: &NodeLease, state| {
-        let text = text_of(&store, lease.session());
+        let text = without_run(&text_of(&store, lease.session()));
         let (start, end) = (format!("cowses1 a {:016x} ", lease.session()), SYNCED);
         assert!(text.starts_with(&start), "{text}");
-        assert!(text.ends_with(&format!(" {state} vols= {end} unclean\n")));
+        assert!(
+            text.ends_with(&format!(" {state} vols= {end} unclean\n")),
+            "{text}"
+        );
     };
     let first = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     // Whoever breaks a session keeps its words, also those it does not know.
@@ -418,8 +430,9 @@ fn without_a_log_a_session_says_no_more_than_before() {
     ] {
         last_session(&store, state, &words);
         let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-        lease.stop().unwrap();
+        lease.stop_clean().unwrap();
         let (text, session) = (text_of(&store, lease.session()), lease.session());
+        let text = without_run(&text);
         let seq = session_of(&store, &lease).seq;
         let want = format!("cowses1 a {session:016x} {seq} stopped vols=\n");
         assert_eq!(text, want, "after {state} {words}");
@@ -810,9 +823,8 @@ fn tools_do_not_lose_what_is_in_a_log() {
     assert_eq!(session_of(&store, &owner).state, SessionState::Broken);
 }
 
-/// An operator has gone back to this build after a crash of a newer one. The
-/// log on this disk has the changes, and would never fit again after a takeover
-/// without them.
+/// The node was started without the log that has its last changes. That log would
+/// never fit again after a takeover without them.
 #[test]
 fn a_node_does_not_take_over_its_own_log() {
     let mem = Arc::new(MemObjectStore::new());
@@ -839,12 +851,19 @@ fn a_node_does_not_take_over_its_own_log() {
         notes.push(n.to_string())
     });
     let e = got.err().expect("the log was ignored").to_string();
-    let text = ": the log on this machine has changes up to now that are not in the \
-                bucket, and this build cannot replay them (kept in the bucket: up to 2023-11-14 \
-                22:13:20 UTC). Start the newer build, or let another node take the volume and \
-                lose them";
-    assert!(e.contains(&format!("volume {}{text}", test_id("v"))), "{e}");
-    assert_eq!(notes, Vec::<String>::new(), "it would be tried for ever");
+    let v = test_id("v");
+    let text = format!(
+        "volume {v}: this node confirmed changes after 2023-11-14 22:13:20 UTC that are only in \
+         its log 07070707070707070707070707070707, and that log cannot be used: this process was \
+         started without a log. Either\n\
+         - mount or repair the disk and start again: nothing is lost;\n\
+         - start with --accept-log-loss: those changes are lost;\n\
+         - stop this node, and another one takes the volumes: those changes are lost."
+    );
+    assert!(e.contains(&text), "{e}");
+    // Once: a store in trouble would be tried for ever.
+    let wait = format!("volume {v} is owned by 'a': waiting for its session to end");
+    assert_eq!(notes, [wait]);
     assert!(but_ours() == before, "something was written");
 
     let other = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
@@ -957,7 +976,7 @@ fn an_outage_for_all_ends_no_session() {
     assert_eq!(sink.last_manifest().generation, generation + 1);
     a.stop().unwrap();
     let why = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-    assert_eq!(why, Free::Stopped);
+    assert_eq!(why, Free::Unclean);
 }
 
 /// One beat per round confirms a thousand volumes, as it does one.

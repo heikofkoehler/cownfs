@@ -10,8 +10,8 @@
 //!   torn frame or a failed sync.
 //! - Each segment begins with a frame that says where the one before it ended,
 //!   back to the oldest segment that the newest frame calls needed.
-//! - It is not before the place that was synced at the last beat of the
-//!   session, and not before the end that a clean close has noted.
+//! - The frame that the last beat of the session names is there, with its
+//!   checksum, and the end is not before the one that a clean close has noted.
 //!
 //! So every change to a frame with a valid one behind it is found, and so is a
 //! file that is missing, was cut, or was replaced by an earlier copy of itself.
@@ -26,7 +26,7 @@
 //! gone at the next start, the segment behind it names an end that is not there,
 //! and the log counts as damaged: a false alarm, not a silent loss.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -34,8 +34,10 @@ use super::disk::{random_id, AlignedBuf};
 use super::frame::{self, Frame, Ids, ALIGN, UNKNOWN};
 use super::state::{Pin, Span, State, Stop, Volume};
 use super::writer::{renew, Writer};
-use super::{segment_name, segment_of, write_ids, wrong, Core, DiskFile, LastBeat, LogDir, LogId};
-use super::{LogNotify, LogStatus, OpenError, Place, Sizes, VolumeId, Wrong, ID_NEW, SPARE};
+use super::{segment_name, segment_of, write_ids, wrong, Core, Disk, DiskFile, LastBeat, LogDir};
+use super::{
+    LogId, LogNotify, LogStatus, OpenError, Place, ReadError, Sizes, VolumeId, Wrong, ID_NEW, SPARE,
+};
 
 /// What a log holds after a start.
 #[derive(Debug)]
@@ -67,6 +69,24 @@ pub enum Verdict {
         ends: Place,
         expected: Option<Place>,
     },
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = |p: &Place| format!("{} in segment {}", p.pos, p.segno);
+        match self {
+            Verdict::New => write!(f, "it is new"),
+            Verdict::Whole => write!(f, "nothing is missing"),
+            Verdict::Damaged { place, why } => write!(f, "damaged at {}: {why}", text(place)),
+            Verdict::OldCopy { ends, expected } => {
+                write!(f, "it ends at {}", text(ends))?;
+                match expected {
+                    Some(p) => write!(f, " and lacks what was synced up to {}", text(p)),
+                    None => write!(f, ", and nothing says that this is the end"),
+                }
+            }
+        }
+    }
 }
 
 /// Records of one volume from one epoch. There may be gaps between the first
@@ -145,6 +165,8 @@ struct Scanned {
     /// The last valid frame, also one behind a hole, and where it ends.
     last: Option<frame::Head>,
     end: Place,
+    /// The checksum of that frame.
+    crc: u32,
     /// What the frame at the start of the segment says of the one before it.
     prev: Option<Place>,
     /// An invalid place with a valid frame behind it.
@@ -161,7 +183,7 @@ fn scan(
     sizes: &Sizes,
     segno: u64,
     ids: &[LogId],
-    each: &mut dyn FnMut(u32, &Frame),
+    each: &mut dyn FnMut(u32, u32, &Frame),
 ) -> io::Result<Scanned> {
     let len = file.len()?.min(u64::from(sizes.segment));
     let mut window = Window {
@@ -197,12 +219,12 @@ fn scan(
             pos += ALIGN as u64;
             continue;
         };
-        each(here.pos, &frame);
+        each(here.pos, here.pos + size as u32, &frame);
         found.hole = found.hole.or(invalid);
         if pos == 0 {
             found.prev = Some(frame.head.prev);
         }
-        found.last = Some(frame.head);
+        (found.last, found.crc) = (Some(frame.head), frame.crc);
         pos += size as u64;
         found.end = Place {
             segno,
@@ -237,10 +259,7 @@ pub(super) fn recover(
     } = dir;
     super::remove_if_there(&*disk, SPARE)?;
     super::remove_if_there(&*disk, ID_NEW)?;
-    let mut files: BTreeMap<u64, Box<dyn DiskFile>> = BTreeMap::new();
-    for segno in disk.list()?.iter().filter_map(|n| segment_of(n)) {
-        files.insert(segno, disk.open(&segment_name(segno))?);
-    }
+    let files = open_segments(&*disk)?;
     // After a crash of the process alone, the end of the log may be in memory
     // only. Nothing may rest on it before it is on the disk.
     for file in files.values() {
@@ -252,14 +271,24 @@ pub(super) fn recover(
     let known = known_ids(&ids, &files, &mut buf, &sizes)?;
 
     // The newest frame says which segments are needed.
-    let (mut oldest, mut end) = (0, Place::default());
+    let (mut oldest, mut end, mut crc) = (0, Place::default(), 0);
     for (segno, file) in files.iter().rev() {
-        let s = scan(&**file, &mut buf, &sizes, *segno, &known, &mut |_, _| {})?;
+        let s = scan(&**file, &mut buf, &sizes, *segno, &known, &mut |_, _, _| {})?;
         if let Some(head) = s.last {
-            (oldest, end) = (head.oldest.min(*segno), s.end);
+            (oldest, end, crc) = (head.oldest.min(*segno), s.end, s.crc);
             break;
         }
     }
+
+    // The frame that the last beat names, in a segment that may be free by now.
+    let expected = last.filter(|beat| beat.log == ids.ids[0]);
+    let mut is_there = false;
+    let mut look_for = |segno: u64, end: u32, frame: &Frame| {
+        is_there |= expected.is_some_and(|beat| {
+            let right = frame.head.log == beat.log && frame.crc == beat.crc;
+            beat.synced == Place { segno, pos: end } && (right || wrong(Wrong::NoChecksum))
+        });
+    };
 
     let mut damage: Option<(Place, String)> = None;
     let mut index: HashMap<VolumeId, Indexed> = HashMap::new();
@@ -268,16 +297,17 @@ pub(super) fn recover(
     for (segno, file) in &files {
         if *segno < oldest {
             free.push_back(*segno);
+            if expected.is_some_and(|beat| beat.synced.segno == *segno) {
+                let mut each = |_, end, frame: &Frame| look_for(*segno, end, frame);
+                scan(&**file, &mut buf, &sizes, *segno, &known, &mut each)?;
+            }
             continue;
         }
-        let s = scan(
-            &**file,
-            &mut buf,
-            &sizes,
-            *segno,
-            &known,
-            &mut |pos, frame| add(&mut index, *segno, pos, frame, &known),
-        )?;
+        let mut each = |pos, end, frame: &Frame| {
+            look_for(*segno, end, frame);
+            add(&mut index, *segno, pos, frame, &known);
+        };
+        let s = scan(&**file, &mut buf, &sizes, *segno, &known, &mut each)?;
         let start = Place {
             segno: *segno,
             pos: 0,
@@ -319,8 +349,7 @@ pub(super) fn recover(
         used.insert(*segno);
     }
 
-    let same = |beat: &LastBeat| beat.log == ids.ids[0];
-    let expected = last.filter(same).map(|beat| beat.synced);
+    let expected = expected.map(|beat| beat.synced);
     let clean = ids.closed == Some(end);
     let verdict = if let Some((place, why)) = damage {
         Verdict::Damaged { place, why }
@@ -332,7 +361,7 @@ pub(super) fn recover(
             place: end,
             why: "the file `id` is older than the log".into(),
         }
-    } else if expected.is_some_and(|place| place > end) {
+    } else if expected.is_some() && !is_there {
         Verdict::OldCopy {
             ends: end,
             expected,
@@ -399,7 +428,14 @@ pub(super) fn recover(
         }
     }
     let last_segno = last_segno.max(earlier);
+    // As `tidy` will put them into the file.
+    let mut all = ids.clone();
+    if earlier > 0 {
+        all.retire(&known);
+    }
+    let had = all.past;
 
+    let whole = verdict == Verdict::Whole;
     let state = State {
         id: ids.ids[0],
         sizes,
@@ -413,16 +449,23 @@ pub(super) fn recover(
         stop: Stop::No,
         out: None,
         full: None,
-        synced: if verdict == Verdict::Whole {
-            end
-        } else {
-            Place::default()
-        },
+        synced: if whole { end } else { Place::default() },
+        crc: if whole { crc } else { 0 },
+        start: None,
+        started: false,
+        // Until a beat names a frame of this start, the next one needs the same.
+        named: expected
+            .filter(|_| whole)
+            .map(|p| p.segno)
+            .into_iter()
+            .collect(),
         oldest,
         segno: last_segno + 1,
         earlier,
         busy: None,
         found_ids: known,
+        had,
+        released: HashSet::new(),
         status: LogStatus::default(),
     };
     let (state, volumes) = take_index(state, index);
@@ -432,6 +475,7 @@ pub(super) fn recover(
         sizes,
         state: Mutex::new(state),
         wake: Condvar::new(),
+        tried: Condvar::new(),
     };
     let mut writer = Writer {
         core: Arc::new(core),
@@ -461,6 +505,27 @@ pub(super) fn recover(
         writer.count_files(&mut st);
     }
     Ok((writer, Recovered { verdict, volumes }))
+}
+
+fn open_segments(disk: &dyn Disk) -> io::Result<BTreeMap<u64, Box<dyn DiskFile>>> {
+    let names = disk.list()?;
+    let numbers = names.iter().filter_map(|n| segment_of(n));
+    numbers
+        .map(|segno| Ok((segno, disk.open(&segment_name(segno))?)))
+        .collect()
+}
+
+/// See [`LogDir::has`].
+pub(super) fn has(dir: &LogDir, id: &LogId) -> io::Result<bool> {
+    if *id == UNKNOWN || dir.ids.ids.contains(id) || dir.ids.past.contains(id) {
+        return Ok(*id != UNKNOWN);
+    }
+    if !dir.ids.ids.contains(&UNKNOWN) {
+        return Ok(false);
+    }
+    let files = open_segments(&*dir.disk)?;
+    let mut buf = AlignedBuf::new(2 * frame::padded(dir.sizes.frame));
+    Ok(known_ids(&dir.ids, &files, &mut buf, &dir.sizes)?.contains(id))
 }
 
 /// The log IDs that frames may have. If the file `id` was damaged, the frames
@@ -545,18 +610,7 @@ fn take_index(mut st: State, index: HashMap<VolumeId, Indexed>) -> (State, Vec<F
             let last = pins.entry((s.epoch, s.segno)).or_default();
             *last = (*last).max(s.last().1);
         }
-        for same in spans.chunk_by(|a, b| (a.epoch, a.log) == (b.epoch, b.log)) {
-            let epoch = same[0].epoch;
-            let needed = if covered.0 == epoch { covered.1 + 1 } else { 1 };
-            found.push(Found {
-                volume,
-                log: st.found_ids[usize::from(same[0].log)],
-                epoch,
-                first_seq: same[0].first_seq.max(needed),
-                last_seq: same.iter().map(|s| s.last().1).max().unwrap(),
-                bytes: same.iter().map(|s| u64::from(s.bytes)).sum(),
-            });
-        }
+        found.extend(found_in(volume, &spans, covered, &st.found_ids));
         let (epoch, last_seq) = spans.iter().map(Span::last).max().unwrap();
         let pins: Vec<Pin> = pins
             .into_iter()
@@ -589,6 +643,40 @@ fn take_index(mut st: State, index: HashMap<VolumeId, Indexed>) -> (State, Vec<F
     (st, found)
 }
 
+fn found_in(volume: VolumeId, spans: &[Span], covered: (u64, u64), ids: &[LogId]) -> Vec<Found> {
+    let parts = spans.chunk_by(|a, b| (a.epoch, a.log) == (b.epoch, b.log));
+    let found = parts.map(|same| {
+        let epoch = same[0].epoch;
+        let needed = if covered.0 == epoch { covered.1 + 1 } else { 1 };
+        Found {
+            volume,
+            log: ids[usize::from(same[0].log)],
+            epoch,
+            first_seq: same[0].first_seq.max(needed),
+            last_seq: same.iter().map(|s| s.last().1).max().unwrap(),
+            bytes: same.iter().map(|s| u64::from(s.bytes)).sum(),
+        }
+    });
+    found.collect()
+}
+
+/// See [`LocalLog::old_records`](super::LocalLog::old_records).
+pub(super) fn old_records(st: &State) -> Vec<Found> {
+    let old = st.volumes.iter().filter(|(_, v)| !v.spans.is_empty());
+    let mut found: Vec<Found> = old
+        .flat_map(|(id, v)| found_in(*id, &v.spans, v.covered, &st.found_ids))
+        .collect();
+    found.sort_by_key(|f| (f.volume, f.epoch, f.first_seq));
+    found
+}
+
+pub(super) fn old_records_of(st: &State, volume: &VolumeId) -> Vec<Found> {
+    let v = st.volumes.get(volume).filter(|v| !v.spans.is_empty());
+    v.map_or(Vec::new(), |v| {
+        found_in(*volume, &v.spans, v.covered, &st.found_ids)
+    })
+}
+
 /// See [`LocalLog::read`](super::LocalLog::read).
 pub(super) fn read(
     core: &Core,
@@ -597,9 +685,16 @@ pub(super) fn read(
     epoch: u64,
     from_seq: u64,
     each: &mut dyn FnMut(u64, &[u8]) -> bool,
-) -> io::Result<Option<u64>> {
+) -> Result<Option<u64>, ReadError> {
     let spans: Vec<Span> = {
         let st = core.state();
+        if st.released.contains(&(volume, epoch)) {
+            return Err(ReadError::Released);
+        }
+        let here = |v: &Volume| v.epoch == epoch && v.recovered.is_none_or(|old| old < epoch);
+        if st.volumes.get(&volume).is_some_and(here) {
+            return Err(ReadError::WrittenHere);
+        }
         let ours = |s: &&Span| s.epoch == epoch && st.found_ids[usize::from(s.log)] == log;
         st.volumes.get(&volume).map_or(Vec::new(), |v| {
             v.spans.iter().filter(ours).copied().collect()
@@ -635,7 +730,7 @@ pub(super) fn read(
                 "segment {} has changed at {} since the start",
                 s.segno, s.at
             );
-            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why).into());
         }
         for (i, record) in frame::records(bytes).enumerate() {
             let seq = s.first_seq + i as u64;

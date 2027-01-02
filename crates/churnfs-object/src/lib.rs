@@ -52,6 +52,8 @@ pub mod node_log;
 #[cfg(test)]
 mod numbers_model;
 pub mod pins;
+#[cfg(test)]
+mod replay_model;
 pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -71,7 +73,7 @@ pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeId, VolumeKeys};
 pub use liveness::{
-    acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
+    acquire_volume, acquire_volume_unless, force_volume, AcceptLoss, LivenessPolicy, NodeLease,
 };
 pub use manifest::{CommitError, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};

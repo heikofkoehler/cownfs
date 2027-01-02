@@ -10,9 +10,9 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs four green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
-3.28a, 3.36a, 3.40, 4.7 to 4.10, 4.11a, 5.6, 5.7, V3.4 and V5.1. Being built or reviewed: 3.36b, 3.37, 3.39a, 4.23, 5.9 and V4.3. The work runs in
-[lanes](#lanes).
+gate still needs four green nights. Waves 1 to 12 are merged, and of later waves also 3.28a,
+3.40, 4.8 to 4.10, 4.11a, 4.20, 5.6, V3.4 and V5.1. Being built or reviewed: 3.37, 3.39a, 4.23,
+5.9 and V4.3. The work runs in [lanes](#lanes).
 
 ## The plan at a glance
 
@@ -26,7 +26,7 @@ are [below](#milestones-in-detail).
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
 | **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 3 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
-| **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–11 merged, 12 and 13 running |
+| **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–12 merged, 13 running |
 | **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.10, 4.11a, 4.12, 4.18 and 4.20 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.7, 5.16, 5.17, 5.23, V3.4, V4.2 and V5.1 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
@@ -64,8 +64,8 @@ that change a stored format.
 | 9 | merged | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
-| 12 | merged: 5.16, V4.2, 3.36a, 4.7, 5.7; **running**: 3.36b | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | merged: 3.28a, 3.40, 4.10, 5.6, V5.1; **running**: 3.37, 4.23 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
+| 12 | merged | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
+| 13 | merged: 3.28a, 3.40, 4.10, 5.6, V5.1; **running**: 3.37, 3.39a, 4.23 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | merged: 4.9; **running**: 5.9 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | **running**: V4.3 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
@@ -191,11 +191,11 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 4.9 Lease renewal | merged | M3 |
 | 4.10 Grace period per volume | merged | M3 |
 | 4.8 LOCKT, RELEASE_LOCKOWNER | merged | M4 |
-| 4.11a Questions to the Linux client: fake server and today's referrals | – | M4 |
-| 4.11b Kernel tests, the rest | 3.37, 4.8, 4.9, 4.10, 4.11a | M4 |
-| 4.20 10,000 connections | – | M4 |
-| 6.2 Conflicting reclaims | 4.10 | M5 |
-| 6.4 Expired state IDs | 4.10 | M5 |
+| 4.11a Questions to the Linux client: fake server and today's referrals | merged | M4 |
+| 4.11b Kernel tests, the rest | 3.37 | M4 |
+| 4.20 10,000 connections | merged | M4 |
+| 6.2 Conflicting reclaims | – | M5 |
+| 6.4 Expired state IDs | – | M5 |
 
 **Volumes**: many per node, opened, closed and placed
 
@@ -219,17 +219,17 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | Item | Needs | Gate |
 |---|---|---|
 | 3.35 Local log 2 of 5 | merged | M3 |
-| 3.36a Local log 3 of 5: mark and loss **F** | – | M3 |
-| 3.36b Local log 3 of 5: restart and replay | 3.36a | M3 |
-| 3.37 Local log 4 of 5 | 3.36a; merges after 3.36b | M3 |
+| 3.36a Local log 3 of 5: mark and loss **F** | merged | M3 |
+| 3.36b Local log 3 of 5: restart and replay | merged | M3 |
+| 3.37 Local log 4 of 5 | – | M3 |
 | 3.39a Fault tests: tools | – | M3 |
-| 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
+| 3.39b Fault tests of the two levels | 3.37, 3.39a | M3 |
 | 3.40 Memory when reading back | merged | M3 |
 | 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
-| 3.28a M3 measurement: tools | – | M3 |
-| 3.28b M3 measurement | 3.28a, 3.39b, 3.40, 4.19 | M3 |
-| 3.38 Local log 5 of 5 | 3.36b, 3.37 | M4 |
+| 3.28a M3 measurement: tools | merged | M3 |
+| 3.28b M3 measurement | 3.39b, 4.19 | M3 |
+| 3.38 Local log 5 of 5 | 3.37 | M4 |
 | V2.7 Commit interval | 3.37 | M4 |
 | 4.15 Budgets | 4.19 | M4 |
 | 4.21 Stop, metrics, log | 4.19 | M4 |
@@ -244,10 +244,10 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 5.6 Metadata and data segments | merged | M3 |
 | 5.9 Extents 1 of 2 | – | M3 |
 | 5.10 Extents 2 of 2 | 5.9 | M4 |
-| V5.2 Junction inode **F** | 5.7 | M4 |
+| V5.2 Junction inode **F** | – | M4 |
 | 5.11 Large deletes in batches | – | M4 |
-| 5.12 Streaming check | 5.6, 5.10, 5.11 | M4 |
-| 5.8 READDIR by hash | 5.7 | M4 |
+| 5.12 Streaming check | 5.10, 5.11 | M4 |
+| 5.8 READDIR by hash | – | M4 |
 
 **Bucket, snapshots and forks**
 
@@ -256,12 +256,12 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 5.23 Remove etcd | merged | M3 |
 | V4.2 Missing segment is an error | merged | M3 |
 | V5.1 Volume ID is the uuid **F** | merged | M3 |
-| V2.1 Released manifest **F** | 3.36a; merges after 3.36b | M3 |
+| V2.1 Released manifest **F** | – | M3 |
 | V3.4 Snapshots through the cluster **F** | merged | M4 |
 | V4.3 Lineage **F** | – | M4 |
 | V4.4 Follow the parent's compaction | V4.3 | M4 |
-| V4.5 Fork entry and first use **F** | 4.11a, 5.7, V3.4, V4.3 | M4 |
-| V3.7 Checkpoint by mkdir | V3.4 | M4 |
+| V4.5 Fork entry and first use **F** | V4.3 | M4 |
+| V3.7 Checkpoint by mkdir | – | M4 |
 | V4.6 Removing forks and volumes **F** | V2.6a, V4.5 | M4 |
 | 5.20 Settings per volume **F** | V2.2, V4.5 | M4 |
 | V4.8 Check with lineage | 5.12, V4.4, V4.6 | M4 |
@@ -273,7 +273,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | Item | Needs | Gate |
 |---|---|---|
 | 5.16 Server image and systemd | merged | M3 |
-| 5.13 Backup and verify | 3.36a, 5.6, V4.3 | M4 |
+| 5.13 Backup and verify | V4.3 | M4 |
 | 5.18 Runbook, fsck names objects | 3.38 | M4 |
 | 5.14 Restore | 5.13, V4.5 | M4 |
 | 5.15 Fuzz decoders | 4.16, 5.6, 5.20, V4.6 | M4 |
@@ -321,7 +321,6 @@ parts, a before b.
 | deploy/, pr.yml | 5.23, 5.16, 3.37 |
 
 - 4.7 and 4.9 change different files in nfs/state/, so they can run together.
-- 3.36b and 3.37 share a directory, but not the files in it: 3.37 makes nfs/local_log.rs.
 - V2.1 changes in cluster.rs only the lines that start the grace period, as 4.10 does. 5.11 removes
   `large_change` from slot.rs and server/mod.rs. 3.36 changes a few lines of fsck. V4.7 also
   changes waiting.rs, 4.19 a little of nfs/local_log.rs, and V2.6a a little of volume.rs. Whoever
@@ -333,8 +332,8 @@ parts, a before b.
 
 #### What limits the speed
 
-The longest chains by what the items need, counted from wave 11, of which 3.35 is merged. Each step
-can start when the one before it has passed its reviews:
+The longest chains by what the items need, counted from wave 11. 3.35, 3.36a and 4.10 are
+merged. Each step can start when the one before it has passed its reviews:
 
 | To | Chain | Steps |
 |---|---|---|

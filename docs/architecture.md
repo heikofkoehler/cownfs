@@ -853,10 +853,16 @@ goes on at once. If that session stays the same for 15 s, the new process breaks
 it. If it keeps beating, the ID is in use, and the new process exits with status 1.
 It has changed nothing until then, so it does not disturb the first one.
 
-The object of a session that has ended is deleted later, so a missing one counts as
-ended too. Do not delete the object of a running process by hand: its volumes are
-then free at once, and it may answer reads from memory for up to 10 s beside the
-next owner.
+A server with a [log directory](local-log-design.md#4-who-may-replay) that starts again on the
+same machine goes on with the session of the process before it, without waiting. The lock on
+the directory proves that this process is gone. So nobody can take its volumes meanwhile. No
+option gives a server such a directory yet (item 3.37).
+
+The object of a session that has ended is deleted after an hour, so a missing one counts as
+ended too. That of a node with a log that crashed is kept for 30 days. A node that is back
+later than that reports a loss that may be none. Do not delete the object of a
+running process by hand: its volumes are then free at once, and it may answer reads
+from memory for up to 10 s beside the next owner.
 
 ### Who owns a volume
 
@@ -905,7 +911,33 @@ bits fail with such a file number.
 
 With `--force-takeover` a server breaks the session of the owner without watching
 it. Use it only when the owner is surely gone: else that process loses all its
-volumes, and may answer reads for up to 10 s beside the new owner.
+volumes, and may answer reads for up to 10 s beside the new owner. If the log of the
+owner may hold changes that are not in the bucket, it does not take the volume and
+leaves the session alone. With `--accept-log-loss` as well it does, and those changes are lost.
+
+#### A server without its log
+
+The manifest says if the log of a node may hold changes that clients were told of and the
+bucket does not have. If that is this node, and it cannot use that log, it does not open the
+volume: the disk may only be not mounted. It prints why and what can be done. A server
+of one volume then ends with status 1. A node of a cluster goes on with its other volumes, and
+another node may take this one.
+
+`--accept-log-loss` gives those changes up, for this start:
+
+| Form | What it does |
+|---|---|
+| `--accept-log-loss` | For every volume: opens it without what is only in the log that is gone. If there is another log directory, the node uses that from now on |
+| `--accept-log-loss=<volume>` or `=<uuid>`, also several times | The same for this volume. Its name is the one in the address of the server, or in a cluster that of its junction. The directory is not changed, since other volumes may still need the old one |
+| either | Opens a volume with a record in the log that cannot be repeated, with everything before that record. Without it such a volume stays closed. If the record is of a newer build, start that one instead: nothing is lost then |
+| `--accept-log-loss=<uuid>` | Also drops the records of a volume that is not in the bucket any more |
+
+Remove the option again after that start. A unit file or a container keeps it, and a server
+that starts again with it gives its changes up without asking, for example when the disk is
+not mounted once.
+
+It never makes a server ignore a log that it can use, and does nothing to other volumes. What
+was lost, and since when, is in the manifest: `/status` and `churnfs-fsck` print it.
 
 Beats have their own connection to the store, on which a request may take a fifth
 of the 10 s and is not repeated. A slow upload does not hold them up, and an owner
@@ -932,7 +964,7 @@ manifest log still decides who owns it.
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
-ended an hour ago. It reads a volume's manifest only to place the volume, and only
+ended an hour ago, or [30 days](#who-a-node-is) ago. It reads a volume's manifest only to place the volume, and only
 while a node is free. If that fails, the volume waits for 30 rounds, at most a
 minute, and the others go on.
 
@@ -942,9 +974,11 @@ logs an error again only if it is another one.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes, with a log directory (from item 3.37 on) | If it restarts within 15 s, or before another node has the volume, it goes on at once with everything that it had confirmed. Otherwise as in the next row, and the changes of the last moments are lost | As in the next row |
+| Owner crashes, without one | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
-| Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
+| Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first two rows | Not affected, except on a volume it owned |
+| A node starts without the log that it had | The volumes that changed last stay closed on it ([why](#a-server-without-its-log)). The others are served | As after a crash |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
 ### When a volume changes its owner
