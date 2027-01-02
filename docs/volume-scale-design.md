@@ -223,9 +223,8 @@ in-memory store. The targets, and today's values, are in the
 [plan](plan.md#density).
 
 - **Memory is not the obstacle.** An idle open volume takes 9 KB. The busy 1% decide
-  how much a node needs: one that reads 5,000 files keeps 8 MB, and the first small
-  write takes a buffer of 2 MB. Hence one budget for all volumes (4.15), and memory
-  that is given back at rest (V2.8).
+  how much a node needs: one that reads 5,000 files keeps 8 MB. Hence one budget for
+  all volumes (4.15), and memory that is given back at rest (V2.8).
 - **Two threads per volume are.** 4,000 idle volumes keep 7.5 cores busy. Commits and
   cleaning go to a fixed number of threads and a queue (4.19).
 - **So are lists and loops over all volumes.** The list in the session object would

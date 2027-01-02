@@ -237,9 +237,10 @@ Large requests and replies take memory from two budgets for the whole process
 
 So the process needs at most: for each connection its 65 to 100 KB, up to 32 KB of a
 request that is small or has just begun, and a small reply; 256 MiB each for large
-requests and replies; 64 MiB each for replies that wait and for the cache; and the heaps
-of the allocator. Reading a request and encoding a reply make a few more copies for a
-moment, while the thread runs, which are not counted.
+requests and replies; 64 MiB each for replies that wait and for the cache; the heaps
+of the allocator; and on object volumes what [segments](#memory-of-segments) take.
+Reading a request and encoding a reply make a few more copies for a moment, while the
+thread runs, which are not counted.
 
 glibc would keep hundreds of MB of freed memory on a machine with 18 CPUs, and more with
 more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that it is
@@ -357,6 +358,33 @@ The README compares the two under
 [Storage backends](../README.md#storage-backends). How a file, its tree nodes and
 a commit are stored in each is described in
 [storage-layout.md](storage-layout.md).
+
+#### Memory of segments
+
+The content of segments, cached or not uploaded yet, lies in blocks of 4 KiB from one pool
+for the process ([blocks.rs](../crates/churnfs-object/src/blocks.rs)), not in the heaps of
+the allocator. glibc reuses freed memory only in the heap that it came from. One thread
+fills the cache after a commit and others after a read, so each heap could keep as much
+free memory as the whole cache has. A block that is free fits into any segment, for any
+thread and any volume.
+
+- **Free blocks.** Up to 16 MiB of them stay in memory. Above that, half of these stay and
+  the others go back to the kernel at once. Address space is mapped 32 MiB at a time and
+  kept. There is no thread or timer, and a volume at rest has no block.
+- **What was not written** reads as zeros and takes no memory, except 8 bytes for its place
+  in the list of its segment. So the first 4 KiB of a volume take one block.
+- **An upload** shares the blocks with the write buffer, and then with the cache. Nobody
+  writes to a sealed segment, so a repeated upload sends the same bytes.
+- **Pages of the segment tables** are many small pieces, and stay in the heaps. After every
+  16 MiB of them that left the cache, the free memory of all heaps goes back to the kernel
+  (`malloc_trim`).
+- **Locks.** Whoever has the lock of the cache or of a write buffer may take that of the
+  pool, which takes no other. Memory goes back to the kernel without any of them.
+
+So besides the budget of the cache and the unsaved data this takes at most 16 MiB of free
+blocks, 16 MiB of pages, and what runs at the moment: each download has its object in the
+heap, and each upload two copies of it. `segment_memory.rs` checks that all this stays
+below the limits plus 30%.
 
 #### Reads and the lock
 

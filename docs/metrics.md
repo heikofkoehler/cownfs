@@ -54,6 +54,7 @@ none.
 | `churnfs_segment_cache_joined_total` | counter | misses that waited for the download of another read |
 | `churnfs_segment_cache_evictions_total` | counter | segments removed to stay in the budget. If it rises as fast as the misses, the budget (`--segment-cache-mib`) is too small for what is read |
 | `churnfs_segment_cache_bytes`, `churnfs_segment_cache_budget_bytes` | gauge | memory in use, and what it may use |
+| `churnfs_segment_memory_bytes` | gauge | [memory of segments](architecture.md#memory-of-segments), by `state`. `used`: cached ones and those that are not uploaded yet, of all volumes; `free`: kept for the next ones, at most 16 MiB |
 
 ## Volumes
 
@@ -72,7 +73,7 @@ away. Image files and read replicas have none.
 | `churnfs_volume_packs` | gauge | [packs](storage-layout.md#segments) of the volume, without the dead ones |
 | `churnfs_volume_dead_packs` | gauge | the same as `churnfs_volume_dead_segments` for packs |
 | `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back |
-| `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |
+| `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage. The bytes count the blocks that were written, not whole segments; 3.28 |
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
 | `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
 | `churnfs_volume_serving` | gauge | 1 while requests are answered, 0 while clients are told to wait |
