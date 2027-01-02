@@ -2,7 +2,7 @@
 //! volumes (item 3.36). It comes back at once, and the volumes are where the
 //! decision wants them, with every change that the log had confirmed.
 //!
-//! Most tests ask the log themselves and need no client.
+//! The tests ask the log themselves. A client is there only to make the volume use it.
 //! Nobody is silent for long enough here to be taken for dead: a node that gives a
 //! volume away or opens it again can do so only because its session goes on.
 
@@ -21,6 +21,7 @@ use churnfs_object::keys::VolumeId;
 use churnfs_object::local_log::Outcome;
 use churnfs_object::namespace::{Control, ControlLog};
 use churnfs_object::{Bucket, LivenessPolicy, Manifest, ManifestLog, VolumeKeys};
+use common::Ops;
 use nodes::{Fate, Rig, RigOptions, ROOT};
 
 /// The last node is the controller, and is never hurt.
@@ -65,10 +66,16 @@ fn confirm(rig: &Rig, vol: usize, names: &[&str]) {
     let node = rig.owner(&rig.vols[vol].id);
     let m = rig.member(&node);
     let slot = m.node.shared.slots.get(&uuid).unwrap();
-    // The log may not get the changes at once.
+    // If the log is read only after the volume was opened, the volume gets it with the
+    // next change that a client waits for.
+    let mut client = rig.connect(vol);
     let mut n = 0;
     rig.until("a mark", |rig| {
         n += 1;
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.create_dir(format!("dir {n}").as_bytes(), 0o755);
+        client.check_ok(b"mkdir", ops);
         let mut fs = slot.fs.write().unwrap();
         make(&mut fs, &format!("before {n}"));
         fs.commit().unwrap();
