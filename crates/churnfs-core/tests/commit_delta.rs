@@ -7,7 +7,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
-use churnfs_core::block::BlockDevice;
+use churnfs_core::block::{BlockDevice, Committed};
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use churnfs_core::space::{BumpSpace, SpaceDelta};
 use churnfs_core::volume::{SinkError, VolumeCommit, VolumeSink, VolumeState};
@@ -41,10 +41,16 @@ impl BlockDevice for Disk {
     fn sync(&self) -> io::Result<()> {
         Ok(())
     }
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
         let live = self.log.live.lock().unwrap();
         live.iter().for_each(|(&s, l)| visit(s, l));
-        Ok(self.log.last_generation())
+        Ok(self.log.last_generation().map(|generation| Committed {
+            generation,
+            ..Committed::default()
+        }))
     }
 }
 

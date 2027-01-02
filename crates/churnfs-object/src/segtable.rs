@@ -1630,6 +1630,12 @@ impl TableRoot {
         self.first_own
     }
 
+    /// The first segment that the table may have. Below [`Self::first_own`] only
+    /// if segments of other volumes were copied into this one.
+    pub fn lowest(&self) -> u64 {
+        self.lowest
+    }
+
     pub fn next_pack(&self) -> u64 {
         self.next_pack
     }

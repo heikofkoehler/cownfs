@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use churnfs_core::engine::{ChangeLog, Fs, FsError};
+use churnfs_core::health::missing_object;
 use churnfs_core::space::{ranges_of, BumpSpace};
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{
@@ -32,8 +33,8 @@ use crate::keys::{VolumeId, VolumeKeys};
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
-    CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver,
-    TreeRoot,
+    entry_key, CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots,
+    TakeOver, TreeRoot,
 };
 use crate::node_log::{MarkState, VolumeLog};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
@@ -51,7 +52,7 @@ pub use compact::compactions_waiting;
 /// are never reused, so this only has to keep byte offsets in range.
 pub const VOLUME_BLOCK_LIMIT: u64 = 1 << 50;
 
-const NS_PER_SEC: u64 = 1_000_000_000;
+pub(crate) const NS_PER_SEC: u64 = 1_000_000_000;
 
 fn io_err(e: io::Error) -> FsError {
     FsError::Store(StoreError::Io(e))
@@ -73,7 +74,7 @@ fn to_root(r: &TreeRoot) -> RootState {
     }
 }
 
-fn from_root(r: &RootState) -> TreeRoot {
+pub(crate) fn from_root(r: &RootState) -> TreeRoot {
     TreeRoot {
         block: r.block,
         gen: r.gen,
@@ -194,18 +195,34 @@ fn change_live(m: &mut Manifest, c: &VolumeCommit, packs: &[PackPlan]) -> io::Re
     if let Some(segno) = places.keys().next() {
         return bad(format!("segment {segno} is in a pack, but not added"));
     }
-    let mut last = 0;
+    // What a branch frees of other volumes is in no segment of its table.
+    let own_from = table.first_own() * sb;
+    let (mut last, mut gone) = (0, 0);
     for r in &c.delta.freed {
         if r.start < last || r.start >= r.end || r.end > end {
             return bad(format!("freed blocks {r:?} out of order"));
         }
         last = r.end;
+        gone += r.end.min(own_from).saturating_sub(r.start);
         let (block, len) = (r.start, r.end - r.start);
         table.record(Change::Free { block, len }).map_err(refused)?;
     }
-    let live = table.live_blocks();
-    if table.first_own() == 0 && live != c.totals.in_use {
-        return bad(format!("{live} live blocks, {} in use", c.totals.in_use));
+    let (live, apart) = (table.live_blocks(), table.lowest() == table.first_own());
+    let mut inherited = 0;
+    if let Some(l) = &mut m.lineage {
+        if !l.ancestors.is_empty() {
+            let Some(left) = l.inherited.checked_sub(gone) else {
+                return bad(format!("{gone} of {} inherited blocks freed", l.inherited));
+            };
+            l.inherited = left;
+        }
+        inherited = l.inherited;
+    }
+    if apart && live + inherited != c.totals.in_use {
+        return bad(format!(
+            "{live} live blocks and {inherited} inherited, {} in use",
+            c.totals.in_use
+        ));
     }
     Ok(())
 }
@@ -1892,6 +1909,9 @@ pub(crate) fn open_volume_with(
     if !head.writable && gen.is_none_or(|g| g == head.generation) {
         return Err(wrong_format());
     }
+    if session != 0 {
+        not_a_branch(&head)?;
+    }
     let how = |head: &Manifest| {
         Ok(TakeOver {
             owner,
@@ -1933,6 +1953,68 @@ pub(crate) fn open_volume_with(
 pub(crate) fn wrong_format() -> FsError {
     let what = "the manifest has sections or trees that this build does not know";
     FsError::IncompatibleFeature(what.into())
+}
+
+/// A server does not open a branch yet: its reads would fail once its parent
+/// moved a segment or replaced a page of its table (item V4.4 of
+/// `docs/plan.md`).
+pub(crate) fn not_a_branch(m: &Manifest) -> Result<(), FsError> {
+    match m.ancestors().is_empty() {
+        true => Ok(()),
+        false => Err(FsError::IncompatibleFeature(format!(
+            "volume {} is a branch of another one, which this build does not serve (item V4.4 \
+             of the plan)",
+            m.volume()
+        ))),
+    }
+}
+
+/// Make `id` a branch of snapshot `snap` of volume `parent`, for tests: nothing
+/// keeps the snapshot for it. `blocks`: its size, if not that of the parent.
+/// Fails with [`FsError::AlreadyExists`] if the volume exists and was not made
+/// by the same call.
+#[doc(hidden)]
+pub fn debug_create_branch(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    parent: VolumeId,
+    snap: u64,
+    id: VolumeId,
+    node: &str,
+    blocks: Option<u64>,
+) -> Result<Manifest, FsError> {
+    let keys = VolumeKeys::new(root, id).map_err(io_err)?;
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    // Manifest 1 of an older volume may be trimmed.
+    let head = log.head(0).map_err(io_err)?;
+    if head.is_some_and(|m| m.generation > 1) {
+        return Err(FsError::AlreadyExists);
+    }
+    let start = || {
+        let (fs, m) = open_volume_read_only(Arc::clone(&bucket), root, parent, None)?;
+        Ok::<_, FsError>((fs.snapshot_start(snap)?, m))
+    };
+    let mut found = start();
+    for _ in 1..8 {
+        // The parent went on and deleted what this generation has.
+        let gone = |e: &FsError| match e {
+            FsError::Store(StoreError::Io(e)) => missing_object(e).is_some(),
+            _ => false,
+        };
+        if !found.as_ref().is_err_and(gone) {
+            break;
+        }
+        found = start();
+    }
+    let (start, of) = found?;
+    let entry = entry_key(snap, 0);
+    let m = Manifest::branch_of(&of, entry, &start, id, node, 0, blocks);
+    let m = m.map_err(FsError::Invalid)?;
+    match log.create(&m) {
+        Ok(()) => Ok(m),
+        Err(CommitError::Fenced) => Err(FsError::AlreadyExists),
+        Err(e) => Err(commit_err(e)),
+    }
 }
 
 /// Open a committed generation of `vol_id` read-only: the newest one,
@@ -2043,6 +2125,7 @@ mod tests {
     use churnfs_core::engine::ROOT_INO;
     use churnfs_core::space::{AddedSegment, BlockUse, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
+    use std::ops::Range;
     use std::rc::Rc;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -2268,6 +2351,69 @@ mod tests {
         check("generation 8 of a new volume", &c);
         c.meta.generation = 1;
         manifest_from_state(&genesis, &c, &[]).unwrap();
+    }
+
+    /// What a branch frees below its first own segment lowers the number of
+    /// inherited blocks, what it frees above does not, and a range may be on
+    /// both sides.
+    #[test]
+    fn freed_inherited_blocks_lower_the_counter() {
+        use crate::manifest::{entry_key, Ancestor, Lineage};
+        // Segments 0 to 2 are of the parent, which has 100 blocks for us.
+        let (mut base, mut c) = base_and_commit();
+        let node = TreeRoot {
+            live_nodes: 1,
+            ..TreeRoot::default()
+        };
+        for r in [
+            &mut base.roots.inodes,
+            &mut base.roots.dirs,
+            &mut base.roots.extents,
+        ] {
+            *r = node;
+        }
+        let volume = [1; 16];
+        base.lineage = Some(Lineage {
+            inherited: 100,
+            ancestors: vec![Ancestor { volume, end: 3 }],
+            entry: entry_key(1, 0),
+        });
+        let mut t = TableRoot::new(512, 3);
+        let (segno, held, live) = (3, 512, Live::first(10));
+        let (at, dead) = (at_epoch(1), None);
+        let entry = Entry {
+            held,
+            live,
+            at,
+            dead,
+        };
+        t.record(Change::Add { segno, entry }).unwrap();
+        base.table = Arc::new(t);
+        base.blocks_in_use = 110;
+        base.validate().unwrap();
+        c.meta.roots = state_from_manifest(&base).unwrap().meta.roots;
+        let own = 20 + 10;
+        let mut freed = |ranges: &[Range<u64>], in_use| {
+            c.delta.freed = ranges.to_vec();
+            c.totals.in_use = in_use;
+            let m = manifest_from_state(&base, &c, &[])?;
+            m.validate().unwrap();
+            m.check_follows(&base).unwrap();
+            Ok::<_, io::Error>((m.inherited(), m.table.live_blocks()))
+        };
+        let start = 3 * 512;
+        assert_eq!(freed(&[], 130).unwrap(), (100, own));
+        assert_eq!(freed(&[7..9, 600..601], 127).unwrap(), (97, own));
+        let above = start + 2..start + 6;
+        assert_eq!(freed(&[above], 126).unwrap(), (100, own - 4));
+        let across = start - 2..start + 3;
+        assert_eq!(freed(&[5..6, across], 124).unwrap(), (97, own - 3));
+        assert_eq!(freed(&[0..100], 30).unwrap(), (0, own));
+        // More than it had, and a wrong sum.
+        for (ranges, in_use) in [(0..101, 29), (0..1, 130), (0..1, 128)] {
+            let e = freed(std::slice::from_ref(&ranges), in_use).unwrap_err();
+            assert!(e.to_string().contains("contradicts"), "{ranges:?}: {e}");
+        }
     }
 
     /// The commit of `base_and_commit` with segments 6 to 9 in addition, of

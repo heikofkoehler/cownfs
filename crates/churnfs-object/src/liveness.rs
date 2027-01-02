@@ -91,7 +91,8 @@ use crate::keys::{ClusterKeys, VolumeId, VolumeKeys};
 use crate::local_log::{LastBeat, LogId, Place};
 use crate::manifest::{Manifest, ManifestLog, MarkFate};
 use crate::volume::{
-    once_a_minute, open_volume_read_only, open_volume_with, wrong_format, ObjectVolume, Stamp,
+    not_a_branch, once_a_minute, open_volume_read_only, open_volume_with, wrong_format,
+    ObjectVolume, Stamp,
 };
 use crate::Bucket;
 
@@ -1340,6 +1341,7 @@ impl<'a> Waiter<'a> {
         if !head.writable {
             return Err(wrong_format());
         }
+        not_a_branch(&head)?;
         Ok(head)
     }
 

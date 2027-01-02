@@ -156,7 +156,7 @@ impl Drop for Gone {
 
 /// An error that several callers get. It shows itself as the original.
 #[derive(Clone)]
-struct SharedError(Arc<io::Error>);
+pub(crate) struct SharedError(pub Arc<io::Error>);
 
 impl fmt::Debug for SharedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,8 +184,14 @@ impl std::error::Error for SharedError {
 type Loaded = Option<Cached>;
 type Outcome = Result<Loaded, SharedError>;
 
+impl SharedError {
+    pub fn hand_out(&self) -> io::Error {
+        io::Error::new(self.0.kind(), self.clone())
+    }
+}
+
 fn hand_out(outcome: Outcome) -> io::Result<Loaded> {
-    outcome.map_err(|e| io::Error::new(e.0.kind(), e))
+    outcome.map_err(|e| e.hand_out())
 }
 
 /// A running download, and its result for those who wait for it.

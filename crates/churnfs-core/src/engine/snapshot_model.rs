@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use super::dead_lists::{LIMITS, T_DEAD};
 use super::snapshots::{SnapInfo, SNAPS_END, WRONG, WRONG_LIMIT};
 use super::*;
+use crate::block::Committed;
 use crate::space::{BumpSpace, SpaceTotals};
 use crate::volume::{SinkError, SnapHead, VolumeCommit, VolumeMeta, VolumeSink, VolumeState};
 
@@ -31,6 +32,9 @@ struct Stored {
     sealed: u64,
     /// Of the last commit, as is the rest.
     live: BTreeSet<u64>,
+    /// What a branch still uses of its parent, all below `own_from`.
+    inherited: HashMap<u64, crate::Block>,
+    own_from: u64,
     last: Option<(VolumeMeta, SpaceTotals)>,
     /// What happens to the next commit.
     next: Answer,
@@ -56,6 +60,7 @@ impl BlockDevice for Store {
     fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
         let s = self.0.lock().unwrap();
         let block = s.buffered.get(&n).or_else(|| s.blocks.get(&n));
+        let block = block.or_else(|| s.inherited.get(&n));
         *buf = *block.ok_or_else(|| io::Error::other(format!("block {n} is gone")))?;
         Ok(())
     }
@@ -73,7 +78,10 @@ impl BlockDevice for Store {
         s.buffered.retain(|n, _| *n >= sealed);
         Ok(())
     }
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
         let s = self.0.lock().unwrap();
         let mut segments: BTreeMap<u64, [u64; 8]> = BTreeMap::new();
         for b in &s.live {
@@ -82,7 +90,11 @@ impl BlockDevice for Store {
         segments
             .iter()
             .for_each(|(segno, live)| visit(*segno, live));
-        Ok(s.last.as_ref().map(|(meta, _)| meta.generation))
+        Ok(s.last.as_ref().map(|(meta, _)| Committed {
+            generation: meta.generation,
+            own_from: s.own_from,
+            inherited: s.inherited.len() as u64,
+        }))
     }
 }
 
@@ -108,10 +120,11 @@ impl VolumeSink for Store {
             }
         }
         for b in c.delta.freed.iter().cloned().flatten() {
-            assert!(s.live.remove(&b), "block {b} is freed twice");
+            let used = s.live.remove(&b) || s.inherited.remove(&b).is_some();
+            assert!(used, "block {b} is freed twice");
             s.blocks.remove(&b);
         }
-        assert_eq!(s.live.len() as u64, c.totals.in_use);
+        assert_eq!((s.live.len() + s.inherited.len()) as u64, c.totals.in_use);
         s.last = Some((c.meta.clone(), c.totals));
         match answer {
             Answer::Lost => failed(),
@@ -172,6 +185,60 @@ fn volume() -> (Arc<Store>, Fs) {
     let store = Arc::new(Store::default());
     let fs = Fs::format_volume(store.clone(), store.clone(), [1; 16], SEGMENT, SIZE).unwrap();
     (store, fs)
+}
+
+/// The first commit of a branch of snapshot `id`. Of its parent it has the
+/// blocks of the snapshot and no others.
+fn branch_of(parent: &Fs, id: u64, size: u64) -> Arc<Store> {
+    let start = parent.snapshot_start(id).unwrap();
+    let (inodes, dirs, extents) = parent.snap_trees(id).unwrap();
+    let nodes = [inodes.verify(), dirs.verify(), extents.verify()];
+    let nodes = nodes.into_iter().flat_map(|ids| ids.unwrap());
+    let extents = extents.to_sorted_vec().unwrap();
+    let data = extents
+        .iter()
+        .flat_map(|(_, e)| e.blk..e.blk + e.len as u64);
+    let read = |n| {
+        let mut block = [0; B];
+        parent.dev.read_block(n, &mut block).unwrap();
+        (n, block)
+    };
+    let inherited: HashMap<_, _> = nodes.map(|id| id.idx).chain(data).map(read).collect();
+    let info = start.info;
+    let counted = info.nodes.iter().sum::<u64>() + info.data_blocks;
+    assert_eq!(counted, inherited.len() as u64);
+    assert!(inherited.keys().all(|b| *b < info.boundary));
+    let [inodes, dirs, extents] = start.roots;
+    let meta = VolumeMeta {
+        generation: 1,
+        uuid: [2; 16],
+        name_key: parent.sb.name_key,
+        roots: vec![
+            (crate::volume::tree::INODES, inodes),
+            (crate::volume::tree::DIRS, dirs),
+            (crate::volume::tree::EXTENTS, extents),
+            (crate::volume::tree::SNAPS, RootState::default()),
+        ],
+        next_inode: info.next_inode,
+        next_snap: 1,
+        deferred_free: Default::default(),
+        ts_high_water_secs: info.time_high_water,
+        change_counter: info.change_counter,
+        quota_usage: info.usage,
+        snaps: SnapHead::default(),
+    };
+    let totals = SpaceTotals {
+        logical_size: size,
+        next_block: info.boundary,
+        in_use: counted,
+    };
+    Arc::new(Store(Mutex::new(Stored {
+        inherited,
+        own_from: info.boundary,
+        sealed: info.boundary,
+        last: Some((meta, totals)),
+        ..Stored::default()
+    })))
 }
 
 type Files = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -279,6 +346,21 @@ impl Model {
 
     fn in_flight(&self) -> bool {
         self.fs.commit_parts.inflight.lock().unwrap().is_some()
+    }
+
+    /// Go on in a branch of snapshot `id`, which a commit has. Returns the
+    /// volume that it is of.
+    fn become_branch(&mut self, id: u64) -> (Arc<Store>, Fs) {
+        let store = branch_of(&self.fs, id, SIZE);
+        let parent = std::mem::replace(&mut self.store, store);
+        let fs = std::mem::replace(&mut self.fs, self.store.open());
+        self.now = World {
+            files: self.now.snaps[&id].files.clone(),
+            snaps: BTreeMap::new(),
+        };
+        self.staged.clear();
+        self.staged(self.fs.generation());
+        (parent, fs)
     }
 
     /// Put a commit in flight, if there is none and something to commit.
@@ -497,7 +579,8 @@ impl Model {
         let stored = self.store.0.lock().unwrap();
         // The last commit freed blocks of the one before.
         let waiting = self.fs.deferred_queue_depth();
-        assert_eq!(stored.live.len(), live.len() + waiting.0 + waiting.1);
+        let in_use = stored.live.len() + stored.inherited.len();
+        assert_eq!(in_use, live.len() + waiting.0 + waiting.1);
         assert_eq!(waiting, (0, 0));
     }
 }
@@ -510,16 +593,50 @@ impl Drop for Model {
     }
 }
 
-fn random_steps(seed: u64, steps: usize, rule: Rule) {
+/// Less than `n` each time.
+fn random(seed: u64) -> impl FnMut(usize) -> usize {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut rnd = move |n: usize| {
+    move |n: usize| {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         (x >> 8) as usize % n
-    };
+    }
+}
+
+fn random_steps(seed: u64, steps: usize, rule: Rule) {
+    let mut rnd = random(seed);
     let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
     let mut m = Model::new(rule, rows, blocks);
+    random_steps_of(&mut m, steps, &mut rnd);
+    end(&mut m);
+}
+
+/// The same in a branch of a volume with such a history, and in a branch of
+/// that one.
+fn random_steps_in_a_branch(seed: u64, steps: usize) {
+    let mut rnd = random(seed);
+    let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
+    let mut m = Model::new(Rule::Right, rows, blocks);
+    for _ in 0..2 {
+        random_steps_of(&mut m, steps, &mut rnd);
+        // Some were never in a commit before the snapshot is.
+        if rnd(2) > 0 {
+            m.write(b"a", rnd(9 * B), &vec![9; 3 * B]);
+        }
+        let id = m.snapshot();
+        m.commit();
+        m.commit();
+        m.become_branch(id);
+        m.check_all();
+        m.crash();
+    }
+    random_steps_of(&mut m, steps, &mut rnd);
+    end(&mut m);
+}
+
+fn random_steps_of(m: &mut Model, steps: usize, rnd: &mut impl FnMut(usize) -> usize) {
+    let rule = m.rule;
     for step in 0..steps {
         m.set_rule();
         let names: Vec<Vec<u8>> = m.now.files.keys().cloned().collect();
@@ -611,6 +728,9 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
             }
         }
     }
+}
+
+fn end(m: &mut Model) {
     m.commit();
     m.check_all();
     m.delete_all();
@@ -619,14 +739,14 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
 }
 
 /// Run the seeds for which `more` is true. Returns their number.
-fn seeds(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
+fn seeds(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync, of: fn(u64, usize)) -> u64 {
     let (more, run) = (&more, &AtomicU64::new(0));
     std::thread::scope(|s| {
         for from in first..first + 4 {
             s.spawn(move || {
                 for seed in (from..).step_by(4).take_while(|seed| more(*seed)) {
                     run.fetch_add(1, SeqCst);
-                    let run = || random_steps(seed, steps, Rule::Right);
+                    let run = || of(seed, steps);
                     if let Err(e) = std::panic::catch_unwind(run) {
                         eprintln!("seed {seed}, {steps} steps");
                         std::panic::resume_unwind(e);
@@ -640,7 +760,76 @@ fn seeds(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
 
 #[test]
 fn random_orders_against_whole_copies() {
-    seeds(0, 100, |seed| seed < 200);
+    let of = |seed, steps| random_steps(seed, steps, Rule::Right);
+    seeds(0, 100, |seed| seed < 200, of);
+}
+
+#[test]
+fn random_orders_in_a_branch() {
+    seeds(0, 50, |seed| seed < 120, random_steps_in_a_branch);
+}
+
+/// A branch has no tree of snapshots, and each open makes one. The first
+/// commit stores it, and nothing else is ever committed without a change.
+#[test]
+fn an_opened_branch_commits_its_empty_tree_once() {
+    let mut m = Model::new(Rule::Right, 10, 10);
+    m.write(b"a", 0, &[1; 20 * B]);
+    m.write(b"b", 0, &[2; 3 * B]);
+    let id = m.snapshot();
+    m.commit();
+    m.become_branch(id);
+    let first = m.store.last();
+    for _ in 0..3 {
+        m.crash();
+        m.check_all();
+        assert_eq!(m.store.last(), first);
+    }
+
+    // Without a sink nothing is stored.
+    let read_only = Fs::open_volume(m.store.clone(), None, &m.store.state()).unwrap();
+    assert!(read_only.snapshot_list().unwrap().is_empty());
+    let (a, _) = read_only.lookup(ROOT_INO, b"a").unwrap().unwrap();
+    assert_eq!(read_only.read(a, 0, 20 * B).unwrap(), [1; 20 * B]);
+    read_only.check().unwrap();
+
+    // Also if nothing fits into the volume any more.
+    m.store
+        .0
+        .lock()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .1
+        .logical_size = 1;
+    m.crash();
+    let full = m.fs.write(a, 0, &[3; B]);
+    assert!(matches!(full, Err(FsError::NoSpace)), "{full:?}");
+    m.crash();
+    for expected in [2, 2, 2] {
+        while m.fs.prepare_sync().unwrap().is_some() {
+            m.staged(m.fs.generation() + 1);
+            assert!(m.finish());
+        }
+        assert_eq!(m.store.generation(), expected);
+        m.check_all();
+        m.crash();
+    }
+    let (meta, totals) = m.store.last();
+    let snaps = meta.root(crate::volume::tree::SNAPS).unwrap();
+    assert_eq!((snaps.len, snaps.live_nodes), (0, 1));
+    let own_from = m.store.0.lock().unwrap().own_from;
+    assert_eq!(totals.next_block, own_from + SEGMENT);
+
+    // The other trees of a volume have a root.
+    for tree in 0..3 {
+        let mut state = m.store.state();
+        state.meta.roots[tree].1 = RootState::default();
+        let refused = Fs::open_volume(m.store.clone(), None, &state).err();
+        let refused = refused.expect("refused").to_string();
+        assert!(refused.contains("has no root of tree"), "{refused}");
+    }
 }
 
 /// New random seeds for CHURNFS_SNAPSHOT_SECS seconds (default 60), or only the
@@ -650,13 +839,20 @@ fn random_orders_against_whole_copies() {
 fn random_orders_against_whole_copies_nightly() {
     let env = |name| Some(std::env::var(name).ok()?.parse::<u64>().expect(name));
     if let Some(seed) = env("CHURNFS_SNAPSHOT_SEED") {
-        return random_steps(seed, 300, Rule::Right);
+        return match seed % 8 {
+            0..4 => random_steps(seed, 300, Rule::Right),
+            _ => random_steps_in_a_branch(seed, 100),
+        };
     }
     let limit = Duration::from_secs(env("CHURNFS_SNAPSHOT_SECS").unwrap_or(60));
     let first = RandomState::new().build_hasher().finish() >> 32;
     println!("snapshot model: seeds from {first}");
     let begin = Instant::now();
-    let n = seeds(first, 300, |_| begin.elapsed() < limit);
+    let of = |seed, steps| match seed % 8 {
+        0..4 => random_steps(seed, steps, Rule::Right),
+        _ => random_steps_in_a_branch(seed, steps / 3),
+    };
+    let n = seeds(first, 300, |_| begin.elapsed() < limit, of);
     println!("snapshot model: {n} seeds of the engine checked");
 }
 

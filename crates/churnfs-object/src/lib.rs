@@ -39,6 +39,7 @@ pub mod caslog;
 pub mod fault;
 pub mod gc;
 pub mod keys;
+mod lineage;
 pub mod liveness;
 pub mod local_log;
 pub mod manifest;
@@ -70,10 +71,12 @@ pub use caslog::{CasError, CasLog};
 pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeId, VolumeKeys};
+#[doc(hidden)]
+pub use lineage::debug_origins;
 pub use liveness::{
     acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
 };
-pub use manifest::{CommitError, Loss, Manifest, ManifestLog};
+pub use manifest::{Ancestor, CommitError, Lineage, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use metered::{MeteredBucket, StoreStats};
 pub use names::VolumeRef;
@@ -85,6 +88,8 @@ pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheS
 pub use segment::{SegmentDevice, TableView};
 pub use store_check::check_conditional_writes;
 pub use uri::VolumeUri;
+#[doc(hidden)]
+pub use volume::debug_create_branch;
 pub use volume::{
     compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,
     open_volume_read_only, ObjectVolume, VolumeStats,
