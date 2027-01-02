@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{Claim, SessionObject, SessionState};
 use churnfs_object::namespace::{Control, Namespace};
 use churnfs_object::pins::Pin;
@@ -80,7 +81,8 @@ fn image_tags() {
 fn object_volume_tags() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) =
-        churnfs_object::create_volume(Arc::clone(&bucket), "r", "v", "n", 1 << 16).unwrap();
+        churnfs_object::create_volume(Arc::clone(&bucket), "r", test_id("v"), "n", 1 << 16)
+            .unwrap();
     sink.set_gc_policy(churnfs_object::GcPolicy {
         merge_after: Duration::ZERO,
         ..Default::default()
@@ -97,11 +99,13 @@ fn object_volume_tags() {
     }
     let head = |key: &str| bucket.get(key).unwrap().unwrap()[..8].to_vec();
 
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let manifests = bucket.list_after(&keys.manifest_dir(), None).unwrap();
     assert!(!manifests.is_empty());
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
+        let version = &bucket.get(m).unwrap().unwrap()[8..12];
+        assert_eq!(version, [3, 0, 0, 0], "{m}");
     }
     let pages = bucket.list_after(&keys.page_root(), None).unwrap();
     assert!(!pages.is_empty());
@@ -186,13 +190,28 @@ fn text_record_tags() {
         generation: 3,
         ..Namespace::default()
     };
-    assert_eq!(ns.encode(), b"cowns1 3\n");
+    assert_eq!(ns.encode(), b"cowns2 3\n");
     let ctl = Control {
         generation: 4,
         controller: "n".into(),
         assignments: BTreeMap::new(),
     };
     assert_eq!(ctl.encode(), b"cowctl1 4 n\n");
+}
+
+/// A name outside a cluster, in use and given back.
+#[test]
+fn name_tags() {
+    use churnfs_object::names::{claim, release};
+    let store = MemObjectStore::new();
+    let said = || String::from_utf8(store.get("r/names/a").unwrap().unwrap()).unwrap();
+    claim(&store, "r", "a", test_id("v")).unwrap();
+    assert_eq!(said(), "cowname1 76000000000000000000000000000000\n");
+    release(&store, "r", "a", test_id("v")).unwrap();
+    assert_eq!(
+        said(),
+        "cowname1 free was=76000000000000000000000000000000\n"
+    );
 }
 
 #[test]

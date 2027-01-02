@@ -26,7 +26,7 @@ docker compose -f deploy/compose.yaml up -d --wait
 
 # A volume of 10 GiB, which appears at /vol1
 docker compose -f deploy/compose.yaml run --rm tools \
-    churnfs-mkfs --size 10G s3://churnfs/ns/vol1 --junction vol1
+    churnfs-mkfs --size 10G --cluster s3://churnfs/ns/vol1
 
 # On the same Linux machine. Either node will do, 10.213.78.12 too
 sudo mkdir -p /mnt/churn
@@ -69,7 +69,7 @@ sudo systemctl daemon-reload
 
 # Once for each volume, with the keys from the same file
 sudo systemd-run --pipe --wait -p User=churnfs -p EnvironmentFile=/etc/churnfs/n1.env \
-    /usr/local/bin/churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction vol1
+    /usr/local/bin/churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/vol1
 
 sudo systemctl enable --now churnfs@n1
 curl http://127.0.0.1:3049/healthz      # answers once the server serves

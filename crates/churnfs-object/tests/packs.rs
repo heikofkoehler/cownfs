@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::BlockDevice;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
+use churnfs_object::keys::test_id;
 use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segment::{PACK_SEGMENT_BLOCKS, TRAILER_LEN};
 use churnfs_object::segtable::{Location, ObjectName};
@@ -123,11 +124,11 @@ fn no_merges() -> GcPolicy {
 }
 
 fn keys() -> VolumeKeys {
-    VolumeKeys::new("r", "v").unwrap()
+    VolumeKeys::new("r", test_id("v")).unwrap()
 }
 
 fn volume(bucket: Arc<dyn Bucket>, policy: GcPolicy) -> (Fs, Arc<ObjectVolume>) {
-    let (fs, sink) = create_volume(bucket, "r", "v", "n1", SIZE).unwrap();
+    let (fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", SIZE).unwrap();
     sink.wait_gc();
     sink.set_gc_policy(policy);
     (fs, sink)
@@ -195,7 +196,7 @@ fn table(bucket: &dyn Bucket, sink: &ObjectVolume) -> Table {
 
 /// Nothing is missing or left over, and all trees are right.
 fn assert_clean(bucket: &Arc<dyn Bucket>) {
-    let (fs, m) = open_volume_read_only(bucket.clone(), "r", "v", None).unwrap();
+    let (fs, m) = open_volume_read_only(bucket.clone(), "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     let a = audit_segments(bucket, &keys(), &m).unwrap();
     assert_eq!((a.missing, a.unreferenced), (vec![], vec![]));
@@ -219,7 +220,7 @@ fn short_segments_share_an_object() {
     fs.commit().unwrap();
     assert_eq!(log.created(), ["pack", "manifest"]);
     let store: Arc<dyn Bucket> = log.clone();
-    let (ro, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+    let (ro, m) = open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
     (0..5).for_each(|i| assert_file(&ro, &format!("f{i}"), 3, i));
     let packed = places(log.as_ref(), &sink);
     let packed = packed
@@ -305,7 +306,7 @@ fn one_short_segment_stays_alone() {
     let kinds: Vec<String> = created.iter().map(|c| kind(&c.1)).collect();
     assert_eq!(kinds, ["manifest", "pack", "pack", "seg"]);
     assert!(created.iter().all(|c| c.2 <= 1 << 20));
-    let (ro, _) = open_volume_read_only(log.clone(), "r", "v", None).unwrap();
+    let (ro, _) = open_volume_read_only(log.clone(), "r", test_id("v"), None).unwrap();
     (0..9).for_each(|i| assert_file(&ro, &format!("s{i}"), limit - 4, i));
     assert_file(&ro, "long", limit + 1, 2);
     assert_file(&ro, "longer", 400, 3);
@@ -356,7 +357,8 @@ fn a_retry_sends_the_same_packs() {
                     packs(log.as_ref()),
                     names.into_iter().cloned().collect::<Vec<_>>()
                 );
-                let (ro, _) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+                let (ro, _) =
+                    open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
                 for (i, n) in sizes.enumerate() {
                     assert_file(&ro, &format!("f{i}"), n, i as u8);
                 }
@@ -422,7 +424,7 @@ fn a_crash_after_the_upload() {
     drop((fs, sink));
     assert_eq!(packs(store.as_ref()).len(), 2);
 
-    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.wait_gc();
     sink.set_gc_policy(GcPolicy {
         settle_delay: HOUR,
@@ -459,7 +461,7 @@ fn orphans_are_found_on_demand() {
     three(&mut fs);
     let epoch = sink.last_manifest().epoch as u32;
     drop((fs, sink));
-    let (mut fs, _sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, _sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     write(&mut fs, "d", 2, 4);
     write(&mut fs, "e", 2, 4);
     fs.commit().unwrap();
@@ -498,7 +500,7 @@ fn a_pack_goes_with_its_last_segment() {
     let there = || store.get(&pack).unwrap().is_some();
     let gen = sink.last_manifest().generation;
     write_pin(store.as_ref(), &keys(), "reader", gen, HOUR).unwrap();
-    let reader = open_volume_read_only(store.clone(), "r", "v", Some(gen)).unwrap();
+    let reader = open_volume_read_only(store.clone(), "r", test_id("v"), Some(gen)).unwrap();
 
     for name in ["a", "b"] {
         fs.unlink(ROOT_INO, name.as_bytes()).unwrap();
@@ -631,7 +633,7 @@ fn a_failed_delete_is_repeated() {
         assert!(gone() && sink.stats().dead_packs == 0);
         // The record is there without the object.
         drop((fs, sink));
-        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         sink.set_gc_policy(manual());
         commits(&mut fs, &sink, 8);
         assert!(!recorded(&sink));

@@ -137,6 +137,7 @@ if given_up; then
   kill $logs 2>/dev/null
   echo "the container $NAME does not end: a program hangs in the kernel. Restart the machine."
   [[ $MAY_HANG -eq 1 ]] || exit 2
+  [[ $saved -eq 1 ]] || exit 2
   judge; exit
 fi
 wait $logs

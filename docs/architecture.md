@@ -675,8 +675,8 @@ flowchart TD
     end
     subgraph Bucket["One bucket"]
         Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>session: a lease per node<br/>members: table of nodes")]
-        VA[("vol/a<br/>manifests + segments")]
-        VB[("vol/b<br/>manifests + segments")]
+        VA[("vol/uuid of a<br/>manifests + segments")]
+        VB[("vol/uuid of b<br/>manifests + segments")]
     end
 
     Client -->|"(1) look up /b"| N1
@@ -690,8 +690,9 @@ flowchart TD
 ### Shared root and junctions
 
 The root is made up by the server and belongs to no volume. It has one entry,
-a **junction**, per volume: the volume made with `--junction b` appears as
-`/b`. Every node builds the same root from the junction table, a log in the
+a **junction**, per volume: the volume made as
+`churnfs-mkfs --cluster s3://bucket/root/b` appears as `/b`. The junction is the only
+name of the volume, and leads to its uuid. Every node builds the same root from the junction table, a log in the
 bucket. Once per round (2 s) each node looks whether there is a newer
 one, and reads it only then; a round without a change costs the same with any number
 of junctions. A listing goes on where it was when junctions are added or removed
@@ -699,6 +700,29 @@ between its pages, also on another node.
 
 The root holds only junctions, and there is one level of them. Rename and hard
 links work within a volume, not between two.
+
+### Names and uuids
+
+The keys of a volume in the bucket have its random uuid
+([layout](storage-layout.md#the-object-volume)), and every manifest is checked against
+the key it was read from. Two things lead to the uuid: a filehandle has it, and a name.
+In a cluster the name is the junction. A volume of a server alone has a
+[small object](storage-layout.md#names) for it, which a program reads once, when it
+starts. Programs take the uuid instead of a name everywhere, and never look for a name
+in the other of the two places: `--cluster` says which one is meant.
+
+Both can be under one root, but the servers should not be: a server without `--cluster`
+writes a session like every node, and the controller cannot tell the two apart. It counts
+that server as a free node and may assign a volume to it, which then nobody serves. So a
+volume of a server alone belongs under another root, until
+[item 4.16](plan-items.md#416-placement-by-request-home-nodes-limits-drain-l).
+
+`churnfs-mkfs` makes the volume first, a whole copy when it splits one, and then
+gives it the name. If it dies in between, a volume without a name is left, which
+nobody uses and nobody deletes yet
+([item 7.2](plan-items.md#72-retiring-a-node-removing-broken-volumes-slow-audit-m)). Of
+two that want the same name at once, one gets it, and the other says so and prints
+the uuid of the volume that it made in vain.
 
 ### Finding the owner
 
@@ -785,8 +809,8 @@ never serve at once is written down in
 ([model.rs](../crates/churnfs-object/src/liveness/model.rs)) goes through every
 order of the steps.
 
-Before a node takes a volume, it checks that the volume has the uuid of the
-junction, that this version of the program can write it, and that its root can be
+Before a node takes a volume, it checks that the manifest is that of this volume,
+that this version of the program can write it, and that its root can be
 read. If not, it writes nothing, and the owner goes on.
 
 **Numbers skip ahead.** Clients see a new file before it is stored, and keep its
@@ -845,8 +869,8 @@ ended an hour ago. It reads a volume's manifest only to place the volume, and on
 while a node is free. If that fails, the volume waits for 30 rounds, at most a
 minute, and the others go on.
 
-A node that cannot take its volume over, for example because the junction names
-another uuid, tries again after 2 s, then after 4 s, and so on up to a minute. It
+A node that cannot take its volume over, for example because its
+newest manifest is damaged, tries again after 2 s, then after 4 s, and so on up to a minute. It
 logs an error again only if it is another one.
 
 | Event | What happens | NFS opens and locks |

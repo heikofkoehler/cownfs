@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_object::{open_volume, Bucket, S3Bucket, VolumeKeys};
+use churnfs_object::{open_volume, Bucket, S3Bucket, VolumeId, VolumeKeys};
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
 const FILE_SYNC4: u32 = 2;
@@ -227,10 +227,13 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
 
     // Restart of a after a crash: once the first process has surely ended, the
-    // next one takes the volume over and keeps the data.
+    // next one takes the volume over and keeps the data. This one is told the
+    // uuid and not the name.
     drop(ca);
     drop(a);
-    a = Server::start_with(&uri, "node-a", FAST);
+    let id = VolumeId(uuid).to_string();
+    let by_uuid = format!("{}/{id}", uri.rsplit_once('/').unwrap().0);
+    a = Server::start_with(&by_uuid, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     assert_eq!(root_uuid(&mut ca), uuid, "uuid is the volume's");
     let ino = lookup_ino(&mut ca, &uuid, b"from-a");
@@ -269,6 +272,10 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     // fsck reads the newest generation without taking ownership.
     let out = run("churnfs-fsck", &[&uri]);
     let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with(&format!("volume: {uri} is {id}\n")));
+    let same = run("churnfs-fsck", &[&by_uuid]);
+    let same = String::from_utf8_lossy(&same.stdout).replace(&by_uuid, &uri);
+    assert_eq!(same, text);
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");
     assert!(text.contains("trees OK"), "{text}");
@@ -300,8 +307,10 @@ fn fsck_deletes_what_an_earlier_owner_left() {
         .unwrap(),
     );
     // mkfs was the first owner.
-    drop(open_volume(store.clone(), "p70", &vol, "n2").unwrap());
-    let keys = VolumeKeys::new("p70", &vol).unwrap();
+    let found = churnfs_object::names::look_up(store.as_ref(), "p70", &vol).unwrap();
+    let id = found.expect("mkfs gave it the name");
+    drop(open_volume(store.clone(), "p70", id, "n2").unwrap());
+    let keys = VolumeKeys::new("p70", id).unwrap();
     let (old, new) = (keys.segment(1, 0x999), keys.segment(2, 0x999));
     for k in [&old, &new] {
         store.put_create(k, vec![7; 100]).unwrap();
@@ -604,13 +613,15 @@ fn planned_move_to_a_standby() {
             .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
             .sum()
     };
+    let of_volume = format!("volume=\"{}\"", VolumeId(uuid));
+    let of_volume = of_volume.as_str();
     assert!(
-        sum("churnfs_volume_commits_total", "volume=\"vol1\"") >= 1.0,
+        sum("churnfs_volume_commits_total", of_volume) >= 1.0,
         "{text}"
     );
     for (series, label) in [
-        ("churnfs_volume_serving", "volume=\"vol1\""),
-        ("churnfs_volume_seconds_since_confirmed", "volume=\"vol1\""),
+        ("churnfs_volume_serving", of_volume),
+        ("churnfs_volume_seconds_since_confirmed", of_volume),
         ("churnfs_s3_calls_total", "kind=\"manifest\""),
         ("churnfs_s3_calls_total", "kind=\"heartbeat\""),
         ("churnfs_s3_calls_total", "handle=\"liveness\""),

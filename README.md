@@ -76,7 +76,8 @@ milestones, the order of work and what is done: [docs/plan.md](docs/plan.md).
 ## Storage backends
 
 `churnfs-mkfs`, `churnfs-server` and `churnfs-fsck` take either an image path or
-an `s3://bucket/[root/]volume` URI.
+an `s3://bucket/[root/]volume` URI. The last part is the name of the volume or its
+uuid, which `churnfs-mkfs` prints. A new volume needs a name and gets a random uuid.
 
 | | File | Object |
 |---|---|---|
@@ -210,8 +211,14 @@ life of a node have shorter ones of their own:
 ### Cluster namespace
 
 `--cluster` serves many object volumes as one namespace from a set of
-nodes. Each volume is made with `churnfs-mkfs --junction NAME`, which puts it
-at `/NAME` in the shared root.
+nodes. Each volume is made with `churnfs-mkfs --cluster s3://BUCKET/ROOT/NAME`, which
+puts it at `/NAME` in the shared root. `churnfs-fsck` needs `--cluster` too for such a
+name. Without it a name is that of a volume outside the cluster; a uuid works with and
+without.
+
+Do not leave a server without `--cluster` running on the root of a cluster: the controller
+takes it for a node and may assign a volume to it, which then nobody serves. Keep volumes of
+a server alone under another root.
 
 - **Shared root**: mount any node. It refers the client to the node that owns a
   volume, and the Linux client follows by itself.
@@ -219,11 +226,11 @@ at `/NAME` in the shared root.
   live node. How this works, and what happens when a node crashes, is in
   [docs/architecture.md](docs/architecture.md#global-namespace).
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
-  port, from the node itself or with a token. The old owner hands the volume
+  port, where `<v>` is a name in the shared root or a uuid, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
   period (about 2 s).
-- **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
-  copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
+- **Split**: `churnfs-mkfs --cluster s3://BUCKET/ROOT/NEW --split-from VOL --path DIR`
+  copies `DIR` of the volume at `/VOL` into a new volume at `/NEW`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
   there after the last commit before the copy is not in the new volume. Stop
   writing first, and remove `DIR` yourself afterwards.
@@ -239,13 +246,14 @@ at `/NAME` in the shared root.
   Give every node the same `--export` rules and limits.
 
 ```sh
-churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
-churnfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/a    # appears as /a
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/b
 # n1 and n2 are names that nodes and clients can resolve
 churnfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
 churnfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
-curl -X POST 'http://127.0.0.1:3049/move?volume=vol2&to=n2'   # on any node
-churnfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
+curl -X POST 'http://127.0.0.1:3049/move?volume=b&to=n2'   # on any node
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/c --split-from a --path /proj
+churnfs-fsck --cluster s3://my-bucket/ns/a
 ```
 
 To move volumes from another machine, give the admin port a reachable
@@ -256,7 +264,7 @@ for the server's user (mode 0600). The server reads it at the start.
 churnfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 \
     --admin-token-file /etc/churnfs/admin.token s3://my-bucket/ns 0.0.0.0:2049
 curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
-    'http://n1:3049/move?volume=vol2&to=n2'
+    'http://n1:3049/move?volume=b&to=n2'
 ```
 
 The store must support conditional create and replace, read-after-write listing

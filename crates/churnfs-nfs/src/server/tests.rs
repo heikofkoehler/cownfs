@@ -12,8 +12,9 @@ use crate::nfs4::{
     OP_PUTFH, UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{Junction, NamespaceLog};
-use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
+use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore, VolumeId};
 
 mod changes;
 
@@ -298,8 +299,7 @@ fn open_names_the_attributes_it_set() {
 fn junction(name: &str, uuid: [u8; 16]) -> Junction {
     Junction {
         name: name.into(),
-        volume: format!("v{name}"),
-        uuid,
+        uuid: VolumeId(uuid),
         number: 0,
     }
 }
@@ -387,7 +387,7 @@ fn page(shared: &Shared, cookie: u64, maxcount: u32) -> (Vec<(u64, String)>, boo
 fn a_listing_survives_changes_of_the_namespace() {
     let names = Names::new();
     let all: Vec<Junction> = (0..20u8)
-        .map(|i| junction(&format!("m{i:02}"), [i; 16]))
+        .map(|i| junction(&format!("m{i:02}"), [i + 1; 16]))
         .collect();
     names.add(&all);
     let nodes = [root_of(&names), root_of(&names)];
@@ -632,11 +632,11 @@ fn close_waits_for_a_held_slot() {
 #[test]
 fn a_session_in_a_volume_that_moved_away() {
     let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
-    ns.add(&bucket, "c", "a", "va").unwrap();
+    ns.add(&bucket, "c", "a", test_id("va")).unwrap();
     let node = |name: &str| {
         let cfg = ClusterConfig {
             bucket: Arc::clone(&bucket),
@@ -690,7 +690,7 @@ fn a_session_in_a_volume_that_moved_away() {
 
     let (_shared2, n2, _) = node("n2");
     n2.round().unwrap();
-    n1.request_move("va", "n2").unwrap();
+    n1.request_move("a", "n2").unwrap();
     wait(
         &|| released.load(std::sync::atomic::Ordering::SeqCst),
         &[&n1],
@@ -743,7 +743,7 @@ fn locks_are_per_volume() {
 /// in memory.
 fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let data: Vec<u8> = (0..len).map(|i| (i / 4096) as u8).collect();
     fs.write(ino, 0, &data).unwrap();
@@ -751,7 +751,7 @@ fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {
     sink.wait_gc();
     drop((fs, sink));
     let net = Arc::new(churnfs_object::FaultBucket::new(store));
-    let (fs, sink) = churnfs_object::open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (fs, sink) = churnfs_object::open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     fs.set_node_cache_cap(1);

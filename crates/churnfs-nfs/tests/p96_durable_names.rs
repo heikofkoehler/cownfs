@@ -17,6 +17,7 @@ use churnfs_nfs::nfs4::{
     NFS4ERR_IO, NFS4ERR_SHARE_DENIED, NFS4_OK, OPEN4_CREATE, UNCHECKED4, WRITE_LT,
 };
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag,
     FaultBucket, GcPolicy, MemObjectStore, ObjectVolume,
@@ -135,7 +136,7 @@ impl Rig {
     fn new(files: usize) -> Rig {
         let store = Arc::new(MemObjectStore::new());
         let net = Net::new(&store);
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n0", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 18).unwrap();
         for i in 0..files {
             let name = format!("f{i}");
             let ino = fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
@@ -158,7 +159,7 @@ impl Rig {
         self.net.cut();
         let Rig { store, srv, .. } = self;
         let net = Net::new(&store);
-        let (fs, sink) = open_volume(net.clone(), "r", "v", node).unwrap();
+        let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), node).unwrap();
         fs.check().unwrap();
         drop(srv);
         Rig::serve(store, net, fs, sink)
@@ -220,7 +221,7 @@ impl Rig {
 
     /// What a crash would leave now.
     fn stored(&self) -> Fs {
-        let (fs, _) = open_volume_read_only(self.store.clone(), "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(self.store.clone(), "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -805,7 +806,8 @@ fn measure() {
                     Shared::new(Fs::format(&img, 1 << 20).unwrap())
                 }
                 Some(_) => {
-                    let (fs, sink) = create_volume(net.clone(), "r", "v", "n0", 1 << 20).unwrap();
+                    let (fs, sink) =
+                        create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 20).unwrap();
                     Shared::new_volume(fs, sink)
                 }
             };

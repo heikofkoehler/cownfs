@@ -23,8 +23,7 @@ use churnfs_core::health::{is_outage, Pauses};
 
 use crate::bucket::{Bucket, CreateError, ReplaceError};
 use crate::gc::now_secs;
-use crate::keys::ClusterKeys;
-use crate::volume::random_uuid;
+use crate::keys::{ClusterKeys, VolumeId};
 
 /// What an earlier process left behind is deleted after this time.
 const LEFT_BEHIND_SECS: u64 = 24 * 3600;
@@ -130,7 +129,7 @@ fn delete_old(bucket: &dyn Bucket, keys: &ClusterKeys, now: u64) -> io::Result<(
 }
 
 fn try_once(bucket: &dyn Bucket, keys: &ClusterKeys, now: u64) -> Result<(), Failed> {
-    let random = u64::from_le_bytes(random_uuid()?[..8].try_into().expect("8 bytes"));
+    let random = u64::from_le_bytes(VolumeId::random()?.0[..8].try_into().expect("8 bytes"));
     let key = keys.check(now, random);
     let result = steps(bucket, &key, random);
     let _ = bucket.delete(&key);

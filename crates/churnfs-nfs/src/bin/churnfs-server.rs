@@ -749,11 +749,24 @@ fn open_object_volume(
         std::process::exit(1);
     });
     let node = node_id.map(str::to_string).unwrap_or_else(default_node);
+    // Only once: what the name leads to later is another volume.
+    let find = || {
+        churnfs_object::names::resolve(bucket.as_ref(), &uri.root, &uri.volume).unwrap_or_else(
+            |e| {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            },
+        )
+    };
     if read_only {
+        let volume = find();
         // A read replica: pins what it serves, follows the log.
-        return match churnfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+        return match churnfs_object::open_replica(bucket.clone(), &uri.root, volume, &node) {
             Ok((fs, r)) => {
-                eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
+                eprintln!(
+                    "replica '{node}' of {uri} (volume {volume}) at generation {}",
+                    r.generation()
+                );
                 (fs, Some(r), None)
             }
             Err(e) => {
@@ -764,29 +777,29 @@ fn open_object_volume(
     }
     // Begin a session, then wait until the volume is free: the session of its
     // owner has ended, or it names us.
-    let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
+    let (lease, volume) = churnfs_object::uri::connect_with(uri, &liveness.limits())
         .and_then(|b| {
             check_store(b.as_ref(), uri, liveness);
-            churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone())
+            let volume = find();
+            let lease = churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone())?;
+            Ok((lease, volume))
         })
         .unwrap_or_else(|e| {
             eprintln!("error: session of '{node}' in {uri}: {e}");
             std::process::exit(1);
         });
     let acquired = if force_takeover {
-        churnfs_object::force_volume(&bucket, &uri.root, &uri.volume, &lease, false)
+        churnfs_object::force_volume(&bucket, &uri.root, volume, &lease, false)
             .map(|(fs, sink)| (fs, sink, "forced"))
     } else {
-        churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
-            eprintln!("{m}")
-        })
-        .map(|(fs, sink, why)| (fs, sink, why.reason()))
+        churnfs_object::acquire_volume(&bucket, &uri.root, volume, &lease, |m| eprintln!("{m}"))
+            .map(|(fs, sink, why)| (fs, sink, why.reason()))
     };
     match acquired {
         Ok((fs, sink, why)) => {
             let m = sink.last_manifest();
             eprintln!(
-                "took over {uri} as '{node}' ({why}): generation {} epoch {}",
+                "took over {uri} as '{node}' ({why}): generation {} epoch {} (volume {volume})",
                 m.generation, m.epoch
             );
             if let Some(secs) = gc_delay_secs {

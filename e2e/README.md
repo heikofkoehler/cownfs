@@ -44,7 +44,7 @@ Tests that need no kernel client are described
 | `client/users-matrix.sh` | The operations of the `users` mode, for any filesystem |
 | `client/users-differences.txt` | Where churnfs may differ from ext4 in the `users` mode, each with its reason |
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
-| `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
+| `ns-init.sh` | Makes the namespace volumes at `/a` and `/b` |
 | `conformance.sh`, `conformance/` | pynfs and pjdfstest, see [below](#conformance-runs) |
 | `client-questions.sh`, `client-questions/` | What the Linux client does, asked with a fake server, see [below](#questions-to-the-linux-client) |
 | `measure.sh`, `measure/`, `client/measure-client.sh` | Measurements, see [below](#measurements) |
@@ -277,21 +277,21 @@ Steps with `--cluster`:
 
 Steps with `--namespace`:
 
-1. **Start**: `ns-init` makes `vol1` at `/a` and `vol2` at `/b`; three nodes
+1. **Start**: `ns-init` makes the volumes at `/a` and `/b`; three nodes
    start and the controller places both volumes on different nodes.
 2. **Referrals**: the free node's root lists `a` and `b`, each on its own
    filesystem. Trees are written and read through nodes that do not own the
    volume, so the kernel follows referrals. `users` runs on `/b` that way.
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
-   `POST /move?volume=vol2&to=<free node>`, sent inside the free node's
+   `POST /move?volume=b&to=<free node>`, sent inside the free node's
    container (the port is on loopback), moves it. The new owner must serve
    in under 6 s, must log that it took over the NFS state with no grace
    period, and every acknowledged write must be there.
 4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
    volumes come back with their trees.
 5. **Split**: a tree is written under `/a/proj`, then
-   `churnfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
-   controller places `vol3` and `/c` holds the tree; `/a/proj` is unchanged.
+   `churnfs-mkfs --cluster .../c --split-from a --path /proj`. The
+   controller places the new volume and `/c` holds the tree; `/a/proj` is unchanged.
 6. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
 ## Conformance runs
@@ -549,7 +549,7 @@ cd e2e
 export CHURNFS_RUN=dev
 docker compose --profile client build
 docker compose --profile ns up -d --wait ns-1 ns-2 ns-3
-docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..."
+docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume <uuid> at /a ..."
 ```
 
 Move a volume, see who owns it, split a directory off. Run one-off tools as
@@ -558,11 +558,11 @@ DNS name, so other nodes could refer clients to it instead of the node.
 
 ```sh
 docker compose --profile ns exec ns-1 curl -fsS -X POST \
-    'http://127.0.0.1:3049/move?volume=vol2&to=ns-3'
+    'http://127.0.0.1:3049/move?volume=b&to=ns-3'
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init \
-    s3://churnfs-test/ns-$CHURNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
+    --cluster s3://churnfs-test/ns-$CHURNFS_RUN/b            # "manifest: ... owner=ns-3"
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-mkfs ns-init \
-    s3://churnfs-test/ns-$CHURNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
+    --cluster s3://churnfs-test/ns-$CHURNFS_RUN/c --split-from a --path /proj
 ```
 
 Planned move of a single cluster volume (profile `cluster`), on the owner:

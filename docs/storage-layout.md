@@ -13,7 +13,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Format | Version today | Defined in |
 |---|---|---|
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 3 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 | Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
@@ -39,7 +39,7 @@ extent tree      (7, block 0 of the file) ─▶ block 27, checksum
    │
    ├─ image file:     byte 27 × 4096 of the image
    └─ object volume:  segment 27 / 512, position 27 % 512 inside it
-                      ─▶ object vol/<volume>/seg/<epoch>/<segment>
+                      ─▶ object vol/<uuid>/seg/<epoch>/<segment>
 ```
 
 Everything is made of blocks of **4096 bytes**: file data and tree nodes alike.
@@ -299,9 +299,12 @@ if the epoch has changed.
 
 ## The object volume
 
-An object volume is a set of objects below one key prefix. `<root>` is optional,
-as in `s3://bucket/<root>/<volume>`. Numbers in keys have a fixed length, so that
-a listing is in order:
+An object volume is a set of objects below one key prefix, which has the uuid of the
+volume: 32 lowercase hex digits. The uuid is random, never changes and is in every
+filehandle, so a filehandle leads to the objects of its volume. No key and no manifest
+of a volume has its name. `<root>` is optional, as in `s3://bucket/<root>/<volume>`,
+where `<volume>` is a [name](#names) or the uuid. Numbers in keys have a fixed length,
+so that a listing is in order:
 
 | In | Digits | Example |
 |---|---|---|
@@ -314,7 +317,7 @@ a listing is in order:
 
 ### Keys of a volume
 
-| Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
+| Key below `<root>/vol/<uuid>/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
 | `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or its blocks were moved to a pack, and when no reader pin needs it |
@@ -330,12 +333,33 @@ How long the owner waits, and how much it keeps, is in
 Each time the volume is opened for writing, `<epoch>` goes up by one, also after
 a restart of the same node. So two owners never write the same key.
 
+Random uuids spread the volumes evenly over the key prefixes of the bucket, from the
+first digit on: with a million volumes, about 3,900 have the same first two digits.
+
+### Names
+
+A volume of a cluster has its name in the [junction table](#the-junction-table). One
+that belongs to no cluster has it in an object `<root>/names/<name>`, with one of these
+lines:
+
+```text
+cowname1 <uuid>
+cowname1 free was=<uuid>
+```
+
+`churnfs-mkfs` writes it with a conditional create, after the volume. The second line
+is that of a name which was given back; `was` is the volume that had it. The object is
+never deleted, so that a create which arrives late finds one and fails; a free name is
+taken with `If-Match`. Further fields `key=value` are skipped. Anything else that a
+program does not understand is an error, and not a free name. Nobody reads a name
+except when a program starts.
+
 ### Keys of the cluster
 
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
-| `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
+| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --cluster` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
+| `ctl/<gen>` | text: the controller, and one line `a <uuid> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
 | `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
@@ -344,29 +368,26 @@ a restart of the same node. So two owners never write the same key.
 #### The junction table
 
 ```text
-cowns1 <gen> next=<number>
-j <name> <volume> <uuid> n=<number>
+cowns2 <gen> next=<number>
+j <name> <uuid> n=<number>
 ```
 
 Sorted by name. The number of a junction is its cookie in a listing of the root, so
 it never changes and is not used again: `next`, 3 or more, is the one for the next
 new junction. A listing is in the order of the numbers, which is the order in which
-the junctions were made. A table without `next` never had a junction, or was
-written by an earlier version. The latter has no numbers either, and every node
-counts its lines from 3; the next change of the table writes the numbers down.
+the junctions were made. A table without `next` never had a junction. A name never
+has the form of a uuid. Programs refuse a table `cowns1`, which earlier versions wrote:
+its volumes have to be made anew.
 
 In the table, in the entries of `ctl` and in a session, further fields
 `key=value` at the end of a line are skipped, so a later version can add some.
 They are lost when a program that does not know them writes the next entry. Only who
 breaks a session keeps its fields.
-Versions before this one refuse a table with numbers: all nodes, and the
-`churnfs-mkfs` that adds junctions, have to be updated before the table is changed
-for the first time.
 
 #### Sessions and claims
 
 ```text
-cowses1 <node> <session> <counter> live|stopped|broken vols=<volume>,... by=<node>:<session>
+cowses1 <node> <session> <counter> live|stopped|broken vols=<uuid>,... by=<node>:<session>
         run=<number> beat=<number> lock=<boot>:<device>:<inode>
         synced=<log>:<segment>:<position>:<checksum> unclean
 conode1 <node> <session>
@@ -448,7 +469,7 @@ number (2), a length (4) and its content.
 | No. | Section | Content | If a build does not know it |
 |---|---|---|---|
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
-| 2 | owner | node, volume name, session of the process | does not open |
+| 2 | owner | node, session of the process | does not open |
 | 3 | roots | the four trees: block, generation, entries, nodes (without those that only snapshots have) | does not open |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
@@ -466,12 +487,13 @@ written only when a volume with a mark is taken over, so no volume has one eithe
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
+Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18, which a test build from
-before it made. The version is 2. Version 1 had neither packs nor
-[companion records](#companion-records) of snapshots, and is refused too.
+before it made. The version is 3. Version 2 had the name of the volume in section 2, and
+version 1 had neither packs nor [companion records](#companion-records) of snapshots.
+Both are refused.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
 of a byte says that more follow. The ranges of a list are ascending and neither
@@ -716,7 +738,6 @@ stored. These steps change what this document describes:
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
-| [V5.1](plan-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
 
 The order of these steps is in the

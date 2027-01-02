@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, MAX_CREDIT};
+use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{fill_block, SparseMemStore};
 use churnfs_object::{
     compactions_waiting, create_volume, open_volume, Bucket, BucketOp, CreateError, ETag,
@@ -110,11 +111,11 @@ fn without_delays() -> GcPolicy {
 }
 
 fn keys() -> VolumeKeys {
-    VolumeKeys::new("r", "v").unwrap()
+    VolumeKeys::new("r", test_id("v")).unwrap()
 }
 
 fn volume(bucket: Arc<dyn Bucket>, policy: GcPolicy) -> (Fs, Arc<ObjectVolume>) {
-    let (fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 24).unwrap();
+    let (fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 24).unwrap();
     sink.wait_gc();
     sink.set_gc_policy(policy);
     (fs, sink)
@@ -364,7 +365,7 @@ fn pass_with_files(files: u64) -> Calls {
     settle(&mut fs);
     // A new owner has nothing in its caches.
     drop((fs, sink));
-    let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.wait_gc();
     sink.set_gc_policy(compacting);
     store.take();
@@ -448,7 +449,7 @@ fn a_pass_on_a_slow_store() {
             sink.wait_gc();
         }
         drop((fs, sink));
-        let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         sink.wait_gc();
         sink.set_gc_policy(GcPolicy {
             compact_live_percent: 50,
@@ -495,7 +496,8 @@ fn two_passes_run_at_once() {
     let mut volumes = Vec::new();
     for v in 0..30 {
         let name = format!("v{v}");
-        let (mut fs, sink) = create_volume(store.clone(), "r", &name, "n1", 1 << 20).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id(&name), "n1", 1 << 20).unwrap();
         sink.wait_gc();
         sink.set_gc_policy(GcPolicy::eager());
         let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
@@ -524,7 +526,7 @@ fn two_passes_run_at_once() {
         sink.wait_gc();
     }
     for v in 0..volumes.len() {
-        let keys = VolumeKeys::new("r", &format!("v{v}")).unwrap();
+        let keys = VolumeKeys::new("r", test_id(&format!("v{v}"))).unwrap();
         let packs = store.list_after(&keys.cpack_root(), None).unwrap();
         assert!(!packs.is_empty(), "volume {v} had no turn");
     }

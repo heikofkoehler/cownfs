@@ -8,6 +8,7 @@ use std::sync::Arc;
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::volume::{INODE_STEP, SNAP_STEP};
 
+use crate::keys::test_id;
 use crate::manifest::{WrongSkip, WRONG_SKIP};
 use crate::volume::{create_volume, open_volume, ObjectVolume};
 use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
@@ -42,7 +43,7 @@ fn note(given: &mut Vec<Range<u64>>, new: Range<u64>) {
 impl World {
     fn new(seed: u64) -> World {
         let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let owner = create_volume(net.clone(), "r", "v", "n0", 1 << 16).unwrap();
+        let owner = create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 16).unwrap();
         World {
             net,
             rng: seed * 2 + 1,
@@ -108,7 +109,7 @@ impl World {
         self.fault();
         self.node = node;
         for _ in 0..3 {
-            let got = open_volume(self.net.clone(), "r", "v", &format!("n{node}"));
+            let got = open_volume(self.net.clone(), "r", test_id("v"), &format!("n{node}"));
             self.net.heal();
             if let Ok(owner) = got {
                 self.owner = Some(owner);

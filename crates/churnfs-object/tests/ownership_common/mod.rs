@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
     acquire_volume, read_session, LivenessPolicy, NodeLease, SessionObject, SessionState,
 };
@@ -332,11 +333,11 @@ pub fn all_orders() -> Vec<String> {
 pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str) -> Option<String> {
     let (p_gate, q_gate) = (Gate::new(store.clone()), Gate::new(store.clone()));
     let (p_store, q_store): (Arc<dyn Bucket>, Arc<dyn Bucket>) = (p_gate.clone(), q_gate.clone());
-    let (mut fs, _) = create_volume(store.clone(), root, "v", "mkfs", 1 << 20).unwrap();
+    let (mut fs, _) = create_volume(store.clone(), root, test_id("v"), "mkfs", 1 << 20).unwrap();
     fs.commit().unwrap();
     drop(fs);
     let p_lease = NodeLease::start(p_store.clone(), root, "p", by_hand()).unwrap();
-    let (mut p_fs, p, _) = acquire_volume(&p_store, root, "v", &p_lease, |_| {}).unwrap();
+    let (mut p_fs, p, _) = acquire_volume(&p_store, root, test_id("v"), &p_lease, |_| {}).unwrap();
     let ino = p_fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     p_fs.write(ino, 0, b"old").unwrap();
     p_fs.commit().unwrap();
@@ -358,7 +359,7 @@ pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str)
             let tx = tx;
             let lease = NodeLease::start(q_store.clone(), root, q_node, policy())
                 .unwrap_or_else(|e| panic!("{order}: Q gave up: {e}"));
-            let (fs, sink, _) = acquire_volume(&q_store, root, "v", &lease, |_| {})
+            let (fs, sink, _) = acquire_volume(&q_store, root, test_id("v"), &lease, |_| {})
                 .unwrap_or_else(|e| panic!("{order}: Q gave up: {e}"));
             tx.send((fs, sink, lease)).unwrap();
         });

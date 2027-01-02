@@ -784,7 +784,7 @@ impl SegmentDevice {
     /// The error for an object that the store does not have.
     fn lost(&self, key: &str, block: Option<u64>) -> io::Error {
         missing(MissingObject {
-            volume: self.keys.volume().into(),
+            volume: self.keys.id().to_string().into(),
             object: self.object_name(key).into(),
             block,
         })
@@ -1316,6 +1316,7 @@ mod tests {
     use churnfs_core::health::is_outage;
 
     use super::*;
+    use crate::keys::test_id;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, table, NoPages};
     use crate::segtable::{Change, Entry};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
@@ -1343,7 +1344,7 @@ mod tests {
 
     fn setup() -> (Arc<MemObjectStore>, VolumeKeys, SegmentDevice) {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let dev = device(store.clone(), &keys, 1, view(0, &[]));
         (store, keys, dev)
     }
@@ -1577,7 +1578,7 @@ mod tests {
     #[test]
     fn short_segments_go_into_packs() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         // Before there is a manifest, all have their own objects.
         let dev = device(store.clone(), &keys, 1, view(0, &[]));
         (0..2).for_each(|segno| fill(&dev, segno, 1));
@@ -1651,7 +1652,7 @@ mod tests {
     #[test]
     fn a_retry_keeps_the_plan() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let net = Arc::new(FaultBucket::new(store.clone()));
         let dev = device(net.clone(), &keys, 1, view(1, &[]));
         dev.set_cache_segments(0);
@@ -1683,7 +1684,7 @@ mod tests {
     #[test]
     fn a_read_while_a_pack_is_committed() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let first = view(1, &[]);
         let dev = Arc::new(device(store.clone(), &keys, 1, first.clone()));
         dev.set_cache_segments(0);
@@ -1854,7 +1855,7 @@ mod tests {
     #[test]
     fn a_large_read_asks_the_cache_rarely() {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = crate::create_volume(store, "r", "v", "n", 1 << 16).unwrap();
+        let (mut fs, sink) = crate::create_volume(store, "r", test_id("v"), "n", 1 << 16).unwrap();
         let root = churnfs_core::engine::ROOT_INO;
         let ino = fs.create(root, b"f", 0o644, 0, 0).unwrap();
         let data = vec![7; 1 << 20];
@@ -2026,7 +2027,7 @@ mod tests {
     /// What the error says about `object`.
     fn gone(object: &str, block: Option<u64>) -> MissingObject {
         MissingObject {
-            volume: "v".into(),
+            volume: test_id("v").to_string().into(),
             object: object.into(),
             block,
         }
@@ -2048,7 +2049,10 @@ mod tests {
         let e = dev.read_blocks(6, &mut [0; 12 * BLOCK_SIZE]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            format!("volume v: {key} is missing, block 8 needs it")
+            format!(
+                "volume {}: {key} is missing, block 8 needs it",
+                test_id("v")
+            )
         );
         assert_eq!((read(&dev, 7), read(&dev, 16)), (blk(7), blk(16)));
 
@@ -2068,7 +2072,7 @@ mod tests {
     #[test]
     fn a_missing_pack_is_an_error_not_zeros() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let first = view(1, &[]);
         let dev = device(store.clone(), &keys, 1, first.clone());
         dev.set_cache_segments(0);
@@ -2105,7 +2109,7 @@ mod tests {
     fn a_hole_still_reads_as_zeros() {
         let store = Arc::new(MemObjectStore::new());
         let bucket = Arc::new(FaultBucket::new(store.clone()));
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let dev = device(bucket.clone(), &keys, 1, view(1, &[]));
         dev.set_cache_segments(0);
         fill(&dev, 0, 2);
@@ -2152,7 +2156,7 @@ mod tests {
     #[test]
     fn a_read_while_a_segment_is_committed() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let first = view(1, &[]);
         let dev = Arc::new(device(store.clone(), &keys, 1, first.clone()));
         dev.set_cache_segments(0);
@@ -2341,7 +2345,7 @@ mod tests {
         let cache = SegmentCache::new(1 << 20);
         for (uuid, tag) in [([1; 16], 1), ([2; 16], 2)] {
             let store = Arc::new(MemObjectStore::new());
-            let keys = VolumeKeys::new("r", "v").unwrap();
+            let keys = VolumeKeys::new("r", test_id("v")).unwrap();
             let open = |first: &[Location]| {
                 let mut dev = device(store.clone(), &keys, 1, view(0, first));
                 dev.volume = uuid;
@@ -2390,7 +2394,7 @@ mod tests {
     #[test]
     fn constructor_checks_and_bounds() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("", "v").unwrap();
+        let keys = VolumeKeys::new("", test_id("v")).unwrap();
         let new = |epoch, first| {
             let known = view(1, &[at_epoch(1); 2]);
             SegmentDevice::new(store.clone(), keys.clone(), UUID, epoch, known, first, 26)

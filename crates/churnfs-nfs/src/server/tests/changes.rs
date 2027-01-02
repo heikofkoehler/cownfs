@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::nfs4::{FATTR4_MODE, GUARDED4, NF4DIR, NFS4ERR_DQUOT, NFS4ERR_NOENT};
 use churnfs_core::health::{patiently, unavailable};
+use churnfs_object::keys::test_id;
 use churnfs_object::{open_volume, ETag, FaultBucket, Fetched};
 
 /// A store that calls back at each GET. An error is an outage.
@@ -56,7 +57,7 @@ struct Cold {
 
 fn populated() -> MemObjectStore {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let d = fs.mkdir(ROOT_INO, b"d", 0o777, 6, 0).unwrap();
     for i in 0..200 {
         let name = format!("n{i}");
@@ -89,7 +90,7 @@ impl Cold {
             store: FaultBucket::new(Arc::new(store)),
             call: Mutex::default(),
         });
-        let (fs, sink) = open_volume(hook.clone(), "r", "v", "n1").unwrap();
+        let (fs, sink) = open_volume(hook.clone(), "r", test_id("v"), "n1").unwrap();
         sink.wait_gc();
         let find = |name| fs.lookup(ROOT_INO, name).unwrap().unwrap().0;
         let (f, d, e) = (find(b"f"), find(b"d"), find(b"e"));

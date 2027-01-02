@@ -22,6 +22,7 @@ use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_nfs::snapshot_sched::SnapshotPolicy;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, GcPolicy,
@@ -150,7 +151,7 @@ impl Rig {
     fn new(n: usize) -> Rig {
         let store = Arc::new(GatedStore::default());
         let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-        let (mut fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 18).unwrap();
         // No commits but those the test causes, and no compaction: its
         // copies would stand at the gate for segments.
         sink.set_gc_policy(GcPolicy {
@@ -192,7 +193,7 @@ impl Rig {
     /// The volume at `gen` (None: the newest), as a crash would leave it.
     fn stored(&self, gen: Option<u64>) -> Fs {
         let bucket = Arc::clone(&self.store) as Arc<dyn Bucket>;
-        let (fs, _) = open_volume_read_only(bucket, "r", "v", gen).unwrap();
+        let (fs, _) = open_volume_read_only(bucket, "r", test_id("v"), gen).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -594,9 +595,9 @@ fn fenced_during_an_upload(part: &'static str) {
         copy.put(&k, r.store.inner.get(&k).unwrap().unwrap())
             .unwrap();
     }
-    let (other, sink) = open_volume(Arc::new(copy), "r", "v", "n2").unwrap();
+    let (other, sink) = open_volume(Arc::new(copy), "r", test_id("v"), "n2").unwrap();
     let taken = sink.last_manifest();
-    let key = format!("r/vol/v/manifest/{:020}", taken.generation);
+    let key = format!("r/vol/{}/manifest/{:020}", test_id("v"), taken.generation);
     r.store.inner.put_create(&key, taken.encode()).unwrap();
     drop(other);
 
@@ -816,11 +817,12 @@ fn planned_move_during_uploads_loses_nothing() {
         let store = Arc::new(GatedStore::default());
         store.jitter.store(5000, SeqCst);
         let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-        let (fs, _) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 1 << 18).unwrap();
+        let (fs, _) =
+            create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 1 << 18).unwrap();
         let uuid = fs.uuid();
         drop(fs);
         let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
-        ns.add(&bucket, "c", "a", "va").unwrap();
+        ns.add(&bucket, "c", "a", test_id("va")).unwrap();
         let node = |name: &str| {
             let mut shared = Shared::new(placeholder_fs());
             let cfg = ClusterConfig {
@@ -867,11 +869,11 @@ fn planned_move_during_uploads_loses_nothing() {
             // A slow machine has written nothing after any fixed time.
             wait_until("a file is written", || written.load(SeqCst) > 0);
             std::thread::sleep(Duration::from_millis(30 + random(30)));
-            n1.request_move("va", "n2").unwrap();
+            n1.request_move("a", "n2").unwrap();
             wait_until("the volume moves to n2", || {
                 let _ = n1.round();
                 n2.round().unwrap();
-                n2.owned_volume().as_deref() == Some("va")
+                n2.owned_volume() == Some(test_id("va"))
             });
             writers
                 .into_iter()
@@ -881,7 +883,7 @@ fn planned_move_during_uploads_loses_nothing() {
         stop.store(true, SeqCst);
         assert!(!acknowledged.is_empty(), "round {round}: nothing written");
         settle(&shared2, shared2.slot().volume().unwrap());
-        let (fs, _) = open_volume_read_only(Arc::clone(&bucket), "c", "va", None).unwrap();
+        let (fs, _) = open_volume_read_only(Arc::clone(&bucket), "c", test_id("va"), None).unwrap();
         assert_all_there(&fs, &acknowledged);
         let _ = (n1.lease().stop(), n2.lease().stop());
     }

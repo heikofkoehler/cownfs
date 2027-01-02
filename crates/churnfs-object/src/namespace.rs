@@ -2,8 +2,9 @@
 //! namespace and routing").
 //!
 //! - `cluster/ns/<gen>`: write-once log of the junction table, junction
-//!   name → volume id (+ the volume's uuid, which filehandles carry, so
-//!   any node can tell which volume a handle belongs to).
+//!   name → uuid of the volume. It is the only place for the names of the
+//!   volumes of a cluster: the keys of a volume have its uuid, and so have
+//!   filehandles.
 //! - `cluster/ctl/<gen>`: write-once log of controller decisions: which
 //!   node is the controller and which node each volume is assigned to.
 //!   Whoever creates the next entry decides; the manifest log still
@@ -43,15 +44,17 @@ use std::time::{Duration, Instant};
 
 use crate::bucket::{copy_error, CreateError, ETag, Fetched, ReplaceError};
 use crate::caslog::{CasError, CasLog, LogTail, Retention};
-use crate::keys::{validate_id, ClusterKeys, VolumeKeys};
+use crate::keys::{validate_id, validate_name, ClusterKeys, VolumeId, VolumeKeys};
 use crate::liveness::{
-    break_session, read_claim, read_session, Break, FoundSession, LivenessPolicy, SessionObject,
-    Watch,
+    break_session, is_temporary, read_claim, read_session, Break, FoundSession, LivenessPolicy,
+    SessionObject, Watch,
 };
 use crate::manifest::ManifestLog;
 use crate::Bucket;
 
-const NS_MAGIC: &str = "cowns1";
+const NS_MAGIC: &str = "cowns2";
+/// Of an earlier version, which had names in the keys of volumes.
+const OLD_NS_MAGIC: &str = "cowns1";
 const CTL_MAGIC: &str = "cowctl1";
 const MEMBERS_MAGIC: &str = "cowmem1";
 
@@ -62,19 +65,9 @@ fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex16(s: &str) -> io::Result<[u8; 16]> {
-    if s.len() != 32 {
-        return Err(bad("bad uuid"));
-    }
-    let mut out = [0u8; 16];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| bad("bad uuid"))?;
-    }
-    Ok(out)
+/// The uuid of a volume in a line of text.
+fn parse_uuid(s: &str) -> io::Result<VolumeId> {
+    VolumeId::parse(s).map_err(|e| bad(e.to_string()))
 }
 
 /// The fields `key=value` at the end of a line: the values of `key`. Other keys
@@ -104,8 +97,7 @@ fn number_in(fields: &[&str], key: &str) -> io::Result<Option<u64>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Junction {
     pub name: String,
-    pub volume: String,
-    pub uuid: [u8; 16],
+    pub uuid: VolumeId,
     /// Its READDIR cookie: it never changes, and no later junction gets it
     /// again. 0: not numbered yet, see [`Namespace::number`].
     pub number: u64,
@@ -117,7 +109,7 @@ pub struct Namespace {
     pub generation: u64,
     /// The number for the next new junction. 0: there was none yet.
     pub next: u64,
-    /// Sorted by name, unique names, volumes and numbers.
+    /// Sorted by name, unique names, uuids and numbers.
     pub junctions: Vec<Junction>,
 }
 
@@ -129,15 +121,13 @@ impl Namespace {
         }
         s.push('\n');
         for j in &self.junctions {
-            let (name, volume, uuid, n) = (&j.name, &j.volume, hex(&j.uuid), j.number);
-            s.push_str(&format!("j {name} {volume} {uuid} n={n}\n"));
+            s.push_str(&format!("j {} {} n={}\n", j.name, j.uuid, j.number));
         }
         s.into_bytes()
     }
 
     /// Number the junctions that have no number, in the order of the table.
-    /// Every node does the same for a table of an earlier version, which has
-    /// no numbers.
+    /// Every node does the same for a table without numbers.
     pub fn number(&mut self) -> io::Result<()> {
         let Some(highest) = self.junctions.iter().map(|j| j.number).max() else {
             return Ok(());
@@ -157,6 +147,12 @@ impl Namespace {
         let text = std::str::from_utf8(raw).map_err(|_| bad("namespace not utf-8"))?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+        if head.first() == Some(&OLD_NS_MAGIC) {
+            return Err(bad(
+                "junction table of an earlier version of ChurnFS: its \
+                 volumes have to be made anew, in another root or after the old one was removed",
+            ));
+        }
         let [NS_MAGIC, generation, more @ ..] = head.as_slice() else {
             return Err(bad("not a namespace entry"));
         };
@@ -169,15 +165,14 @@ impl Namespace {
         for line in lines {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {
-                ["j", name, vol, uuid, more @ ..] => {
+                ["j", name, uuid, more @ ..] => {
                     let number = number_in(more, "n")?;
                     if number.is_some_and(|n| n < FIRST_NUMBER || next.is_some_and(|x| n >= x)) {
                         return Err(bad(format!("bad number in {line:?}")));
                     }
                     ns.junctions.push(Junction {
                         name: name.to_string(),
-                        volume: vol.to_string(),
-                        uuid: unhex16(uuid)?,
+                        uuid: parse_uuid(uuid)?,
                         number: number.unwrap_or(0),
                     })
                 }
@@ -192,15 +187,14 @@ impl Namespace {
 
     pub fn validate(&self) -> io::Result<()> {
         for j in &self.junctions {
-            validate_id("junction name", &j.name)?;
-            validate_id("volume id", &j.volume)?;
+            validate_name(&j.name)?;
         }
         for w in self.junctions.windows(2) {
             if w[1].name <= w[0].name {
                 return Err(bad(format!("junctions out of order at {}", w[1].name)));
             }
         }
-        let mut vols: Vec<&str> = self.junctions.iter().map(|j| j.volume.as_str()).collect();
+        let mut vols: Vec<VolumeId> = self.junctions.iter().map(|j| j.uuid).collect();
         vols.sort_unstable();
         if vols.windows(2).any(|w| w[0] == w[1]) {
             return Err(bad("a volume has two junctions"));
@@ -223,8 +217,7 @@ impl Namespace {
 pub struct NsTable {
     ns: Namespace,
     // Positions in `ns.junctions`.
-    by_volume: HashMap<String, u32>,
-    by_uuid: HashMap<[u8; 16], u32>,
+    by_uuid: HashMap<VolumeId, u32>,
     /// Sorted by number.
     by_number: Vec<u32>,
 }
@@ -233,15 +226,12 @@ impl NsTable {
     pub fn new(ns: Namespace) -> io::Result<Self> {
         ns.validate()?;
         let mut t = Self {
-            by_volume: HashMap::with_capacity(ns.junctions.len()),
             by_uuid: HashMap::with_capacity(ns.junctions.len()),
             by_number: (0..ns.junctions.len() as u32).collect(),
             ns,
         };
         for (i, j) in t.ns.junctions.iter().enumerate() {
-            t.by_volume.insert(j.volume.clone(), i as u32);
-            // If several have one uuid, the first by name.
-            t.by_uuid.entry(j.uuid).or_insert(i as u32);
+            t.by_uuid.insert(j.uuid, i as u32);
         }
         let junctions = &t.ns.junctions;
         t.by_number
@@ -271,12 +261,8 @@ impl NsTable {
         Some(&js[i])
     }
 
-    pub fn by_volume(&self, volume: &str) -> Option<&Junction> {
-        self.by_volume.get(volume).map(|&i| self.at(i))
-    }
-
-    pub fn by_uuid(&self, uuid: &[u8; 16]) -> Option<&Junction> {
-        self.by_uuid.get(uuid).map(|&i| self.at(i))
+    pub fn by_uuid(&self, uuid: VolumeId) -> Option<&Junction> {
+        self.by_uuid.get(&uuid).map(|&i| self.at(i))
     }
 
     /// The junctions with a number above `cookie`, by number: a listing goes
@@ -296,6 +282,9 @@ struct Decoded {
     bytes: Option<Arc<Vec<u8>>>,
     table: Arc<NsTable>,
 }
+
+/// How often [`NamespaceLog::add`] tries while the store fails.
+const ADD_TRIES: usize = 3;
 
 /// Append-only log of [`Namespace`] generations.
 pub struct NamespaceLog {
@@ -386,11 +375,21 @@ impl NamespaceLog {
         &self,
         mut f: impl FnMut(&mut Vec<Junction>) -> io::Result<()>,
     ) -> io::Result<Namespace> {
+        self.update_if(|js| f(js).map(|()| true))
+    }
+
+    /// [`Self::update`], but if `f` returns false the table stays as it is.
+    fn update_if(
+        &self,
+        mut f: impl FnMut(&mut Vec<Junction>) -> io::Result<bool>,
+    ) -> io::Result<Namespace> {
         loop {
             let head = self.head()?;
             let mut next = head.clone();
             next.generation += 1;
-            f(&mut next.junctions)?;
+            if !f(&mut next.junctions)? {
+                return Ok(head);
+            }
             next.junctions.sort_by(|a, b| a.name.cmp(&b.name));
             next.number()?;
             next.validate()?;
@@ -402,35 +401,50 @@ impl NamespaceLog {
         }
     }
 
-    /// Add junction `name` for volume `vol` (its uuid read from the
-    /// volume's manifest).
+    /// Add junction `name` for volume `id`, which has to exist: no name leads
+    /// nowhere. [`io::ErrorKind::AlreadyExists`]: another volume has the name,
+    /// or the volume has another one. If exactly this junction is there, it is
+    /// done. After another error the name may lead to the volume or not.
     pub fn add(
         &self,
         bucket: &Arc<dyn Bucket>,
         root: &str,
         name: &str,
-        vol: &str,
+        id: VolumeId,
     ) -> io::Result<Namespace> {
-        let keys = VolumeKeys::new(root, vol)?;
-        let m = ManifestLog::in_bucket(Arc::clone(bucket), &keys)
+        validate_name(name)?;
+        let keys = VolumeKeys::new(root, id)?;
+        if ManifestLog::in_bucket(Arc::clone(bucket), &keys)
             .head(0)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no volume {vol}")))?;
-        let j = Junction {
-            name: name.to_string(),
-            volume: vol.to_string(),
-            uuid: m.uuid,
-            number: 0,
-        };
-        self.update(|js| {
-            if js.iter().any(|x| x.name == j.name || x.volume == j.volume) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "junction exists",
-                ));
+            .is_none()
+        {
+            let text = format!("no volume {id}");
+            return Err(io::Error::new(io::ErrorKind::NotFound, text));
+        }
+        let mut add = |js: &mut Vec<Junction>| {
+            if let Some(x) = js.iter().find(|x| x.name == name || x.uuid == id) {
+                if x.name == name && x.uuid == id {
+                    return Ok(false);
+                }
+                let text = format!("volume {} has the junction /{} already", x.uuid, x.name);
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
             }
-            js.push(j.clone());
-            Ok(())
-        })
+            js.push(Junction {
+                name: name.to_string(),
+                uuid: id,
+                number: 0,
+            });
+            Ok(true)
+        };
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.update_if(&mut add) {
+                // It may be there all the same: the next try looks.
+                Err(e) if is_temporary(&e) && tries < ADD_TRIES => {}
+                done => return done,
+            }
+        }
     }
 }
 
@@ -440,7 +454,7 @@ pub struct Control {
     pub generation: u64,
     pub controller: String,
     /// volume → node.
-    pub assignments: BTreeMap<String, String>,
+    pub assignments: BTreeMap<VolumeId, String>,
 }
 
 impl Control {
@@ -472,7 +486,7 @@ impl Control {
             match f.as_slice() {
                 ["a", v, n, more @ ..] => {
                     values(more, "")?;
-                    c.assignments.insert(v.to_string(), n.to_string());
+                    c.assignments.insert(parse_uuid(v)?, n.to_string());
                 }
                 [] => {}
                 _ => return Err(bad(format!("bad control line {line:?}"))),
@@ -482,11 +496,11 @@ impl Control {
     }
 
     /// The volume assigned to `node`, if any.
-    pub fn volume_of(&self, node: &str) -> Option<&str> {
+    pub fn volume_of(&self, node: &str) -> Option<VolumeId> {
         self.assignments
             .iter()
             .find(|(_, n)| n.as_str() == node)
-            .map(|(v, _)| v.as_str())
+            .map(|(v, _)| *v)
     }
 }
 
@@ -546,8 +560,7 @@ impl ControlLog {
 
     /// Assign `vol` to `node` (an operator's planned move), keeping the
     /// controller. Retries on races. Fails before the first decision.
-    pub fn reassign(&self, vol: &str, node: &str) -> io::Result<Control> {
-        validate_id("volume id", vol)?;
+    pub fn reassign(&self, vol: VolumeId, node: &str) -> io::Result<Control> {
         validate_id("node id", node)?;
         loop {
             // An entry must name a controller, and there is none to keep.
@@ -557,7 +570,7 @@ impl ControlLog {
             next.generation += 1;
             // One volume per node: whatever the target held is freed.
             next.assignments.retain(|_, n| n != node);
-            next.assignments.insert(vol.to_string(), node.to_string());
+            next.assignments.insert(vol, node.to_string());
             if self.append(&next)? {
                 return Ok(next);
             }
@@ -769,17 +782,17 @@ pub enum Look {
 /// It is asked only while a node is free, and for no more volumes than that.
 pub fn place(
     ns: &Namespace,
-    prev: &BTreeMap<String, String>,
+    prev: &BTreeMap<VolumeId, String>,
     live: &[String],
     mut look: impl FnMut(&[&Junction]) -> Vec<Look>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<VolumeId, String> {
     let mut free: BTreeSet<&str> = live.iter().map(String::as_str).collect();
     let mut out = BTreeMap::new();
     let mut rest = Vec::new();
     for j in &ns.junctions {
-        match prev.get(&j.volume).filter(|n| free.remove(n.as_str())) {
+        match prev.get(&j.uuid).filter(|n| free.remove(n.as_str())) {
             Some(n) => {
-                out.insert(j.volume.clone(), n.clone());
+                out.insert(j.uuid, n.clone());
             }
             None => rest.push(j),
         }
@@ -798,7 +811,7 @@ pub fn place(
                 .or_else(|| free.first().copied());
             if let Some(n) = pick {
                 free.remove(n);
-                out.insert(j.volume.clone(), n.to_string());
+                out.insert(j.uuid, n.to_string());
             }
         }
     }
@@ -910,7 +923,7 @@ pub struct Controller {
     /// looked yet.
     sessions: Option<HashMap<SessionId, Session>>,
     /// Volumes whose manifest could not be read, and when that was.
-    skip: HashMap<String, Instant>,
+    skip: HashMap<VolumeId, Instant>,
     settled: Option<Settled>,
     /// How often [`place`] ran, for tests.
     passes: u64,
@@ -921,7 +934,7 @@ pub struct Controller {
 /// no owner then, so with the same input it says the same again.
 struct Settled {
     table: Arc<NsTable>,
-    assignments: BTreeMap<String, String>,
+    assignments: BTreeMap<VolumeId, String>,
     live: Vec<String>,
 }
 
@@ -1213,10 +1226,10 @@ impl Controller {
     fn assign(
         &mut self,
         table: &Arc<NsTable>,
-        prev: &BTreeMap<String, String>,
+        prev: &BTreeMap<VolumeId, String>,
         live: &[LiveNode],
         note: &mut dyn FnMut(String),
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<VolumeId, String> {
         let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
         if let Some(s) = &self.settled {
             if Arc::ptr_eq(&s.table, table) && s.assignments == *prev && s.live == names {
@@ -1226,9 +1239,10 @@ impl Controller {
         self.settled = None;
         self.passes += 1;
         // None: several nodes list the volume.
-        let mut holders: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut holders: HashMap<VolumeId, Option<&str>> = HashMap::new();
         for n in live {
-            for v in &n.volumes {
+            // What is no uuid is not in the table, and so is not placed.
+            for v in n.volumes.iter().filter_map(|v| VolumeId::parse(v).ok()) {
                 holders
                     .entry(v)
                     .and_modify(|h| *h = None)
@@ -1240,34 +1254,35 @@ impl Controller {
         skip.retain(|_, at| at.elapsed() < wait);
         let mut failures = 0;
         let placed = place(&table.ns, prev, &names, |js| {
-            let holder = |j: &Junction| holders.get(j.volume.as_str()).copied().flatten();
+            let holder = |j: &Junction| holders.get(&j.uuid).copied().flatten();
             let ask: Vec<&Junction> = js
                 .iter()
                 .copied()
-                .filter(|j| holder(j).is_none() && !skip.contains_key(&j.volume))
+                .filter(|j| holder(j).is_none() && !skip.contains_key(&j.uuid))
                 .collect();
             let mut found = HashMap::new();
             for some in ask.chunks(WIDTH) {
                 if failures >= MAX_FAILURES {
                     break;
                 }
-                let answers = in_parallel(some, WIDTH, |j| read_owner(bucket, root, &j.volume));
+                let answers = in_parallel(some, WIDTH, |j| read_owner(bucket, root, j.uuid));
                 for (j, r) in some.iter().zip(answers) {
                     match r {
                         Ok(owner) => {
-                            found.insert(&j.volume, owner);
+                            found.insert(j.uuid, owner);
                         }
                         // Only this volume has to wait.
                         Err(e) => {
-                            note(format!("volume {}: not placed: {e}", j.volume));
-                            skip.insert(j.volume.clone(), Instant::now());
+                            let (uuid, name) = (j.uuid, &j.name);
+                            note(format!("volume {uuid} at /{name}: not placed: {e}"));
+                            skip.insert(j.uuid, Instant::now());
                             failures += 1;
                         }
                     }
                 }
             }
             js.iter()
-                .map(|j| match (holder(j), found.remove(&j.volume)) {
+                .map(|j| match (holder(j), found.remove(&j.uuid)) {
                     (Some(n), _) => Look::Owner(Some(n.to_string())),
                     (None, Some(owner)) => Look::Owner(Some(owner)),
                     (None, None) => Look::Skip,
@@ -1286,7 +1301,7 @@ impl Controller {
 }
 
 /// The node that serves `vol` by its newest manifest.
-fn read_owner(bucket: &Arc<dyn Bucket>, root: &str, vol: &str) -> io::Result<String> {
+fn read_owner(bucket: &Arc<dyn Bucket>, root: &str, vol: VolumeId) -> io::Result<String> {
     let keys = VolumeKeys::new(root, vol)?;
     match ManifestLog::in_bucket(Arc::clone(bucket), &keys).head(0)? {
         Some(m) => Ok(m.successor.unwrap_or(m.owner)),
@@ -1297,16 +1312,26 @@ fn read_owner(bucket: &Arc<dyn Bucket>, root: &str, vol: &str) -> io::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::liveness::{Claim, SessionState};
 
     /// A junction without a number.
-    fn junction(name: &str, volume: &str, uuid: u8) -> Junction {
+    fn junction(name: &str, volume: &str) -> Junction {
         Junction {
             name: name.into(),
-            volume: volume.into(),
-            uuid: [uuid; 16],
+            uuid: test_id(volume),
             number: 0,
         }
+    }
+
+    /// The label of a [`test_id`].
+    fn label(id: &VolumeId) -> &str {
+        std::str::from_utf8(&id.0).unwrap().trim_end_matches('\0')
+    }
+
+    /// Volumes as a table names them.
+    fn three() -> [VolumeId; 3] {
+        ["va", "vb", "vc"].map(test_id)
     }
 
     fn namespace(junctions: Vec<Junction>) -> Namespace {
@@ -1321,38 +1346,111 @@ mod tests {
 
     #[test]
     fn namespace_and_control_roundtrip() {
-        let ns = namespace(vec![junction("a", "vol-a", 1), junction("b", "vol-b", 2)]);
+        let ns = namespace(vec![junction("a", "vol-a"), junction("b", "vol-b")]);
         assert_eq!(Namespace::decode(&ns.encode()).unwrap(), ns);
         let empty = Namespace {
             generation: 3,
             ..Namespace::default()
         };
-        assert_eq!(empty.encode(), b"cowns1 3\n");
+        assert_eq!(empty.encode(), b"cowns2 3\n");
         assert_eq!(Namespace::decode(&empty.encode()).unwrap(), empty);
         let mut c = Control {
             generation: 7,
             controller: "node-1".into(),
             assignments: BTreeMap::new(),
         };
-        c.assignments.insert("vol-a".into(), "node-2".into());
+        c.assignments.insert(test_id("vol-a"), "node-2".into());
         assert_eq!(Control::decode(&c.encode()).unwrap(), c);
-        assert_eq!(c.volume_of("node-2"), Some("vol-a"));
+        assert_eq!(c.volume_of("node-2"), Some(test_id("vol-a")));
         let mut dup = ns.clone();
-        dup.junctions[1].volume = "vol-a".into();
+        dup.junctions[1].uuid = test_id("vol-a");
         assert!(Namespace::decode(&dup.encode()).is_err());
     }
 
-    const A: &str = "01010101010101010101010101010101";
+    /// A line has no place for a name of the volume, and an earlier table, which
+    /// had one, is not taken for an empty namespace.
+    #[test]
+    fn a_table_has_uuids_only() {
+        let ns = namespace(vec![junction("a", "va")]);
+        let text = "cowns2 1 next=4\nj a 76610000000000000000000000000000 n=3\n";
+        assert_eq!(String::from_utf8(ns.encode()).unwrap(), text);
+        let old = text
+            .replace("cowns2", "cowns1")
+            .replace("j a ", "j a vol-a ");
+        for old in [&old, "cowns1 1\n"] {
+            let e = Namespace::decode(old.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("earlier version of ChurnFS"), "{e}");
+            let store = Arc::new(crate::MemObjectStore::new());
+            store
+                .put("r/cluster/ns/00000000000000000001", old.into())
+                .unwrap();
+            let before = store.object_keys();
+            let bucket: Arc<dyn Bucket> = store.clone();
+            let log = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
+            assert!(log.head().is_err() && log.table().is_err());
+            crate::create_volume(bucket.clone(), "r", test_id("va"), "mkfs", 4096).unwrap();
+            assert!(log.add(&bucket, "r", "a", test_id("va")).is_err());
+            assert!(store
+                .object_keys()
+                .iter()
+                .filter(|k| k.contains("/cluster/"))
+                .eq(&before));
+        }
+        // A junction with the form of a uuid could not be told from a volume.
+        let id = test_id("va").to_string();
+        for name in [id.clone(), id.to_uppercase()] {
+            let mut ns = ns.clone();
+            ns.junctions[0].name = name;
+            assert!(Namespace::decode(&ns.encode()).is_err());
+        }
+    }
 
-    /// Every node gives the junctions of an earlier version the same numbers.
+    #[test]
+    fn a_junction_is_added_once() {
+        let faults = Arc::new(crate::FaultBucket::new(Arc::new(
+            crate::MemObjectStore::new(),
+        )));
+        let bucket: Arc<dyn Bucket> = faults.clone();
+        for v in ["va", "vb"] {
+            crate::create_volume(Arc::clone(&bucket), "r", test_id(v), "mkfs", 4096).unwrap();
+        }
+        let log = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
+        let add = |name, v| log.add(&bucket, "r", name, test_id(v));
+        // The answer is lost, or the request.
+        for (name, v, fault) in [
+            ("a", "va", crate::Fault::After),
+            ("b", "vb", crate::Fault::Before),
+        ] {
+            faults.fail_nth(crate::BucketOp::PutCreate, "cluster/ns", 1, fault);
+            assert!(add(name, v)
+                .unwrap()
+                .junctions
+                .iter()
+                .any(|j| j.name == name));
+        }
+        let both = log.head().unwrap();
+        assert_eq!((both.generation, both.junctions.len()), (2, 2));
+        assert_eq!(add("a", "va").unwrap(), both, "it is there already");
+        for (name, v, has) in [("a", "vb", "/a"), ("c", "va", "/a")] {
+            let e = add(name, v).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            let text = format!("volume {} has the junction {has}", test_id("va"));
+            assert!(e.to_string().contains(&text), "{e}");
+        }
+        assert_eq!(add("c", "vc").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(log.head().unwrap(), both);
+    }
+
+    /// Every node gives junctions without a number the same ones.
     #[test]
     fn a_table_without_numbers_is_numbered_by_name() {
-        let old = format!("cowns1 5\nj a va {A}\nj b vb {A}\nj c vc {A}\n");
+        let [va, vb, vc] = three();
+        let old = format!("cowns2 5\nj a {va}\nj b {vb}\nj c {vc}\n");
         let ns = Namespace::decode(old.as_bytes()).unwrap();
         let numbers: Vec<u64> = ns.junctions.iter().map(|j| j.number).collect();
         assert_eq!((numbers.as_slice(), ns.next), ([3, 4, 5].as_slice(), 6));
         // Beside numbers that are given, the free ones come after them.
-        let mixed = format!("cowns1 5 next=20\nj a va {A}\nj b vb {A} n=7\n");
+        let mixed = format!("cowns2 5 next=20\nj a {va}\nj b {vb} n=7\n");
         let ns = Namespace::decode(mixed.as_bytes()).unwrap();
         assert_eq!((ns.junctions[0].number, ns.next), (20, 21));
     }
@@ -1361,7 +1459,8 @@ mod tests {
     fn a_number_is_never_used_again() {
         let bucket: Arc<dyn Bucket> = Arc::new(crate::MemObjectStore::new());
         let ns = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
-        let old = format!("cowns1 1\nj b vb {A}\nj c vc {A}\n");
+        let [_, vb, vc] = three();
+        let old = format!("cowns2 1\nj b {vb}\nj c {vc}\n");
         bucket
             .put(
                 &format!("r/cluster/ns/{}", crate::keys::gen_name(1)),
@@ -1387,7 +1486,7 @@ mod tests {
             v.iter().map(|(n, i)| (n.to_string(), *i)).collect()
         };
         assert_eq!(
-            set(&|js| js.push(junction("a", "va", 1))),
+            set(&|js| js.push(junction("a", "va"))),
             want(&[("a", 5), ("b", 3), ("c", 4)])
         );
         // The highest goes, and the next one gets a new number.
@@ -1396,59 +1495,59 @@ mod tests {
             want(&[("b", 3), ("c", 4)])
         );
         set(&|js| js.clear());
-        assert_eq!(
-            set(&|js| js.push(junction("d", "vd", 1))),
-            want(&[("d", 6)])
-        );
+        assert_eq!(set(&|js| js.push(junction("d", "vd"))), want(&[("d", 6)]));
         let other = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
         assert_eq!(numbers(other.head().unwrap()), want(&[("d", 6)]));
     }
 
     #[test]
     fn unknown_fields_are_skipped() {
-        let text = format!("cowns1 5 color=red next=9 x=\nj a va {A} size=1 n=4 y=a=b\n");
+        let [va, vb, _] = three();
+        let text = format!("cowns2 5 color=red next=9 x=\nj a {va} size=1 n=4 y=a=b\n");
         let ns = Namespace::decode(text.as_bytes()).unwrap();
         assert_eq!((ns.next, ns.junctions[0].number), (9, 4));
-        let c = Control::decode(b"cowctl1 7 n1 since=3\na v n2 why=moved\n").unwrap();
-        assert_eq!(c.volume_of("n2"), Some("v"));
+        let text = format!("cowctl1 7 n1 since=3\na {va} n2 why=moved\n");
+        let c = Control::decode(text.as_bytes()).unwrap();
+        assert_eq!(c.volume_of("n2"), Some(va));
         for bad in [
-            "cowns1 5 red\n".to_string(),
-            "cowns1 5 next=x\n".into(),
-            "cowns1 5 next=4 next=5\n".into(),
-            "cowns1 5\nk a va\n".into(),
-            format!("cowns1 5\nj a va {A} new\n"),
-            format!("cowns1 5\nj a va {A} n=-1\n"),
-            format!("cowns1 5\nj a va {A} n=0\n"),
-            format!("cowns1 5\nj a va {A} n=2\n"),
-            format!("cowns1 5\nj a va {A} n=4\nj b vb {A} n=4\n"),
-            format!("cowns1 5 next=4\nj a va {A} n=4\n"),
-            format!("cowns1 5\nj a va {A} n={}\n", u64::MAX),
+            "cowns2 5 red\n".to_string(),
+            "cowns2 5 next=x\n".into(),
+            "cowns2 5 next=4 next=5\n".into(),
+            "cowns2 5\nk a va\n".into(),
+            format!("cowns2 5\nj a {va} new\n"),
+            format!("cowns2 5\nj a {va} n=-1\n"),
+            format!("cowns2 5\nj a {va} n=0\n"),
+            format!("cowns2 5\nj a {va} n=2\n"),
+            format!("cowns2 5\nj a {va} n=4\nj b {vb} n=4\n"),
+            format!("cowns2 5 next=4\nj a {va} n=4\n"),
+            format!("cowns2 5\nj a {va} n={}\n", u64::MAX),
         ] {
             let e = Namespace::decode(bad.as_bytes()).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
         }
-        for bad in ["cowctl1 7 n1 x\n", "cowctl1 7 n1\na v n2 x\n"] {
+        for bad in [
+            "cowctl1 7 n1 x\n".to_string(),
+            "cowctl1 7 n1\na v n2\n".into(),
+            format!("cowctl1 7 n1\na {va} n2 x\n"),
+        ] {
             assert!(Control::decode(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn a_table_finds_its_junctions() {
-        let (b, a) = (junction("b", "vb", 1), junction("a", "va", 1));
+        let (b, a) = (junction("b", "vb"), junction("a", "va"));
         let mut ns = namespace(vec![b]);
         // Added later, sorted before.
         ns.junctions.insert(0, a);
-        ns.junctions.push(junction("c", "vc", 2));
+        ns.junctions.push(junction("c", "vc"));
         ns.number().unwrap();
         let t = NsTable::new(ns).unwrap();
         let name = |j: Option<&Junction>| j.map(|j| j.name.clone());
         assert_eq!(name(t.by_name(b"b")).as_deref(), Some("b"));
         assert_eq!(name(t.by_name(b"bb")), None);
-        assert_eq!(name(t.by_volume("vc")).as_deref(), Some("c"));
-        assert_eq!(name(t.by_volume("c")), None);
-        // Two have it: the first by name.
-        assert_eq!(name(t.by_uuid(&[1; 16])).as_deref(), Some("a"));
-        assert_eq!(name(t.by_uuid(&[3; 16])), None);
+        assert_eq!(name(t.by_uuid(test_id("vc"))).as_deref(), Some("c"));
+        assert_eq!(name(t.by_uuid(test_id("c"))), None);
         let after = |cookie| -> Vec<&str> { t.after(cookie).map(|j| j.name.as_str()).collect() };
         assert_eq!(after(0), ["b", "a", "c"]);
         assert_eq!(after(3), ["a", "c"]);
@@ -1463,7 +1562,7 @@ mod tests {
         let open = || NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
         let (log, writer) = (open(), open());
         let add = |n: &str| {
-            let j = junction(n, n, 1);
+            let j = junction(n, n);
             writer.update(|js| {
                 js.push(j.clone());
                 Ok(())
@@ -1497,21 +1596,19 @@ mod tests {
             generation: 1,
             junctions: ["a", "b", "c"]
                 .iter()
-                .map(|n| junction(n, &format!("vol-{n}"), 0))
+                .map(|n| junction(n, &format!("vol-{n}")))
                 .collect(),
             ..Namespace::default()
         };
-        let s = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
-            v.iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect()
+        let s = |v: &[(&str, &str)]| -> BTreeMap<VolumeId, String> {
+            v.iter().map(|(a, b)| (test_id(a), b.to_string())).collect()
         };
         let live: Vec<String> = ["n1", "n2", "n3"].iter().map(|s| s.to_string()).collect();
         let prev = s(&[("vol-a", "n2")]);
         let mut asked = Vec::new();
         let mut look = |js: &[&Junction]| -> Vec<Look> {
-            asked.extend(js.iter().map(|j| j.volume.clone()));
-            let owner = |j: &&Junction| (j.volume == "vol-b").then(|| "n3".to_string());
+            asked.extend(js.iter().map(|j| label(&j.uuid).to_string()));
+            let owner = |j: &&Junction| (label(&j.uuid) == "vol-b").then(|| "n3".to_string());
             js.iter().map(|j| Look::Owner(owner(j))).collect()
         };
         let p = place(&ns, &prev, &live, &mut look);
@@ -1524,7 +1621,7 @@ mod tests {
         assert_eq!(asked, ["vol-b", "vol-c"]);
         // A volume that is skipped leaves its node to the next one.
         let skip_a = |js: &[&Junction]| {
-            let look = |j: &&Junction| match j.volume.as_str() {
+            let look = |j: &&Junction| match label(&j.uuid) {
                 "vol-a" => Look::Skip,
                 _ => Look::Owner(None),
             };
@@ -1711,7 +1808,7 @@ mod tests {
                 false => SessionState::Live,
             };
             let object = SessionObject {
-                volumes: volumes.iter().map(|v| v.to_string()).collect(),
+                volumes: volumes.iter().map(|v| test_id(v).to_string()).collect(),
                 ..SessionObject::new(node, session, seq, state)
             };
             let claim = Claim {
@@ -1747,8 +1844,9 @@ mod tests {
         fn volumes(&self, names: &[&str]) -> Namespace {
             let ns = NamespaceLog::new(Arc::clone(&self.bucket), "r").unwrap();
             for v in names {
-                crate::create_volume(Arc::clone(&self.bucket), "r", v, "mkfs", 4096).unwrap();
-                ns.add(&self.bucket, "r", v, v).unwrap();
+                crate::create_volume(Arc::clone(&self.bucket), "r", test_id(v), "mkfs", 4096)
+                    .unwrap();
+                ns.add(&self.bucket, "r", v, test_id(v)).unwrap();
             }
             ns.head().unwrap()
         }
@@ -1792,7 +1890,7 @@ mod tests {
     fn assigned(c: &Control) -> Vec<(&str, &str)> {
         c.assignments
             .iter()
-            .map(|(v, n)| (v.as_str(), n.as_str()))
+            .map(|(v, n)| (label(v), n.as_str()))
             .collect()
     }
 
@@ -1927,7 +2025,7 @@ mod tests {
         let first = Control {
             generation: 1,
             controller: "n1".into(),
-            assignments: [("vb".to_string(), "n4".to_string())].into(),
+            assignments: [(test_id("vb"), "n4".to_string())].into(),
         };
         assert!(ctl.append(&first).unwrap());
         let member = |n: &str| Member {
@@ -1978,7 +2076,7 @@ mod tests {
 
         // vc cannot be read: it waits, and the new node gets vd. That one is
         // in two sessions, so its manifest decides.
-        let manifest = VolumeKeys::new("r", "vc").unwrap().manifest(2);
+        let manifest = VolumeKeys::new("r", test_id("vc")).unwrap().manifest(2);
         w.bucket.put(&manifest, b"junk".to_vec()).unwrap();
         w.write("n1", false, &["vb", "vd"]);
         w.write("n2", false, &["vd"]);
@@ -1989,7 +2087,8 @@ mod tests {
         assert_eq!(assigned(&c), want);
         assert_eq!(w.lists() - lists, 3, "sessions, vc and vd");
         assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
-        assert!(n1.notes[0].starts_with("volume vc: not placed"));
+        let text = format!("volume {} at /vc: not placed: ", test_id("vc"));
+        assert!(n1.notes[0].starts_with(&text), "{:?}", n1.notes);
         // It is not tried again in the next round, though a node is free.
         w.beat(&["n4"]);
         let lists = w.lists();
@@ -2017,7 +2116,7 @@ mod tests {
         let w = World::new();
         let ns = namespace(
             (0..100u8)
-                .map(|i| junction(&format!("j{i:02}"), &format!("missing{i:02}"), i))
+                .map(|i| junction(&format!("j{i:02}"), &format!("missing{i:02}")))
                 .collect(),
         );
         w.beat(&["n1"]);
@@ -2036,7 +2135,7 @@ mod tests {
         log.update(|js| {
             js.extend((0..100_000).map(|i| {
                 let name = format!("v{i:06}");
-                junction(&name, &name, 1)
+                junction(&name, &name)
             }));
             Ok(())
         })
@@ -2078,7 +2177,7 @@ mod tests {
         assert_eq!(n1.c.passes, passes + 1);
         // An operator moves a volume: the target gives its own up, and the
         // node without one gets another.
-        n1.ctl.reassign("v000009", "n2").unwrap();
+        n1.ctl.reassign(test_id("v000009"), "n2").unwrap();
         w.write("n1", false, &["v000002"]);
         let c = n1.round_with(&reader.table().unwrap());
         assert_eq!(assigned(&c), [("v000002", "n1"), ("v000009", "n2")]);
@@ -2089,13 +2188,13 @@ mod tests {
     fn a_volume_that_waits_for_a_node_is_not_forgotten() {
         let w = World::new();
         w.beat(&["n1"]);
-        let table = NsTable::new(namespace(vec![junction("a", "va", 1)])).unwrap();
+        let table = NsTable::new(namespace(vec![junction("a", "va")])).unwrap();
         let table = Arc::new(table);
         let mut n1 = w.side("n1");
         for _ in 0..3 {
             assert!(n1.round_with(&table).assignments.is_empty());
         }
-        crate::create_volume(Arc::clone(&w.bucket), "r", "va", "mkfs", 4096).unwrap();
+        crate::create_volume(Arc::clone(&w.bucket), "r", test_id("va"), "mkfs", 4096).unwrap();
         // The time after which it is tried again.
         n1.c.skip.clear();
         assert_eq!(assigned(&n1.round_with(&table)), [("va", "n1")]);
@@ -2248,7 +2347,7 @@ mod tests {
                                 if js.iter().any(|j| j.name == name) {
                                     return Err(io::ErrorKind::AlreadyExists.into());
                                 }
-                                js.push(junction(&name, &format!("v{w}-{i}"), w * 8 + i));
+                                js.push(junction(&name, &format!("v{w}-{i}")));
                                 Ok(())
                             });
                             assert!(

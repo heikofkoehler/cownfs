@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Barrier, Mutex};
 
 use churnfs_core::volume::CHANGE_STEP;
+use churnfs_object::keys::test_id;
 use churnfs_object::manifest::Manifest;
 use churnfs_object::{CommitError, CreateError, ManifestLog, VolumeKeys};
 use common::on_each_store;
@@ -104,9 +105,9 @@ fn concurrent_takeovers_have_one_winner_per_generation() {
     const LAST_GEN: u64 = 25;
 
     on_each_store("takeover-race", |bucket, root| {
-        let keys = VolumeKeys::new(root, "vol-race").unwrap();
+        let keys = VolumeKeys::new(root, test_id("vol-race")).unwrap();
         ManifestLog::in_bucket(bucket(), &keys)
-            .create(&Manifest::genesis("vol-race", "creator", [7; 16], 1 << 20))
+            .create(&Manifest::genesis(test_id("vol-race"), "creator", 1 << 20))
             .unwrap();
 
         // gen -> nodes that were told they won it.
@@ -174,9 +175,9 @@ fn concurrent_takeovers_have_one_winner_per_generation() {
 #[test]
 fn owner_is_fenced_by_takeover() {
     on_each_store("fence", |bucket, root| {
-        let keys = VolumeKeys::new(root, "vol-f").unwrap();
+        let keys = VolumeKeys::new(root, test_id("vol-f")).unwrap();
         let owner_log = ManifestLog::in_bucket(bucket(), &keys);
-        let g1 = Manifest::genesis("vol-f", "owner", [1; 16], 1 << 20);
+        let g1 = Manifest::genesis(test_id("vol-f"), "owner", 1 << 20);
         owner_log.create(&g1).unwrap();
 
         let start = Barrier::new(2);
@@ -251,13 +252,13 @@ fn owner_is_fenced_by_takeover() {
 #[test]
 fn volume_create_is_exclusive() {
     on_each_store("create", |bucket, root| {
-        let keys = VolumeKeys::new(root, "vol-c").unwrap();
+        let keys = VolumeKeys::new(root, test_id("vol-c")).unwrap();
         let a = ManifestLog::in_bucket(bucket(), &keys);
         let b = ManifestLog::in_bucket(bucket(), &keys);
-        a.create(&Manifest::genesis("vol-c", "a", [1; 16], 10))
+        a.create(&Manifest::genesis(test_id("vol-c"), "a", 10))
             .unwrap();
         assert!(matches!(
-            b.create(&Manifest::genesis("vol-c", "b", [2; 16], 10)),
+            b.create(&Manifest::genesis(test_id("vol-c"), "b", 10)),
             Err(CommitError::Fenced)
         ));
         assert_eq!(b.head(0).unwrap().unwrap().owner, "a");
