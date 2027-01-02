@@ -166,7 +166,7 @@ impl Fs {
             root(
                 tree::EXTENTS,
                 self.extents.root_id(),
-                self.extents.len(),
+                self.file_blocks as usize,
                 self.extents.nodes(),
             ),
             root(
@@ -533,7 +533,7 @@ impl Fs {
         let r = self.extents.root_id();
         sb.extent_root = r.idx;
         sb.extent_root_gen = r.gen;
-        sb.extent_len = self.extents.len() as u64;
+        sb.extent_len = self.file_blocks;
         let r = self.snaps.root_id();
         sb.snap_root = r.idx;
         sb.snap_root_gen = r.gen;

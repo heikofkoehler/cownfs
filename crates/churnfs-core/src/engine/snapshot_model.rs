@@ -207,7 +207,9 @@ fn counted(fs: &Fs, boundary: u64) -> SnapInfo {
         boundary,
         closing: false,
         nodes: nodes.map(|n| n as u64),
-        data_blocks: fs.extents.to_sorted_vec().unwrap().len() as u64,
+        data_blocks: (fs.extents.to_sorted_vec().unwrap().iter())
+            .map(|(_, ext)| ext.len())
+            .sum(),
         next_inode: fs.next_inode,
         change_counter: fs.change_counter(),
         time_high_water: fs.timestamp_high_water(),
@@ -370,6 +372,7 @@ impl Model {
         fs.inodes = inodes.counted(info.nodes[0]);
         fs.dirs = dirs.counted(info.nodes[1]);
         fs.extents = extents.counted(info.nodes[2]);
+        fs.file_blocks = info.data_blocks;
         fs.quota_usage = info.usage.iter().copied().collect();
         let copy = self.now.snaps[&id].clone();
         self.now.files = copy.files;

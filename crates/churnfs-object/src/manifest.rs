@@ -94,7 +94,8 @@ const LOSS_VERSION: u16 = 1;
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
 
 /// A B-tree root as the superblock records it: root block, its
-/// generation, the tree's entry count, and its live node count.
+/// generation, the tree's entry count (of the extent tree: its data blocks),
+/// and its live node count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TreeRoot {
     pub block: u64,

@@ -410,7 +410,7 @@ impl Fs {
             boundary,
             closing: false,
             nodes: nodes.map(|n| n.expect("a volume counts its nodes")),
-            data_blocks: self.extents.len() as u64, // an extent is one block
+            data_blocks: self.file_blocks,
             next_inode: self.next_inode,
             change_counter: self.change_counter(),
             time_high_water: self.timestamp_high_water(),
@@ -554,6 +554,7 @@ impl Fs {
             new.extent,
             new_lens[2] as usize,
         );
+        self.file_blocks = new_lens[2];
         self.snaps = SnapTree::open(self.snaps.store_handle(), new.snap, new_lens[3] as usize);
         // Rebuild the bitmap from the new reachable set. Reserved blocks
         // (superblock slots, bitmap areas, CRC sidecars) stay set.
@@ -692,7 +693,7 @@ impl Fs {
             lens: [
                 self.inodes.len() as u64,
                 self.dirs.len() as u64,
-                self.extents.len() as u64,
+                self.file_blocks,
             ],
             name: name_arr,
         };

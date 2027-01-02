@@ -412,6 +412,8 @@ impl<S: NodeStore<K, V>, K: Clone, V: Clone> NodeStore<K, V> for Trial<'_, S, K,
 pub struct BTree<K, V, S: NodeStore<K, V>, const T: usize> {
     store: Arc<S>,
     root: NodeId,
+    /// Entries. Of an opened tree of extents it starts at the number of data
+    /// blocks, which is not less, and only [`Self::to_sorted_vec`] uses it.
     len: usize,
     /// Nodes reachable from `root`, if that is known (see [`Self::counted`]).
     nodes: Option<u64>,

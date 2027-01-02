@@ -801,8 +801,9 @@ impl Fs {
             self.free_block(blk)?;
             return Err(e.into());
         }
-        if let Some(ext) = old {
-            self.free_block(ext.blocks().start)?;
+        match old {
+            Some(ext) => self.free_block(ext.blocks().start)?,
+            None => self.file_blocks += 1,
         }
         Ok(())
     }
@@ -868,6 +869,7 @@ impl Fs {
         );
         self.extents
             .remove_range(&lo, &hi, |ext| gone.extend(ext.blocks()))?;
+        self.file_blocks -= gone.len() as u64;
         self.let_go(gone);
         Ok(())
     }

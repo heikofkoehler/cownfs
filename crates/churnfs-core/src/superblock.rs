@@ -97,6 +97,7 @@ pub struct Superblock {
     pub dir_len: u64,
     pub extent_root: u64,
     pub extent_root_gen: u32,
+    /// Data blocks, not entries.
     pub extent_len: u64,
     pub snap_root: u64,
     pub snap_root_gen: u32,

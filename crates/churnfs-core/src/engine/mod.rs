@@ -607,7 +607,8 @@ impl BlockCodec for Extent {
 }
 
 /// Snapshot record, 124 bytes: the three tree roots (+ generations, lengths)
-/// captured at snapshot time, plus a name.
+/// captured at snapshot time, plus a name. The length of the extent tree is its
+/// number of data blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapRecord {
     pub roots: [u64; 3],
@@ -711,6 +712,8 @@ pub struct Fs {
     inodes: InodeTree,
     dirs: DirTree,
     extents: ExtentTree,
+    /// The data blocks in `extents`. Stored as its number of entries.
+    file_blocks: u64,
     snaps: SnapTree,
     /// Object volume: the blocks that only snapshots have (see
     /// [`dead_lists`]). There from the first snapshot on. Locked because a
@@ -1064,6 +1067,7 @@ impl Fs {
             inodes,
             dirs,
             extents,
+            file_blocks: 0,
             snaps,
             dead: Mutex::new(None),
             closing: Vec::new(),
@@ -1305,6 +1309,7 @@ impl Fs {
             next_inode,
             next_snap,
         );
+        fs.file_blocks = fs.sb.extent_len;
         fs.image_path = path.map(|p| p.to_path_buf());
         fs.lease_block = lease_block;
         fs.read_only = read_only;
@@ -1591,6 +1596,7 @@ impl Fs {
         );
         let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
+        fs.file_blocks = root(tree::EXTENTS)?.len;
         fs.dead = Mutex::new(dead);
         if meta.snaps.work {
             fs.closing = fs.open_work(sink.is_some())?;

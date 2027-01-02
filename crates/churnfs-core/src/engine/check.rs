@@ -436,7 +436,7 @@ impl Fs {
             false => HashSet::new(),
         };
         let (mut has, mut boundaries) = (HashMap::new(), HashMap::new());
-        for (snap_id, _) in snap_records(&self.snaps)? {
+        for (snap_id, rec) in snap_records(&self.snaps)? {
             if volume {
                 let info = self.stored_info(snap_id)?;
                 boundaries.insert(snap_id, info.boundary);
@@ -457,13 +457,17 @@ impl Fs {
             let nodes = [inodes.verify()?, dirs.verify()?, extents.verify()?];
             reachable.extend(nodes.iter().flatten().map(|id| id.idx));
             let extents = extents.to_sorted_vec()?;
+            let data: u64 = extents.iter().map(|(_, ext)| ext.len()).sum();
+            let bad = |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
+            if rec.lens[2] != data {
+                let what = format!("{data} data blocks, and its record says {}", rec.lens[2]);
+                return bad(format!("it has {what}"));
+            }
             if volume {
                 let info = self.snapshot_info(snap_id)?;
-                let bad =
-                    |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
                 let found = [0, 1, 2].map(|i| nodes[i].len() as u64);
-                if info.nodes != found || info.data_blocks != extents.len() as u64 {
-                    let found = format!("{found:?} nodes and {} blocks", extents.len());
+                if info.nodes != found || info.data_blocks != data {
+                    let found = format!("{found:?} nodes and {data} blocks");
                     return bad(format!("it has {found}, and its record says {info:?}"));
                 }
                 if info.boundary < last.boundary {
@@ -518,6 +522,10 @@ impl Fs {
                 }
                 data_blocks += 1;
             }
+        }
+        if data_blocks != self.file_blocks {
+            let what = format!("{data_blocks} data blocks, not {}", self.file_blocks);
+            return Err(FsError::Invalid(format!("the files have {what}")));
         }
         // The rule that decides what is pinned (see `Pinned::Below`).
         if volume {
