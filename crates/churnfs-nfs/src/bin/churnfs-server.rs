@@ -171,7 +171,10 @@ fn main() {
     let max_clients: usize = opts.number("--max-clients").unwrap_or(0);
     // --overflow-addr <addr>: when at the client cap, redirect fresh mounts
     // (LOOKUP on root) to this server via NFS4ERR_MOVED.
-    let overflow_addr = opts.text("--overflow-addr");
+    let overflow_addr = opts.read("--overflow-addr", "a host with or without a port", |v| {
+        let (host, port) = churnfs_nfs::referrals::host_port(v)?;
+        Some(churnfs_nfs::referrals::location(&host, port))
+    });
     // --state-wal <path>: persistent state WAL (§4.4 step 6). Mutations are
     // fsynced to the WAL; on restart the WAL is replayed instead of
     // forcing clients through reclaim.

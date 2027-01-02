@@ -226,14 +226,7 @@ impl Session {
                 .map(|targets| {
                     targets
                         .iter()
-                        .map(|t| {
-                            let server = if t.port == 2049 {
-                                t.server.clone()
-                            } else {
-                                format!("{}:{}", t.server, t.port)
-                            };
-                            (server, t.path.clone())
-                        })
+                        .map(|t| (t.location(), t.path.clone()))
                         .collect()
                 })
                 .or_else(|| {
