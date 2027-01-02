@@ -660,6 +660,8 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 
 From 4.23: a node that serves no volume sends an idle client of an earlier start to look for its volumes (`Session::sends_away`, LEASE_MOVED). One that serves a volume says STALE_CLIENTID, because the client may have something to reclaim in it. With several volumes per node that is the usual case, and an open file in a volume that went elsewhere is lost then. So know for each served volume whether its last owner was this node: only then may a client have something to reclaim here. STALE_CLIENTID is right once the client has been told where its other volumes are.
 
+Also from 4.23: a node exits after it handed its volume over, and a client's question for the new place can be lost with it. The client had sent it on an open connection, got no answer and no end of the connection, and asked again after 60 s (`timeo`). A read waited 57 s then, without an error (once in five moves by hand, Linux 6.8). It goes when a node stays up after a move; a stop or a crash keeps it.
+
 *Local log*: one log for all slots. Nothing in `Session::hold_back` or at the junction looks at the log of other volumes.
 
 ### 4.14 Losing or moving one volume does not end the process (M)
