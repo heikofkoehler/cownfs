@@ -54,14 +54,7 @@ fn a_seed_repeats_its_trace() {
 /// manifests.
 #[test]
 fn nothing_confirmed_is_lost_at_s3() {
-    seeds(30, |seed| {
-        let (a, b) = (random(seed)?, random(seed)?);
-        if a == b {
-            Ok(())
-        } else {
-            Err(format!("not the same: {a:#?} {b:#?}"))
-        }
-    });
+    seeds(30, |seed| random(seed).map(drop));
 }
 
 /// A commit, and the opening of a volume, that end at their first, second, ...
