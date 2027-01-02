@@ -47,6 +47,7 @@ Tests that need no kernel client are described
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 | `conformance.sh`, `conformance/` | pynfs and pjdfstest, see [below](#conformance-runs) |
+| `measure.sh`, `measure/`, `client/measure-client.sh` | Measurements, see [below](#measurements) |
 
 ## Services
 
@@ -342,6 +343,36 @@ the only test that reads a large one, is listed.
 
 Not covered: NFSv4.1, Kerberos, delegations, reclaim after a restart, cluster
 mode, a takeover during a run, and other kernels than the one it runs on.
+
+## Measurements
+
+`e2e/measure.sh` measures how fast a disk syncs, and how long the kernel client needs to
+unpack many small files into a volume on RustFS. It has a Compose project of its own and
+uses no port of the host. What it measures and what the columns of its tables mean is in
+[benchmark.md](../docs/benchmark.md#volumes-in-a-bucket).
+
+```sh
+e2e/measure.sh                     # everything, about 45 minutes after the build
+e2e/measure.sh --quick             # small sizes, about 1.5 minutes
+e2e/measure.sh --disk              # only the disk
+e2e/measure.sh --unpack 4:800:80   # 4 users, 800 files in all, 80 ms of delay
+e2e/measure.sh --down              # remove what a killed run left
+e2e/measure/test.sh                # does it fail when it should, and clean up?
+```
+
+The tables go to stdout, everything else to stderr. It fails, with the reason in a
+line that begins with `FAIL:`, if a container ends or is killed for memory, if a
+file is not as it was, if `churnfs-fsck` finds something, if an unpack takes
+longer than `--limit` (7,200 s), or if a number it needs is missing. Only one run
+at a time: a second one is refused.
+
+The client mounts with `soft`, because the kernel is shared with other containers
+and a hard mount without a server cannot be removed. A request without an answer
+fails after about 60 s, and then the run fails. More than 64 unpackers measure the
+limit of 64 waiting replies per connection, not the store.
+
+The Measurements workflow (`.github/workflows/measure.yml`) runs `--quick` and the
+test every night, and everything when it is started by hand with the size `full`.
 
 ## Memory limits
 

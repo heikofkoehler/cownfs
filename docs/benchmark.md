@@ -1,9 +1,9 @@
 # Benchmarks and long runs
 
 What was measured, on which machine, and how to repeat it. Everything here is about
-**image files**, except [one table](#files-made-with-durable-replies); volumes in a real
-bucket have not been measured yet (item 3.28 of the [plan](plan.md)). Numbers belong to the code of their date. Take them as orders of
-magnitude.
+**image files**, except [one table](#files-made-with-durable-replies). For
+[volumes in a bucket](#volumes-in-a-bucket) there is a tool, but no figures of a quiet
+machine yet. Numbers belong to the code of their date. Take them as orders of magnitude.
 
 ## How to run
 
@@ -155,6 +155,48 @@ takes the time in the first column. *Off* is `--metadata-sync off`.
 So 10,000 files that one client makes one after the other take about 190 s on this
 disk, and 19 s, 520 s and 2,130 s in a bucket with 0, 20 and 100 ms; 64 clients need 5 s,
 and 2 s, 10 s and 35 s.
+
+## Volumes in a bucket
+
+`e2e/measure.sh` measures a server with a volume on RustFS through the Linux kernel client:
+how fast a disk syncs, and how long it takes to unpack many small files with GNU tar. Every
+run has a new volume. Afterwards `churnfs-fsck` checks it, and all files are read back from
+the bucket and compared. **No figures are recorded yet**: they need a quiet machine.
+
+```sh
+caffeinate -i e2e/measure.sh 2>&1 | tee measure.log   # all of it, about 45 minutes (calculated)
+e2e/measure.sh --quick                                # small sizes, about 1.5 minutes
+e2e/measure.sh --unpack 1:80000:0                     # one client, all files: half an hour to an hour
+```
+
+It ends with two tables to paste in here. The [e2e README](../e2e/README.md#measurements)
+has the other options, and the workflow that runs it on GitHub.
+
+**The disk.** Each size is written over and over into a file that is already full, with one
+`fdatasync` per write, as the [local log](local-log-design.md) does. `MEASURE_DISK=/a/directory`
+measures another disk than the one of Docker. In the VM of Colima 4 KiB take about 0.1 ms. No
+disk is that fast, so the VM probably does not pass the sync on, and a target for a disk that
+syncs in 1 ms cannot be shown there.
+
+**The unpack.** Files of 4 KiB, 100 in a directory. Each unpacker is a user of its own with
+its own directory, and all share one mount and one connection. The columns:
+
+| Column | Meaning |
+|---|---|
+| Level | When a change is confirmed ([the levels](local-log-design.md#1-the-promise)). Today always `s3`. `not verified`: the check or the comparison failed |
+| Delay | How much later each answer of the store arrives (toxiproxy). 0 ms goes through it too |
+| Files | Of all unpackers together |
+| ms per file of one unpacker | How long one unpacker needs for a file |
+| Calls per file | Operations of NFS. Each OPEN, WRITE and SETATTR here waits for a commit |
+| Mean PUT | From the request of the server to the answer, with the delay |
+| Requests, Sent | To the bucket during the unpack, also those of compaction and cleanup |
+| Objects (waiting for deletion) | Segments, packs, table pages and manifests after the server has stopped. The GC delay is not over by then, so replaced objects are still there |
+| Server memory | The peak of its container up to the end of the unpack, which may use 1.5 GiB |
+| Load of host, VM | Before and after. On Linux both are the same. Stuck kernel threads count in the VM's |
+
+GNU tar on Linux needs **four commits per file**, not the three of *Tar* above: it opens
+with `O_EXCL`, and after such an OPEN the client sends a SETATTR of its own. So one
+unpacker needs about 0.7 s per file at 80 ms.
 
 ## Long runs
 

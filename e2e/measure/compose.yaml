@@ -1,0 +1,101 @@
+# The measurements: a server on a volume in RustFS, and one client. Driven by
+# ../measure.sh. A project of its own, as ../conformance: COMPOSE_PROJECT_NAME
+# gives a second stack its own names and images. No ports on the host.
+name: churnfs-measure
+
+# Pins, limits and health checks as in ../compose.yaml.
+x-server-memory: &server-memory { mem_limit: 1536m, memswap_limit: 1536m }
+x-small-memory: &small-memory { mem_limit: 512m, memswap_limit: 512m }
+
+services:
+  server:
+    <<: *server-memory
+    build:
+      context: ../..
+      dockerfile: e2e/Dockerfile
+      target: server
+    image: ${COMPOSE_PROJECT_NAME}-server
+    # Without a grace period, or the first opens wait it out. The GC delay stays
+    # at its default: a shorter one would change the number of requests.
+    command: ["--grace-period-secs", "0"]
+    depends_on:
+      rustfs-init: { condition: service_completed_successfully }
+      toxiproxy: { condition: service_healthy }
+    environment:
+      CHURNFS_IMAGE: s3://churnfs-test/measure-${CHURNFS_RUN:-0}/vol1
+      CHURNFS_SIZE: 16G
+      # Runs without a delay take the same way as those with one.
+      AWS_ENDPOINT_URL: http://toxiproxy:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+    stop_grace_period: 60s
+    restart: "no"
+
+  rustfs:
+    <<: *server-memory
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
+      interval: 1s
+      retries: 60
+    restart: "no"
+
+  rustfs-init:
+    <<: *small-memory
+    image: curlimages/curl:8.24.0
+    depends_on: { rustfs: { condition: service_healthy } }
+    command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
+              "-X", "PUT", "http://rustfs:9000/churnfs-test"]
+    restart: "no"
+
+  # ../measure.sh adds the delay. The admin port listens on loopback in here.
+  toxiproxy:
+    <<: *small-memory
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=127.0.0.1", "-config=/toxiproxy.json"]
+    configs: [{ source: toxiproxy, target: /toxiproxy.json }]
+    depends_on: { rustfs: { condition: service_healthy } }
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 1s
+      retries: 60
+    restart: "no"
+
+  # Depends on the server, so that `down` stops it first: it has the mount.
+  client:
+    <<: *small-memory
+    build:
+      context: ../..
+      dockerfile: e2e/client/Dockerfile
+    image: ${COMPOSE_PROJECT_NAME}-client
+    privileged: true            # kernel mount(2)
+    init: true
+    depends_on: { server: { condition: service_healthy } }
+    entrypoint: ["/e2e/measure-client.sh"]
+    # It unmounts by itself after this time if the runner is gone.
+    command: ["hold", "${MEASURE_HOLD:-9000}"]
+    volumes:
+      - ${MEASURE_DISK:-disk}:/disk    # the disk to measure
+    healthcheck:
+      test: ["CMD", "test", "-e", "/run/mounted"]
+      interval: 1s
+      retries: 60
+    stop_grace_period: 90s
+    restart: "no"
+
+# In here and not in a file, as in ../compose.yaml.
+configs:
+  toxiproxy:
+    content: |
+      [{"name": "store", "listen": "0.0.0.0:9000", "upstream": "rustfs:9000", "enabled": true}]
+
+volumes:
+  disk:
