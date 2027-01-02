@@ -189,14 +189,15 @@ names, with a commit for each 1,000 changes, before / after. Small directories a
 affected.
 
 An object volume with 200,000 files of 4 KiB, opened again. Each request fetches a segment of
-up to 2 MiB:
+up to 2 MiB. The third figure is from after 5.6, with tree nodes and data in segments of
+their own (one run):
 
 | Step | Segments fetched, cache of 512 MiB (the default) | Cache of 64 MiB | New blocks |
 |---|---|---|---|
-| all names | 601 / 177 | 595 / 2,960 | 0 |
-| then the attributes of the first 10,000 | 32 / 5,293 | 32 / 5,551 | 0 |
-| then their data | 1 / 7,159 | 1 / 11,341 | 0 |
-| then removing 5,000 of them | 3 / 1,959 | 1 / 1,504 | 2,560 / 18,432 (16,384 with 64 MiB) |
+| all names | 601 / 177 / 121 | 595 / 2,960 / 1,458 | 0 |
+| then the attributes of the first 10,000 | 32 / 5,293 / 2,784 | 32 / 5,551 / 5,354 | 0 |
+| then their data | 1 / 7,159 / 8,614 | 1 / 11,341 / 11,644 | 0 |
+| then removing 5,000 of them | 3 / 1,959 / 1,154 | 1 / 1,504 / 1,356 | 2,560 / 18,432 (16,384 with 64 MiB) |
 
 An image of 16 GiB with 1,000,000 empty files, blocks for each file:
 

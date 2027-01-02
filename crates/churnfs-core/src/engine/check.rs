@@ -477,6 +477,12 @@ impl Fs {
                         info.closing
                     )));
                 }
+                if closing && info.forks != 0 {
+                    return Err(FsError::Invalid(format!(
+                        "snapshot {snap_id}: it is being deleted and has {} forks",
+                        info.forks
+                    )));
+                }
                 if closing {
                     records += 2 + info.usage.len().div_ceil(10);
                     continue; // its trees are not whole any more

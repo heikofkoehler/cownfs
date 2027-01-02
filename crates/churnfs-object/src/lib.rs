@@ -39,6 +39,7 @@ pub mod caslog;
 pub mod fault;
 pub mod gc;
 pub mod keys;
+pub mod lab;
 mod lineage;
 pub mod liveness;
 pub mod local_log;
@@ -53,6 +54,8 @@ pub mod node_log;
 #[cfg(test)]
 mod numbers_model;
 pub mod pins;
+#[cfg(test)]
+mod replay_model;
 pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -74,7 +77,7 @@ pub use keys::{ClusterKeys, VolumeId, VolumeKeys};
 #[doc(hidden)]
 pub use lineage::debug_origins;
 pub use liveness::{
-    acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
+    acquire_volume, acquire_volume_unless, force_volume, AcceptLoss, LivenessPolicy, NodeLease,
 };
 pub use manifest::{Ancestor, CommitError, Lineage, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};

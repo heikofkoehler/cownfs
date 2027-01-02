@@ -49,6 +49,7 @@ mod ops_read;
 mod ops_write;
 mod outbox;
 mod readdir;
+mod snapshots;
 mod waiting;
 
 pub use admin::{serve_metrics, serve_metrics_until};
@@ -239,6 +240,14 @@ pub struct Shared {
     /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
     /// reassigns a volume. None: the endpoint answers 404.
     pub admin_move: Option<MoveFn>,
+    /// The session of this node, for the admin port. None: it serves an image, or
+    /// only reads.
+    pub lease: Option<std::sync::Weak<churnfs_object::NodeLease>>,
+    /// Cluster mode: the admin port of the node that clients reach at this
+    /// address. None: no call is passed on to another node.
+    pub admin_at: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    /// Calls for snapshots that are running.
+    snapshot_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Called when the server begins to stop. Cluster mode: the node takes
     /// no volume any more.
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -338,6 +347,9 @@ impl Shared {
             admin_handoff: None,
             cluster: None,
             admin_move: None,
+            lease: None,
+            admin_at: None,
+            snapshot_calls: Arc::default(),
             on_stop: None,
             admin_token: None,
             exports: Arc::default(),
@@ -557,6 +569,64 @@ impl Shared {
             }
         }
     }
+}
+
+/// Run `f`, which only reads, without making others wait for the object store:
+/// what is not in memory is fetched without the lock, and then `f` runs again
+/// from the start, `looks` times at most. `lost` makes the error if that fails.
+fn look_in<T, E>(
+    slot: &VolumeSlot,
+    metrics: &crate::metrics::Metrics,
+    looks: usize,
+    lost: impl Fn(FsError) -> E,
+    f: impl Fn(&Fs) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut wanted = Wanted::default();
+    for _ in 0..looks {
+        let fs = slot.fs.read().unwrap();
+        let found = wanted.without_store(|| f(&fs));
+        drop(fs);
+        if wanted.is_empty() {
+            return found;
+        }
+        metrics.read_again();
+        let fetched = wanted.fetch();
+        fetched.map_err(|e| lost(FsError::Store(StoreError::Io(e))))?;
+    }
+    metrics.read_under_lock();
+    f(&slot.fs.read().unwrap())
+}
+
+/// The same for `f` that makes one change. See [`Session::change`].
+fn change_in<T, E>(
+    slot: &VolumeSlot,
+    metrics: &crate::metrics::Metrics,
+    tries: usize,
+    lost: impl Fn(FsError) -> E,
+    mut f: impl FnMut(&mut Fs) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut wanted = Wanted::default();
+    let mut large = None;
+    for _ in 0..tries {
+        let done = slot.fs.write().unwrap().try_change(&mut wanted, &mut f);
+        if let Some(result) = done {
+            if wanted.late() > 0 {
+                metrics.change_under_lock();
+            }
+            return result;
+        }
+        if wanted.is_large() && large.is_none() {
+            large = Some(slot.large_change());
+        }
+        if wanted.is_full() {
+            break;
+        }
+        metrics.change_again();
+        let fetched = wanted.fetch();
+        fetched.map_err(|e| lost(FsError::Store(StoreError::Io(e))))?;
+    }
+    metrics.change_under_lock();
+    wanted.at_hand(|| f(&mut slot.fs.write().unwrap()))
 }
 
 /// Per-connection COMPOUND execution state.
@@ -803,20 +873,7 @@ impl Session {
         slot: &VolumeSlot,
         f: impl Fn(&Fs) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        let mut wanted = Wanted::default();
-        for _ in 0..looks {
-            let fs = slot.fs.read().unwrap();
-            let found = wanted.without_store(|| f(&fs));
-            drop(fs);
-            if wanted.is_empty() {
-                return found;
-            }
-            self.shared.metrics.read_again();
-            let fetched = wanted.fetch();
-            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
-        }
-        self.shared.metrics.read_under_lock();
-        f(&slot.fs.read().unwrap())
+        look_in(slot, &self.shared.metrics, looks, fs_to_nfs, f)
     }
 
     /// Run `f`, which makes one change, without making others wait for the
@@ -834,30 +891,9 @@ impl Session {
     fn change_times<T>(
         &self,
         tries: usize,
-        mut f: impl FnMut(&mut Fs) -> Result<T, u32>,
+        f: impl FnMut(&mut Fs) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        let mut wanted = Wanted::default();
-        let mut large = None;
-        for _ in 0..tries {
-            let done = self.fs_mut().try_change(&mut wanted, &mut f);
-            if let Some(result) = done {
-                if wanted.late() > 0 {
-                    self.shared.metrics.change_under_lock();
-                }
-                return result;
-            }
-            if wanted.is_large() && large.is_none() {
-                large = Some(self.slot().large_change());
-            }
-            if wanted.is_full() {
-                break;
-            }
-            self.shared.metrics.change_again();
-            let fetched = wanted.fetch();
-            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
-        }
-        self.shared.metrics.change_under_lock();
-        wanted.at_hand(|| f(&mut self.fs_mut()))
+        change_in(self.slot(), &self.shared.metrics, tries, fs_to_nfs, f)
     }
 
     fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {

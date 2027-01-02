@@ -1,7 +1,7 @@
 //! The mark in the manifest that the log of the node may hold more changes of
 //! the volume, and what a takeover may have lost: which commit sets and clears
 //! them, and when the log may confirm a change. The server does not use this
-//! yet (3.36b, 3.37); here the test is the server.
+//! yet (3.37); here the test is the server.
 
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};

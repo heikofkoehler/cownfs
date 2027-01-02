@@ -30,6 +30,7 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::{VolumeId, VolumeKeys};
+use crate::lab;
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
@@ -281,10 +282,8 @@ pub(crate) struct Stamp {
 
 impl Stamp {
     pub(crate) fn now() -> Self {
-        Self {
-            at: Instant::now(),
-            wall: SystemTime::now(),
-        }
+        let (at, wall) = lab::clocks();
+        Self { at, wall }
     }
 
     /// Is it certain that less than `d` has passed since then? The clock
@@ -321,9 +320,9 @@ impl Stamp {
 
     /// The time since then, by the clock that says more.
     fn age(&self) -> Duration {
-        self.at
-            .elapsed()
-            .max(self.wall.elapsed().unwrap_or_default())
+        let now = Self::now();
+        let mono = now.at.saturating_duration_since(self.at);
+        mono.max(now.wall.duration_since(self.wall).unwrap_or_default())
     }
 }
 
@@ -377,6 +376,12 @@ pub struct ObjectVolume {
     hook: OnceLock<Arc<VolumeLog>>,
     /// No other lock is taken under it.
     mark: Mutex<MarkState>,
+    /// The log with the records from before the takeover, as long as no stored
+    /// manifest has what was replayed: [`MarkState::needs_old_records`]. The first
+    /// commit drops them, whether the changes go to the log again or not.
+    old: Mutex<Option<Arc<LocalLog>>>,
+    /// How many changes the opening has replayed.
+    replayed: AtomicU64,
     /// The grace period after a loss has ended, and no manifest says so yet.
     end_loss: AtomicBool,
 }
@@ -652,6 +657,8 @@ impl ObjectVolume {
             own: Ownership::default(),
             hook: OnceLock::new(),
             mark: Mutex::default(),
+            old: Mutex::default(),
+            replayed: AtomicU64::new(0),
             end_loss: AtomicBool::new(false),
         }))
     }
@@ -671,10 +678,33 @@ impl ObjectVolume {
         Ok(())
     }
 
+    pub fn has_log(&self) -> bool {
+        self.hook.get().is_some()
+    }
+
     fn set_log(&self, fs: &mut Fs, id: LogId, hook: Arc<dyn ChangeLog>) -> Result<(), FsError> {
         fs.set_change_log(hook)?;
-        *self.mark.lock().unwrap() = MarkState::new(id);
+        self.mark.lock().unwrap().set_log(id);
         Ok(())
+    }
+
+    /// `records` changes were replayed from `log`, which is all that it has: the
+    /// volume may be committed, and the first commit drops them from the log.
+    pub(crate) fn replay_ended(&self, log: Arc<LocalLog>, records: u64) {
+        *self.old.lock().unwrap() = Some(log);
+        self.replayed.store(records, Ordering::SeqCst);
+        self.mark.lock().unwrap().replayed();
+    }
+
+    /// May a crash need the records that the log had of this volume before it was
+    /// opened? Until a commit with all of them is stored.
+    pub fn needs_old_records(&self) -> bool {
+        self.mark.lock().unwrap().needs_old_records()
+    }
+
+    /// How many changes the opening has replayed from the log of this node.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(Ordering::SeqCst)
     }
 
     /// For tests: the commits of `fs` set the mark of a log that does not exist.
@@ -730,7 +760,7 @@ impl ObjectVolume {
     fn log_wants_commit(&self, newest: &Manifest) -> bool {
         let open = newest.loss.as_ref().is_some_and(|l| l.open);
         (open && self.end_loss.load(Ordering::SeqCst))
-            || (newest.log.is_some() && self.mark.lock().unwrap().clears())
+            || (newest.log.is_some() && self.mark.lock().unwrap().wants_commit())
     }
 
     /// The volume's id, which its directory under the root has as its name.
@@ -1411,6 +1441,9 @@ impl ObjectVolume {
     /// meanwhile, so it is built once per commit. It works on a copy: if it
     /// fails, nothing has changed and nothing was sent.
     fn plan(&self, c: &VolumeCommit) -> io::Result<Pending> {
+        if !self.mark.lock().unwrap().may_commit() {
+            return Err(io::Error::other("the log was not replayed yet"));
+        }
         let policy = self.gc_policy();
         let (now, src) = (gc::now_secs(), self.dev.as_ref());
         let head = self.head();
@@ -1710,7 +1743,7 @@ impl Sink {
             if next.successor.is_some() {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
-            let (gen, epoch) = (next.generation, next.epoch);
+            let (gen, epoch, uuid) = (next.generation, next.epoch, next.uuid);
             let open = next.loss.as_ref().is_some_and(|l| l.open);
             let marked = next.log.is_some();
             *me.last.lock().unwrap() = Head::new(next, Some(etag));
@@ -1720,8 +1753,11 @@ impl Sink {
             if !open {
                 me.end_loss.store(false, Ordering::SeqCst);
             }
-            if let Some(hook) = me.hook.get() {
-                hook.stored(epoch, c.seq.unwrap_or(0));
+            let (old, seq) = (me.old.lock().unwrap().take(), c.seq.unwrap_or(0));
+            match (me.hook.get(), old) {
+                (Some(hook), _) => hook.stored(epoch, seq),
+                (None, Some(log)) => log.committed(uuid, epoch, seq),
+                (None, None) => {}
             }
             *me.gc.last_commit.lock().unwrap() = p.since;
             me.gc.known.lock().unwrap().push((gen, Instant::now()));
@@ -1868,8 +1904,8 @@ pub fn open_volume_at(
 }
 
 /// [`open_volume`], or [`open_volume_at`] with a generation, for the process
-/// `session` of the node ([`crate::NodeLease::session`]). What becomes of the
-/// mark of a log is in [`MarkFate::of`].
+/// `session` of the node ([`crate::NodeLease::session`]). The log of this node is
+/// not asked: a server opens its volumes with [`crate::acquire_volume`].
 pub fn open_volume_as(
     bucket: Arc<dyn Bucket>,
     root: &str,
@@ -1880,9 +1916,20 @@ pub fn open_volume_as(
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     let fate = |head: &Manifest| match session {
         0 => MarkFate::none_of(head),
-        _ => MarkFate::of(head, node_id),
+        _ => MarkFate::without_log(head, node_id),
     };
-    open_volume_with(bucket, root, vol_id, (node_id, session), gen, fate)
+    let from = gen.map_or(Base::Newest, Base::OrAgain);
+    open_volume_with(bucket, root, vol_id, (node_id, session), from, fate)
+}
+
+/// From which manifest a volume is taken over.
+pub(crate) enum Base {
+    Newest,
+    /// This generation, if it is the newest.
+    Only(u64),
+    /// The same, or a takeover from it is repeated: if the next generation has the same
+    /// bytes as ours, it counts as ours.
+    OrAgain(u64),
 }
 
 /// [`open_volume_as`] for the process `(owner, session)`. `fate` is asked for
@@ -1892,7 +1939,7 @@ pub(crate) fn open_volume_with(
     root: &str,
     vol_id: VolumeId,
     (owner, session): (&str, u64),
-    gen: Option<u64>,
+    from: Base,
     fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     // Before the look at the head: once this is long ago, the generation
@@ -1901,8 +1948,13 @@ pub(crate) fn open_volume_with(
     let keys = VolumeKeys::new(root, vol_id).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
     let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
-    if gen.is_some_and(|g| head.generation > g + 1) {
-        // `g + 1` was taken, and may be trimmed by now.
+    let (gen, newest) = match from {
+        Base::Newest => (None, u64::MAX),
+        Base::Only(g) => (Some(g), g),
+        // `g + 1` was taken, and may be trimmed by now, if there is a later one.
+        Base::OrAgain(g) => (Some(g), g + 1),
+    };
+    if head.generation > newest {
         return Err(FsError::Fenced);
     }
     // Said clearly, and before the volume is taken from its owner.
@@ -1931,6 +1983,7 @@ pub(crate) fn open_volume_with(
             .map_err(io_err)?,
     );
     let state = state_from_manifest(&m).map_err(io_err)?;
+    let needs_replay = m.log.is_some();
     let sink = ObjectVolume::new(
         log,
         Arc::clone(&dev),
@@ -1941,6 +1994,9 @@ pub(crate) fn open_volume_with(
         true,
         since,
     )?;
+    if needs_replay {
+        sink.mark.lock().unwrap().needs_replay();
+    }
     let fs = Fs::open_volume(
         dev,
         Some(Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>),
@@ -2786,9 +2842,9 @@ mod tests {
             change(&mut fs, 0).unwrap();
             if !with_mark {
                 v.wait_gc();
-                let fate = |m: &Manifest| MarkFate::of(m, "m");
-                (fs, v) = open_volume_with(store.clone(), "r", test_id("v"), ("m", 0), None, fate)
-                    .unwrap();
+                let fate = |m: &Manifest| MarkFate::without_log(m, "m");
+                let (id, me) = (test_id("v"), ("m", 0));
+                (fs, v) = open_volume_with(store.clone(), "r", id, me, Base::Newest, fate).unwrap();
                 v.set_gc_policy(GcPolicy::eager());
                 assert!(v.loss().unwrap().open);
                 v.end_loss();
@@ -2811,6 +2867,31 @@ mod tests {
             }
             assert_eq!(requests(), before);
         }
+    }
+
+    /// The takeover has kept the mark of the owner before. A commit that came before
+    /// the replay would take it away, and what only the log has with it.
+    #[test]
+    fn no_commit_before_the_end_of_the_replay() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
+        v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+        change(&mut fs, 0).unwrap();
+        let mark = v.last_manifest().log.unwrap();
+        v.wait_gc();
+        let keep = |_: &Manifest| Ok(MarkFate::Keep);
+        let (mut fs, v) =
+            open_volume_with(store, "r", test_id("v"), ("n", 1), Base::Newest, keep).unwrap();
+        let taken = v.last_manifest();
+        assert_eq!(taken.log, Some(mark));
+        for n in 1..3 {
+            let e = change(&mut fs, n).unwrap_err().to_string();
+            assert!(e.contains("the log was not replayed yet"), "{e}");
+        }
+        assert!(v.needs_old_records() && v.last_manifest() == taken);
+        v.mark.lock().unwrap().replayed();
+        fs.commit().unwrap();
+        assert!(v.last_manifest().log.is_none() && !v.needs_old_records());
     }
 
     /// Such a commit is refused each time, and nothing is lost by it: not

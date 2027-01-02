@@ -5,7 +5,7 @@ idle, each saved and forked in under a second. This page says how ChurnFS is mea
 serve them.
 
 **Status: planned.** Today a node serves one volume, there are no branches, and a
-snapshot in a cluster cannot be made. The items are in the
+snapshot in a cluster needs [a call](architecture.md#snapshots-by-a-call) on the admin port. The items are in the
 [plan](plan.md#agent-sandboxes); checkpoints and forks with `mkdir` are V3.7 and V4.13. No
 time on this page has been measured for this use.
 

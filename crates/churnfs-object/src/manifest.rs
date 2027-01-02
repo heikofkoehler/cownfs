@@ -41,8 +41,10 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeId, VolumeKeys};
+use crate::lab::{off, Rule};
+use crate::liveness::Free;
 use crate::local_log::LogId;
-use crate::node_log::{wrong, Wrong};
+use crate::node_log::{wrong, Holds, Wrong};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::volume::{from_root, NS_PER_SEC};
 use crate::Bucket;
@@ -204,49 +206,75 @@ pub enum MarkFate {
     /// There is none.
     NoMark,
     /// Everything that the log has is in the bucket: the owner that set the mark
-    /// said so at its end. Not used before 3.36b.
+    /// said so at its end.
     Spent,
-    /// This node has the log and will replay it. Not used before 3.36b.
+    /// This node has the log and will replay it.
     Keep,
     /// Nobody will replay the log: confirmed changes may be lost.
     Lost,
     /// This node has the log, but it was damaged or is old: what it has will be
-    /// replayed, and the rest is lost. Not used before 3.36b.
+    /// replayed, and the rest is lost.
     KeepAndLost,
 }
 
 impl MarkFate {
-    /// What a server on node `me`, which cannot replay a log, has to do with the
-    /// mark of `head`. An error for a mark of its own node: a build that can
-    /// replay finds everything in the log on this disk, unless this one takes
-    /// the volume over without it.
-    pub fn of(head: &Manifest, me: &str) -> io::Result<MarkFate> {
+    /// What node `me` has to do with the mark of `head`, which it may take over
+    /// because of `why`. `holds` says what its log has, and may wait for that. No
+    /// requests, so that the model test can drive it.
+    ///
+    /// None if a person has to decide: this node has confirmed changes that only
+    /// its log has, and that log cannot be used here. It may be on a disk that is
+    /// not mounted, and a takeover would be the end of it.
+    pub(crate) fn of(
+        head: &Manifest,
+        why: Free,
+        me: &str,
+        holds: impl FnOnce(&LogId) -> Holds,
+    ) -> Option<MarkFate> {
         let Some(mark) = &head.log else {
-            return Ok(MarkFate::NoMark);
+            return Some(MarkFate::NoMark);
         };
-        if head.owner != me || wrong(Wrong::LoseOwn) {
-            return Ok(MarkFate::Lost);
+        // `why` is about the session in `head`: with a mark no tool was there. It
+        // speaks only for what it has confirmed itself. A takeover keeps the mark of
+        // the owner before, and its manifest can arrive after the session has
+        // stopped.
+        let its_own = mark.epoch == head.epoch || wrong(Wrong::SpendKept);
+        if why == Free::Stopped && head.session != 0 && its_own {
+            return Some(MarkFate::Spent);
         }
-        Err(invalid(format!(
-            "volume {}: the log on this machine has changes up to now that are not in the bucket, \
-             and this build cannot replay them (kept in the bucket: up to {}). Start the newer \
-             build, or let another node take the volume and lose them",
-            VolumeId(head.uuid),
-            utc(mark.time)
-        )))
+        match holds(&mark.log) {
+            Holds::Sound => Some(MarkFate::Keep),
+            Holds::Damaged if wrong(Wrong::DamagedIsSound) => Some(MarkFate::Keep),
+            Holds::Damaged => Some(MarkFate::KeepAndLost),
+            Holds::No if head.owner != me || wrong(Wrong::LoseOwn) => Some(MarkFate::Lost),
+            Holds::No => None,
+        }
+    }
+
+    /// For a takeover without a session: nobody knows whether its log is here.
+    pub(crate) fn without_log(head: &Manifest, me: &str) -> io::Result<MarkFate> {
+        match MarkFate::of(head, Free::NoSession, me, |_| Holds::No) {
+            Some(fate) => Ok(fate),
+            None => MarkFate::none_of(head),
+        }
     }
 
     /// For those who must not lose anything by themselves: an error for any
     /// mark.
     pub(crate) fn none_of(head: &Manifest) -> io::Result<MarkFate> {
+        let way = "let the server of another node take the volume and lose them";
+        MarkFate::refuse(head, way)
+    }
+
+    /// The same. `way` is what else an operator can do.
+    pub(crate) fn refuse(head: &Manifest, way: &str) -> io::Result<MarkFate> {
         let Some(mark) = &head.log else {
             return Ok(MarkFate::NoMark);
         };
         Err(invalid(format!(
             "volume {}: the log of node {} may hold changes up to now that are not in the bucket \
-             (kept in the bucket: up to {}). Start the server on {1}, or let the server of another \
-             node take the volume and lose them",
-            VolumeId(head.uuid),
+             (kept in the bucket: up to {}). Start the server on {1}, or {way}",
+            head.volume(),
             head.owner,
             utc(mark.time)
         )))
@@ -254,12 +282,12 @@ impl MarkFate {
 }
 
 /// An error that no later try makes better.
-fn invalid(what: String) -> io::Error {
+pub(crate) fn invalid(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
 /// `secs` since 1970, for people.
-fn utc(secs: u64) -> String {
+pub fn utc(secs: u64) -> String {
     let (days, secs) = (secs / 86_400, secs % 86_400);
     // Days in years that begin in March, so that the leap day is the last one
     // (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms").
@@ -554,7 +582,7 @@ impl Manifest {
         if !fits {
             return Err(invalid(format!(
                 "volume {}: a takeover with {:?} of a manifest with {:?}",
-                VolumeId(self.uuid),
+                self.volume(),
                 t.mark,
                 self.log
             )));
@@ -566,10 +594,13 @@ impl Manifest {
         m.epoch = self.epoch + 1;
         // Above every value the owners before may have issued, committed or
         // not. The clock counts for a log cut back to an older generation.
-        m.change_counter = self
-            .change_counter
-            .saturating_add(CHANGE_STEP)
-            .max(now_nanos());
+        let steps = !off(Rule::Numbers);
+        if steps {
+            m.change_counter = self
+                .change_counter
+                .saturating_add(CHANGE_STEP)
+                .max(now_nanos());
+        }
         // The same for the numbers of files and snapshots, which are in file
         // handles. Not after a planned move: a manifest with a successor is
         // the last thing its owner did, so it has them all, whoever comes next.
@@ -581,7 +612,7 @@ impl Manifest {
             WrongSkip::Nothing => (0, true),
             WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
         };
-        if skip && t.numbers == Numbers::Skip {
+        if steps && skip && t.numbers == Numbers::Skip {
             m.next_inode = m.next_inode.saturating_add(inodes);
             m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
         }
@@ -636,11 +667,39 @@ impl Manifest {
             format!(
                 "volume {}: taken over from {}, which may have confirmed changes after {} that \
                  are lost",
-                VolumeId(self.uuid),
+                self.volume(),
                 loss.node,
                 utc(loss.kept)
             )
         })
+    }
+
+    /// For an operator: what a log may still have of this volume, and what was lost.
+    pub fn about_the_log(&self) -> Vec<String> {
+        let log = self.log.as_ref().map(|mark| {
+            format!(
+                "log: the log {} of node {} may hold changes after seq {} of epoch {} (commit of \
+                 {})",
+                crate::liveness::hex_id(&mark.log),
+                self.owner,
+                mark.seq,
+                mark.epoch,
+                utc(mark.time)
+            )
+        });
+        let loss = self.loss.as_ref().map(|loss| {
+            let grace = match loss.open {
+                true => "no grace period has ended since",
+                false => "a grace period has ended since",
+            };
+            format!(
+                "loss: taken over at {}; changes confirmed by {} after {} may be lost; {grace}",
+                utc(loss.at),
+                loss.node,
+                utc(loss.kept)
+            )
+        });
+        log.into_iter().chain(loss).collect()
     }
 
     /// Check the invariants a single manifest must hold.
@@ -2160,19 +2219,59 @@ mod tests {
     }
 
     #[test]
-    fn who_cannot_replay_does_not_take_its_own_mark() {
+    fn what_becomes_of_a_mark() {
         let m = marked();
-        assert_eq!(MarkFate::of(&m, "node-c").unwrap(), MarkFate::Lost);
-        let e = MarkFate::of(&m, &m.owner).unwrap_err();
+        let of = |m: &Manifest, why, me: &str, holds| MarkFate::of(m, why, me, |_| holds);
+        let me = m.owner.as_str();
+        assert_eq!(m.log.unwrap().epoch, m.epoch);
+        for why in [Free::Ours, Free::Broken, Free::Missing, Free::Unclean] {
+            assert_eq!(of(&m, why, me, Holds::Sound), Some(MarkFate::Keep));
+            let damaged = of(&m, why, "n", Holds::Damaged);
+            assert_eq!(damaged, Some(MarkFate::KeepAndLost));
+            assert_eq!(of(&m, why, "n", Holds::No), Some(MarkFate::Lost));
+            assert_eq!(of(&m, why, me, Holds::No), None);
+        }
+        // A session that has stopped speaks for its own mark, and for no other.
+        for holds in [Holds::Sound, Holds::Damaged, Holds::No] {
+            assert_eq!(of(&m, Free::Stopped, me, holds), Some(MarkFate::Spent));
+        }
+        let kept = Manifest {
+            epoch: 9,
+            ..marked()
+        };
+        assert_eq!(of(&kept, Free::Stopped, me, Holds::No), None);
+        assert_eq!(
+            of(&kept, Free::Stopped, "n", Holds::No),
+            Some(MarkFate::Lost)
+        );
+        assert_eq!(
+            of(&kept, Free::Stopped, me, Holds::Sound),
+            Some(MarkFate::Keep)
+        );
+
+        // It is asked only if there is a question.
+        let plain = Manifest {
+            log: None,
+            ..marked()
+        };
+        let never = |_: &LogId| unreachable!();
+        assert_eq!(
+            MarkFate::of(&plain, Free::Ours, me, never),
+            Some(MarkFate::NoMark)
+        );
+        assert_eq!(
+            MarkFate::of(&m, Free::Stopped, me, never),
+            Some(MarkFate::Spent)
+        );
+
+        assert_eq!(MarkFate::without_log(&plain, me).unwrap(), MarkFate::NoMark);
+        assert_eq!(MarkFate::without_log(&m, "n").unwrap(), MarkFate::Lost);
+        let e = MarkFate::without_log(&m, me).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-        let text = ": the log on this machine has changes up to now that are not in \
-                    the bucket, and this build cannot replay them (kept in the bucket: up to \
-                    2023-11-14 22:16:40 UTC). Start the newer build, or let another node take \
-                    the volume and lose them";
-        assert_eq!(e.to_string(), format!("volume {}{text}", VolumeId(m.uuid)));
-        let plain = Manifest { log: None, ..m };
-        assert_eq!(MarkFate::of(&plain, "n").unwrap(), MarkFate::NoMark);
-        assert_eq!(MarkFate::none_of(&plain).unwrap(), MarkFate::NoMark);
+        assert!(
+            e.to_string().contains("up to 2023-11-14 22:16:40 UTC"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -2184,7 +2283,7 @@ mod tests {
         let after = "which may have confirmed changes after 2023-11-14 22:16:40 UTC that are lost";
         let want = format!(
             "volume {}: taken over from {}, {after}",
-            VolumeId(m.uuid),
+            m.volume(),
             m.owner
         );
         assert_eq!(line, want);

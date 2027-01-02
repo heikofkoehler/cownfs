@@ -1,32 +1,178 @@
 //! The log of this node ([`crate::local_log`]) as its volumes see it: who gives
 //! it their changes, and when a manifest has the mark that it may hold more.
-//! Why, is in `docs/local-log-design.md`, sections 3 and 4. No server opens a
-//! log yet.
+//! Why, is in `docs/local-log-design.md`, sections 3 and 4.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use churnfs_core::engine::ChangeLog;
 
-use crate::local_log::{LocalLog, LogId, VolumeId};
+#[cfg(not(test))]
+use crate::lab::{off, Rule};
+use crate::local_log::{LastBeat, LocalLog, LogId, VolumeId};
 use crate::manifest::{LogMark, Manifest};
 
-/// The log of this process, for all of its volumes.
+/// The log of this process, for all of its volumes. It is read in the
+/// background, see [`NodeLease::start_with_log`](crate::NodeLease::start_with_log).
 pub struct NodeLog {
-    log: Arc<LocalLog>,
+    state: Mutex<State>,
+    was_read: Condvar,
+    /// Volumes that are being opened or given away, or whose old records are
+    /// being judged: one thread at a time. See [`VolumeLock`].
+    busy: Mutex<HashSet<VolumeId>>,
+    free: Condvar,
+}
+
+struct State {
+    log: Reading,
+    /// A beat that names a frame of this process is stored. Before that nobody
+    /// could tell the next start which log it was that confirmed something.
+    ready: bool,
+}
+
+enum Reading {
+    UnderWay,
+    Read(Arc<LocalLog>),
+    /// It cannot be used, and why.
+    Never(String),
 }
 
 impl NodeLog {
-    /// For tests. A server gets one from its session (3.36b).
+    fn with(log: Reading, ready: bool) -> Arc<NodeLog> {
+        Arc::new(NodeLog {
+            state: Mutex::new(State { log, ready }),
+            was_read: Condvar::new(),
+            busy: Mutex::default(),
+            free: Condvar::new(),
+        })
+    }
+
+    /// For tests. A server gets one from its session.
     pub fn of(log: Arc<LocalLog>) -> Arc<NodeLog> {
-        Arc::new(NodeLog { log })
+        Self::with(Reading::Read(log), true)
+    }
+
+    pub(crate) fn to_be_read() -> Arc<NodeLog> {
+        Self::with(Reading::UnderWay, false)
+    }
+
+    pub(crate) fn without(why: &str) -> Arc<NodeLog> {
+        Self::with(Reading::Never(why.to_string()), false)
+    }
+
+    pub(crate) fn was_read(&self, log: Result<Arc<LocalLog>, String>) {
+        self.state.lock().unwrap().log = log.map_or_else(Reading::Never, Reading::Read);
+        self.was_read.notify_all();
     }
 
     /// The log, once it may confirm changes. None: serve without it, and ask
     /// again later.
     pub fn ready(&self) -> Option<Arc<LocalLog>> {
-        Some(Arc::clone(&self.log))
+        let state = self.state.lock().unwrap();
+        match &state.log {
+            Reading::Read(log) if state.ready => Some(Arc::clone(log)),
+            _ => None,
+        }
     }
+
+    /// The log, if it was read, also if it may not confirm anything yet.
+    pub fn current(&self) -> Option<Arc<LocalLog>> {
+        match &self.state.lock().unwrap().log {
+            Reading::Read(log) => Some(Arc::clone(log)),
+            _ => None,
+        }
+    }
+
+    /// Why there is no log. None: there is one, or it is not read yet.
+    pub fn why_not(&self) -> Option<String> {
+        match &self.state.lock().unwrap().log {
+            Reading::Never(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// Waits until the log is read. `Err`: it cannot be used, and why.
+    pub fn wait_recovered(&self) -> Result<Arc<LocalLog>, String> {
+        let state = self.state.lock().unwrap();
+        let reads = |s: &mut State| matches!(s.log, Reading::UnderWay);
+        match &self.was_read.wait_while(state, reads).unwrap().log {
+            Reading::Read(log) => Ok(Arc::clone(log)),
+            Reading::Never(why) => Err(why.clone()),
+            Reading::UnderWay => unreachable!("waited for"),
+        }
+    }
+
+    pub(crate) fn place_for_beat(&self) -> Option<LastBeat> {
+        self.current()?.place_for_beat()
+    }
+
+    /// A beat that names this place, of a frame of this process, is stored.
+    pub(crate) fn beat_stored(&self, place: &LastBeat) {
+        let Some(log) = self.current() else {
+            return;
+        };
+        log.beat_stored(place);
+        self.state.lock().unwrap().ready = true;
+    }
+}
+
+impl NodeLog {
+    /// Waits until nobody else has `volume`.
+    pub(crate) fn lock_volume(self: &Arc<Self>, volume: VolumeId) -> VolumeLock {
+        let busy = self.busy.lock().unwrap();
+        let taken = |busy: &mut HashSet<VolumeId>| busy.contains(&volume);
+        (self.free.wait_while(busy, taken).unwrap()).insert(volume);
+        VolumeLock(Arc::clone(self), volume)
+    }
+
+    pub(crate) fn try_lock_volume(self: &Arc<Self>, volume: VolumeId) -> Option<VolumeLock> {
+        let is_free = self.busy.lock().unwrap().insert(volume);
+        is_free.then(|| VolumeLock(Arc::clone(self), volume))
+    }
+}
+
+/// From the decision what becomes of the records of a volume until they are
+/// replayed and the volume is on the list of those that are open, or until its
+/// last commit is stored. Meanwhile nobody else opens the volume, gives it away
+/// or drops its records.
+pub(crate) struct VolumeLock(Arc<NodeLog>, VolumeId);
+
+impl Drop for VolumeLock {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap().remove(&self.1);
+        self.0.free.notify_all();
+    }
+}
+
+/// What the log of this node has for a mark that names `log`. The answer does not
+/// change while the process runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Holds {
+    /// Everything that was confirmed.
+    Sound,
+    /// It was damaged or is an old copy since then: perhaps not everything.
+    Damaged,
+    /// It is another log.
+    No,
+}
+
+impl Holds {
+    pub(crate) fn of(log: &LocalLog, id: &LogId) -> Holds {
+        match *id == log.id() {
+            true => Holds::Sound,
+            false if log.had(id) => Holds::Damaged,
+            false => Holds::No,
+        }
+    }
+}
+
+/// May somebody still need the records that recovery has found of a volume that is
+/// not open here, if `newest` is its newest manifest? This is for the records of
+/// all epochs: [`LocalLog::release`] drops them all. Records that do not fit the
+/// newest manifest never fit again, since no epoch comes back.
+pub(crate) fn may_need(newest: &Manifest, holds: impl FnOnce(&LogId) -> Holds) -> bool {
+    newest.log.is_some_and(|m| holds(&m.log) != Holds::No)
 }
 
 /// Gives the changes of one volume, in one epoch, to the log of the node.
@@ -85,14 +231,58 @@ pub(crate) struct MarkState {
     clear: Option<u64>,
     /// Every manifest that may be the newest has our mark with our epoch.
     safe: bool,
+    /// The takeover has kept the mark of an owner before.
+    replay: Replay,
+}
+
+/// What became of the changes that only the log of this node has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum Replay {
+    /// There are none, or a stored commit has them.
+    #[default]
+    Stored,
+    /// A commit would drop them.
+    Needed,
+    /// The next commit has them. Until it is stored a crash needs them again.
+    Done,
 }
 
 impl MarkState {
+    #[cfg(test)]
     pub fn new(log: LogId) -> MarkState {
         MarkState {
             log: Some(log),
             ..MarkState::default()
         }
+    }
+
+    /// The log that gets the changes, from now on.
+    pub fn set_log(&mut self, log: LogId) {
+        self.log = Some(log);
+    }
+
+    /// The manifest of our takeover has the mark of an owner before.
+    pub fn needs_replay(&mut self) {
+        self.replay = Replay::Needed;
+    }
+
+    pub fn replayed(&mut self) {
+        self.replay = Replay::Done;
+    }
+
+    /// Is there nothing that a commit would drop?
+    pub fn may_commit(&self) -> bool {
+        self.replay != Replay::Needed || wrong(Wrong::CommitBeforeReplay)
+    }
+
+    /// May a crash need the records from before the takeover?
+    pub fn needs_old_records(&self) -> bool {
+        self.replay != Replay::Stored && !wrong(Wrong::DropOldOfOpen)
+    }
+
+    /// Is there a mark that only a commit takes away, also if nothing has changed?
+    pub fn wants_commit(&self) -> bool {
+        self.clears() || self.replay == Replay::Done
     }
 
     pub fn holds(&self) -> bool {
@@ -150,6 +340,7 @@ impl MarkState {
 
     /// The commit that was planned last is known to be stored.
     pub fn stored(&mut self, marked: bool) {
+        self.replay = Replay::Stored;
         if marked {
             self.safe = true;
         } else if wrong(Wrong::UnsafeTooLate) {
@@ -176,14 +367,22 @@ pub(crate) enum Wrong {
     NoLoss,
     /// A node takes a volume over without its own log.
     LoseOwn,
+    /// A commit before the replay.
+    CommitBeforeReplay,
+    /// The records of an open volume are dropped before a commit has the replay.
+    DropOldOfOpen,
+    /// A session that has stopped speaks also for a mark that it only kept.
+    SpendKept,
+    /// A damaged log counts as one that has everything.
+    DamagedIsSound,
     /// The time in the mark is that of the plan, after the upload.
     #[cfg(test)]
     TimeOfThePlan,
 }
 
 #[cfg(not(test))]
-pub(crate) fn wrong(_: Wrong) -> bool {
-    false
+pub(crate) fn wrong(rule: Wrong) -> bool {
+    matches!(rule, Wrong::MarkTooLate) && off(Rule::Mark)
 }
 
 #[cfg(test)]

@@ -354,10 +354,12 @@ fn check_generation(
         m.table.pack_sums().dead,
         m.table.retired_len(),
     ));
+    out.extend(m.about_the_log());
     let mut healthy = true;
     // The log: retained generations are contiguous, each names its own
-    // generation, epochs never decrease (one manifest per generation is
-    // what conditional create guarantees; this checks what it left).
+    // generation, and each may follow the one before (one manifest per
+    // generation is what conditional create guarantees; this checks what it
+    // left).
     match check_log(bucket, keys) {
         Ok(line) => out.push(line),
         Err(e) => {
@@ -427,6 +429,7 @@ fn check_log(bucket: &Arc<dyn Bucket>, keys: &VolumeKeys) -> Result<String, Stri
     }
     let mut epoch = 0;
     let mut takeovers = 0;
+    let mut before: Option<churnfs_object::Manifest> = None;
     for g in gens {
         let m = log
             .get(g)
@@ -438,10 +441,15 @@ fn check_log(bucket: &Arc<dyn Bucket>, keys: &VolumeKeys) -> Result<String, Stri
         if m.epoch < epoch {
             return Err(format!("epoch went back at generation {g}"));
         }
+        let follows = before.map_or(Ok(()), |b| m.check_follows(&b));
+        m.validate()
+            .and(follows)
+            .map_err(|e| format!("generation {g}: {e}"))?;
         if m.epoch > epoch && epoch != 0 {
             takeovers += 1;
         }
         epoch = m.epoch;
+        before = Some(m);
     }
     Ok(format!(
         "log: generations={first}..{last} epochs_up_to={epoch} takeovers_retained={takeovers} OK"
@@ -456,6 +464,7 @@ mod tests {
     use std::sync::Mutex;
 
     use churnfs_core::engine::{Fs, ROOT_INO};
+    use churnfs_object::manifest::{LogMark, Loss, Manifest};
     use churnfs_object::segtable::{Change, Entry, Live, Location, TableRoot};
     use churnfs_object::{create_volume, ManifestLog, MemObjectStore};
 
@@ -508,6 +517,87 @@ mod tests {
         assert_eq!(check(true, STARTS_OVER, Orphans::Count), 0);
         assert_eq!(check(true, STARTS_OVER + 1, Orphans::Count), OVERTAKEN);
         assert_eq!(check(true, STARTS_OVER + 1, Orphans::Delete), OVERTAKEN);
+    }
+
+    /// What a log may still have, and what was lost, is said and is no damage. A mark
+    /// that goes back is some.
+    #[test]
+    fn the_log_and_a_loss_are_shown() {
+        let store = Arc::new(MemObjectStore::new());
+        drop(create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap());
+        let bucket: Arc<dyn Bucket> = store.clone();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+        let report = || {
+            let mut out = Vec::new();
+            let r = check_generation(&bucket, "r", &keys, None, Orphans::Count, &mut out);
+            (r, out.join("\n"))
+        };
+        let log = ManifestLog::in_bucket(bucket.clone(), &keys);
+        let commit = |change: &dyn Fn(&mut Manifest)| {
+            let head = log.head(0).unwrap().unwrap();
+            let mut next = head.next();
+            change(&mut next);
+            log.commit(&head, &next).unwrap();
+        };
+        let marked = |m: &mut Manifest, seq| {
+            m.log = Some(LogMark {
+                log: [0x6f; 16],
+                epoch: m.epoch,
+                seq,
+                change: m.change_counter,
+                time: 1_798_804_803,
+            })
+        };
+        commit(&|m| marked(m, 812));
+        let (r, out) = report();
+        assert_eq!(r, Ok(()), "{out}");
+        let want = format!(
+            "\nlog: the log {} of node n may hold changes after seq 812 of epoch 1 (commit of \
+             2027-01-01 12:00:03 UTC)\n",
+            "6f".repeat(16)
+        );
+        assert!(out.contains(&want), "{out}");
+
+        let lost = |m: &mut Manifest, open| {
+            m.log = None;
+            m.loss = Some(Loss {
+                open,
+                at: 1_798_804_821,
+                kept: 1_798_804_803,
+                log: [0x6f; 16],
+                epoch: 1,
+                seq: 812,
+                node: "n1".into(),
+            })
+        };
+        for (open, end) in [(true, "no"), (false, "a")] {
+            commit(&|m| {
+                m.epoch += u64::from(open);
+                lost(m, open)
+            });
+            let (r, out) = report();
+            assert_eq!(r, Ok(()), "{out}");
+            let want = format!(
+                "\nloss: taken over at 2027-01-01 12:00:21 UTC; changes confirmed by n1 after \
+                 2027-01-01 12:00:03 UTC may be lost; {end} grace period has ended since\n"
+            );
+            assert!(out.contains(&want), "{out}");
+        }
+
+        // No build writes these.
+        commit(&|m| marked(m, 9));
+        let head = log.head(0).unwrap().unwrap();
+        let mut back = head.next();
+        marked(&mut back, 8);
+        let key = keys.manifest(back.generation);
+        store.put_create(&key, back.encode()).unwrap();
+        let (r, out) = report();
+        assert!(r.is_err());
+        let want = format!(
+            "MANIFEST LOG BROKEN: generation {}: the mark of the log went back from 9 to 8",
+            back.generation
+        );
+        assert!(out.contains(&want), "{out}");
     }
 
     /// A volume with a pack is fine, and one whose table says that two packs
