@@ -660,6 +660,8 @@ Done when: 2,500 volumes that write and read at the same time stay within the bu
 
 The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2 GiB on the GitHub runner.
 
+From 4.20: the memory of large requests and of large replies has two budgets of a fixed size, 256 MiB each and 32 MiB for one address (server/budget.rs). Take their sizes from the budget of the process, but keep them apart: with one for both, a request can wait for its own reply.
+
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
@@ -714,15 +716,28 @@ Also per volume:
 - It looks for orphans two or three times. Each time it lists the pages and, since 5.4, the packs of every old epoch. With the commit that makes 16 to 28 requests for each volume, 4 to 7 million in half an hour (calculated). One search must list both. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
 - From 5.2: a volume that deletes a snapshot commits again 0.1 s after the last commit, or after as long as that one took, until it is done. Nothing limits how many volumes of a node do so at once. Give these commits a share of the threads, behind those that a client waits for.
 
+From 4.20: `RESERVED_MAPS` in server/conn.rs keeps memory maps for about 1,000 threads besides those of the connections. Until this item, more than about 500 open volumes, with two threads each, can take more than the usual `vm.max_map_count` of Linux allows, and the process aborts. Check the number against the threads that stay.
+
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
 ### 4.20 10,000 connections (S)
 
-All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit is 4,096 today, and the plan had 2,000.
+*Merged.* How it works: [Memory of a connection](architecture.md#memory-of-a-connection). 65 KB of the process for each of 10,000 connections on Linux after 1 MiB in each direction, and 20,000 are served by default.
 
-nfs/server/conn.rs, nfs/rpc.rs. Each connection keeps its thread: 85 KB each, of which 64 KB are a buffer on the stack. After a request of 1 MiB it keeps 2 MB until it closes, which is 12 to 21 GB for 10,000: give large buffers back after use, or share them. Raise the default limit to 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
+All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit was 4,096, and the plan had 2,000.
+
+nfs/server/{conn,budget,outbox}.rs, nfs/rpc.rs. Each connection keeps its thread: it took 85 KB each, of which 64 KB were a buffer on the stack, and after a request of 1 MiB it kept 2 MB until it closed, which was 12 to 21 GB for 10,000. The default limit is 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
+
+Left:
+
+- One address can still take all places, and fill memory with client records, opens, lock owners (of up to 1,024 bytes each) and NFSv4.1 sessions, whose cached replies are not counted: K8.
+- Clients behind one address (NAT) share its 32 MiB and its turn. A hostile one among them delays the large requests of the others by about 5 s for each four of its connections.
+- A hostile client with many addresses (an IPv6 network) can hold all of this memory by moving just over 50 KB/s on each of 32 connections. Each then holds 8 MiB for up to 160 s, and others wait for their turn as long: K8.
+- During an outage a WRITE that must read a block first keeps its request memory until the store answers. 256 MiB of them stop the other large WRITEs of the node.
+- With the usual `vm.max_map_count` of 65,530 a Linux node serves 15,358 connections.
+- macOS: with thousands of idle connections small requests get much slower (80,000 GETATTRs took 19 s instead of 1 s beside 8,000), probably because every thread polls the same descriptor for the stop. Linux does not have it.
 
 ### 4.21 Stop, metrics and log without a loop over the volumes (S)
 
@@ -1274,6 +1289,8 @@ nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of i
 
 Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Whether a client follows a referral for a volume it has mounted is known from 4.11. If not, a dead node's hosts all stay with one survivor; then give each node several addresses, which different survivors take over.
 
+From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
+
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
 
 ### 6.6 Record which clients held state (M)
@@ -1514,7 +1531,7 @@ Without it a host cannot prove who it is, and everything travels in clear text.
 
 nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/security-decisions.md. After 4.20 and 6.5. Is [section 8](access-design.md#8-tls-in-the-server) of the access design. `--tls-cert` and `--tls-key` switch it on, and both files are read again on a signal. `--require-tls` refuses clear text except from loopback. Today a call with the flavor AUTH_TLS is dropped without an answer (`RpcError::BadAuth`). Without a certificate the server must answer that it does not know this flavor, so that the client gives up at once.
 
-Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
+Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. From 4.20: `read_some` in server/conn.rs is the only place that reads requests, and `budget::ready` looks at the raw socket, to see whether the server or the client is late. Both must count data that TLS has already taken from the socket, or a client that has sent everything is closed. The buffers of TLS count towards the 100 KB. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
 
 Merges before 6.7 is run and the gate of M6 is measured, and both rest on it: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
 
@@ -1600,6 +1617,7 @@ nfs/server/{admin,conn}.rs, object/branch.rs, nfs/state.rs and nfs/state/*, the 
 - A fork for which V4.11 names a host or a group gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
 - Detaching (V4.9) copies the list and is announced, as [section 4](access-design.md#4-rights) of the access design says. Forks that have a list, or inherit one, can be detached from here on.
 - The limits for strangers in [section 6](access-design.md#6-the-check).
+- From 4.20: a limit for what one address has in client records, opens, lock owners, and sessions with their cached replies.
 - The survivor of 6.5 brings up the tunnel of the dead node ([section 7](access-design.md#7-wireguard-the-fallback)).
 
 Tests: two nodes open a new fork at the same moment, and nobody but the named host ever writes; a detach while the list changes, and one without any list, after which the old parent gets one while the fork is open on another node; strangers that use up their share of connections, of client records and of reads, while a known host mounts and works; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.

@@ -290,11 +290,122 @@ fn a_server_id_is_a_number() {
             }
             let (code, err) = server(&args);
             assert_eq!(code, Some(2), "{args:?}: {err}");
-            assert!(err.contains("error: --server-id "), "{args:?}: {err}");
+            assert!(err.contains("error: --server-id: "), "{args:?}: {err}");
         }
     }
     let (code, err) = server(&["/tmp/never-created.img", "--server-id"]);
     assert_eq!(code, Some(2), "{err}");
+}
+
+/// Nobody gets a default where a value was meant, and every error is named.
+#[test]
+fn a_wrong_or_missing_value_is_never_ignored() {
+    let numbers = [
+        "--gc-delay-secs",
+        "--grace-period-secs",
+        "--heartbeat-ms",
+        "--lease-ttl",
+        "--max-clients",
+        "--stale-margin-ms",
+        "--stale-ms",
+        "--txg-interval-ms",
+    ];
+    let addresses = [
+        "--admin-addr",
+        "--ds-addr",
+        "--state-log-addr",
+        "--tail-state",
+    ];
+    let image = "/nonexistent/cow.img";
+    let refused = |args: &[&str], want: &str| {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    };
+    for (flags, bad) in [
+        (&numbers[..], "30s"),
+        (&numbers[..], "-1"),
+        (&addresses[..], "3049"),
+        (&addresses[..], "n1:nfs"),
+        (&["--log-level"][..], "verbose"),
+        (&["--quota"][..], "1000"),
+        (&["--quota"][..], "1000:10G"),
+        (&["--node-id", "--overflow-addr"][..], ""),
+        // Numbers that would stop the server later, or keep it busy for nothing.
+        (
+            &[
+                "--heartbeat-ms",
+                "--stale-ms",
+                "--txg-interval-ms",
+                "--lease-ttl",
+            ][..],
+            "0",
+        ),
+        (&numbers[..4], "18446744073709551615"),
+        (&numbers[5..], "18446744073709551615"),
+    ] {
+        for flag in flags {
+            refused(
+                &[flag, bad, image],
+                &format!("error: {flag}: '{bad}' is not "),
+            );
+        }
+    }
+    let texts = [
+        "--admin-token-file",
+        "--export",
+        "--node-id",
+        "--overflow-addr",
+        "--referrals",
+        "--snapshot-policy",
+        "--state-wal",
+    ];
+    for flag in numbers.iter().chain(&addresses).chain(&texts) {
+        let want = format!("error: {flag}: needs a value\n");
+        refused(&[image, flag], &want);
+        refused(&[flag, "--read-only", image], &want);
+    }
+    refused(
+        &["--stale-ms", "3999", image],
+        "error: --heartbeat-ms (2000) must be at most half of --stale-ms (3999)\n",
+    );
+    // Good values: only the image is missing.
+    for (flag, value) in [
+        ("--stale-ms", "4000"),
+        ("--overflow-addr", "10.0.0.2"),
+        ("--admin-addr", "[::1]:0"),
+    ] {
+        let (code, err) = server(&[flag, value, image]);
+        assert_eq!(code, Some(1), "{flag}: {err}");
+    }
+    for args in [
+        ["--stale-ms", "x", "--stale-ms", "4000", image],
+        ["--stale-ms", "4000", image, "--stale-ms", "4000"],
+    ] {
+        refused(&args, "error: --stale-ms: given twice\n");
+    }
+    refused(
+        &[image, "127.0.0.1:0", "extra"],
+        "error: 'extra' is one argument too many\n",
+    );
+    // A good quota does not hide the bad one after it.
+    refused(
+        &["--quota", "1:2", "--quota", "x:2", image],
+        "error: --quota: 'x:2' is not <uid>:<blocks>\n",
+    );
+    let (_, err) = server(&["--stale-ms", "x", "--gc-delay-secs", "y", image]);
+    assert!(
+        err.contains("--stale-ms: 'x'") && err.contains("--gc-delay-secs: 'y'"),
+        "{err}"
+    );
+}
+
+/// An image may have the name that is also the value of a flag.
+#[test]
+fn a_value_is_not_taken_for_the_image() {
+    let (code, err) = server(&["--node-id", "n1", "n1", "127.0.0.1:0"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("error: open n1: "), "{err}");
 }
 
 /// A limit the server cannot read ends the start, in both modes.
@@ -326,7 +437,10 @@ fn a_bad_limit_is_refused() {
         }
         let (code, err) = server(&["/nonexistent/cow.img", flag]);
         assert_eq!(code, Some(2), "{flag}: {err}");
-        assert!(err.contains(&format!("{flag} needs a number")), "{err}");
+        assert!(
+            err.contains(&format!("error: {flag}: needs a value\n")),
+            "{err}"
+        );
     }
     for flag in counts {
         bad(flag, "1.5");
@@ -461,7 +575,7 @@ fn the_connection_limit_is_a_flag() {
     let nfs = format!("127.0.0.1:{port}");
     #[rustfmt::skip]
     let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
-        .args(["--max-connections", "1", "--max-connections", "2"])
+        .args(["--max-connections", "2"])
         .args(["--file-max-writers", "7", "--client-ops-per-sec", "0"])
         .arg(&img)
         .args(["--file-mib-per-sec", "9", &nfs, "--client-mib-per-sec", "8"])

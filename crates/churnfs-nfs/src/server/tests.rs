@@ -507,6 +507,19 @@ fn a_closed_gate() {
     assert_eq!(run(&shared, lookup()), [NFS4_OK, NFS4_OK]);
 }
 
+#[test]
+fn the_usual_port_is_left_out_of_the_overflow_address() {
+    let mut shared = Shared::new(placeholder_fs());
+    for (given, sent) in [
+        ("10.0.0.2", "10.0.0.2"),
+        ("10.0.0.2:2049", "10.0.0.2"),
+        ("10.0.0.2:12049", "10.0.0.2:12049"),
+    ] {
+        shared.set_overflow_addr(given.into());
+        assert_eq!(shared.overflow_addr.as_deref(), Some(sent));
+    }
+}
+
 /// Over the wire these need a 4.1 session; see also p83_volume_slots.rs.
 #[test]
 fn layout_ops_need_a_filehandle() {
