@@ -270,7 +270,9 @@ What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
 memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
-of filling the memory.
+of filling the memory. If the last commit failed although the store answers, it gets
+`NFS4ERR_IO`: a client repeats its request after `NFS4ERR_DELAY` without end. The
+server goes on trying to commit, and takes changes again after the first success.
 
 All object volumes of a process share one cache of segments and of pages of the
 segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
@@ -545,16 +547,17 @@ data, and waiting does not help. Whatever does not need that object goes on work
 | A request | `NFS4ERR_IO`, never zeros and never "no such file". A change fails before its first step, so nothing is half done (the exception: [item 5.11](plan-items.md#511-large-deletes-in-batches-m)), and the connection stays |
 | Reading ahead for a sequential READ | Nothing: the READ gets the blocks it asked for. The one that asks for the missing blocks fails |
 | READDIR, for the attributes of one entry | The name is listed, with `NFS4ERR_IO` in its attribute `rdattr_error`. If the client did not ask for that attribute, the READDIR fails. The same for a damaged inode |
-| A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again |
+| A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again. Once [too much](#storage-backends) waits in memory, every change gets `NFS4ERR_IO` |
 | The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
 | The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
 | The next owner | It opens the volume, unless that needs the object: for the segment table, or to find the newest snapshot and unfinished deletions |
-| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each object |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
 
 The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
 object once a minute and at most 20 of them, and [counts](metrics.md#server) these
-reads. Nothing is repaired. If the object is put back, for example from a bucket that
-keeps old versions, reads work again without a restart.
+reads and the commits that fail for a page of the segment table. Nothing is repaired.
+If the object is put back, for example from a bucket that keeps old versions, reads
+and commits work again without a restart.
 
 ### Stopping a server
 

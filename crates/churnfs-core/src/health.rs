@@ -223,8 +223,8 @@ impl StoreHealth {
         self.log_missing.store(true, SeqCst);
     }
 
-    /// A read failed because of `m`.
-    pub(crate) fn lost(&self, m: &MissingObject) {
+    /// Something failed because of `m`: count it, and name it in the log.
+    pub fn lost(&self, m: &MissingObject) {
         self.missing_reads.fetch_add(1, SeqCst);
         if self.log_missing.load(SeqCst) {
             let line = self.missing_log.lock().unwrap().line(m, Instant::now());
@@ -360,8 +360,10 @@ impl BlockDevice for PatientDevice {
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
         self.read_blocks(n, buf)
     }
-    /// The only place that reports a missing object: here somebody needs it.
-    /// Not if another node has the volume, which may have deleted it.
+    /// Reports a missing object, since here somebody needs it. Not if another
+    /// node has the volume, which may have deleted it. What a commit reads of
+    /// the segment table does not come this way: whoever runs the commit
+    /// reports that.
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         let done = match wanted::read(self, start, buf) {
             Some(done) => done,

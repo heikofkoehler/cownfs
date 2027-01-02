@@ -62,6 +62,8 @@ struct CommitTry {
     since: Option<Instant>,
     /// The store did not answer the last time.
     outage: bool,
+    /// The last tries failed, and not for an outage.
+    failing: bool,
 }
 
 impl VolumeSlot {
@@ -154,10 +156,21 @@ impl VolumeSlot {
     }
 
     pub(crate) fn commit_ended(&self, outage: bool) {
-        *self.commit.lock().unwrap() = CommitTry {
-            since: None,
-            outage,
-        };
+        let mut c = self.commit.lock().unwrap();
+        (c.since, c.outage) = (None, outage);
+        c.failing &= !outage;
+    }
+
+    /// The background thread gave up on a commit, or made one.
+    pub(crate) fn set_failing(&self, failing: bool) {
+        self.commit.lock().unwrap().failing = failing;
+    }
+
+    /// Do the commits of this volume fail although the store answers? Then it
+    /// may help nobody to wait for the next one.
+    pub(crate) fn commits_fail(&self) -> bool {
+        let failing = self.commit.lock().unwrap().failing;
+        failing && !self.store_is_away()
     }
 
     /// Does the store not answer the commits of this volume?
@@ -338,6 +351,31 @@ mod tests {
         assert!(s.store_is_away());
         s.commit_ended(false);
         assert!(!s.store_is_away());
+    }
+
+    #[test]
+    fn commits_that_fail_are_no_outage() {
+        let s = slot();
+        s.commit_begins();
+        s.commit_ended(false);
+        // It is tried again at once.
+        assert!(!s.commits_fail());
+        s.set_failing(true);
+        assert!(s.commits_fail() && !s.store_is_away());
+        // Still so during the next tries, unless one hangs.
+        s.commit_begins();
+        assert!(s.commits_fail());
+        s.commit.lock().unwrap().since = Instant::now().checked_sub(OVERDUE * 2);
+        assert!(!s.commits_fail());
+        s.commit_ended(false);
+        assert!(s.commits_fail());
+        s.commit_ended(true);
+        assert!(!s.commits_fail() && s.store_is_away());
+        s.commit_ended(false);
+        assert!(!s.commits_fail());
+        s.set_failing(true);
+        s.set_failing(false);
+        assert!(!s.commits_fail());
     }
 
     /// An object volume closes the gate too, and opening it by hand does

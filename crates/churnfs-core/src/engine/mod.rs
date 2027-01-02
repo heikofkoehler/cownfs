@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::block::{BlockDevice, FileDevice};
 use crate::btree::{BTree, NodeId, Step};
-use crate::health::{is_outage, PatientDevice, StoreHealth};
+use crate::health::{is_outage, missing_object, MissingObject, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
@@ -311,6 +311,14 @@ impl FsError {
     /// Is it only that the store does not answer (see [`crate::health`])?
     pub fn is_outage(&self) -> bool {
         matches!(self, FsError::Store(StoreError::Io(e)) if is_outage(e))
+    }
+
+    /// The object that the store does not have, if that is the reason.
+    pub fn missing_object(&self) -> Option<&MissingObject> {
+        match self {
+            FsError::Store(StoreError::Io(e)) => missing_object(e),
+            _ => None,
+        }
     }
 }
 

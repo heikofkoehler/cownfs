@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::checksum::checksum32;
 use churnfs_core::engine::ROOT_INO;
+use churnfs_core::txg::Synced;
 use churnfs_nfs::nfs4::{
     FATTR4_CHANGE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED,
     NFS4ERR_EXIST, NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
@@ -831,6 +832,137 @@ fn a_missing_object_ahead_of_a_reader() {
         assert_eq!(data(&replies), &content[at..at + PART], "at {at}");
     }
     r.stop();
+}
+
+/// No commit is possible without the pages of the segment table. Whoever waits
+/// for one gets an error, the operator sees which object it is, and a client
+/// that only writes is not told to try again for ever.
+#[test]
+fn a_commit_without_its_segment_table() {
+    let r = Rig::with(2, false);
+    let mut c = r.client();
+    let uuid = r.srv.uuid;
+    r.sink.set_gc_policy(GcPolicy {
+        merge_after: Duration::ZERO,
+        ..r.sink.gc_policy()
+    });
+    // The changes of the table go into pages.
+    c.check_ok(b"write", r.write(0, &[7; LEN]));
+    c.check_ok(b"write", r.write(0, &[8; LEN]));
+    r.sink.device().set_cache_segments(0);
+    let mut keys = r.store.object_keys();
+    keys.retain(|k| k.contains("/page/"));
+    assert!(!keys.is_empty());
+    let pages: Vec<_> = keys.iter().map(|k| (k, r.take(k))).collect();
+
+    for round in 1..=3 {
+        assert_eq!(c.call(b"write", r.write(0, &[9; LEN])).0, NFS4ERR_IO);
+        // Once for a commit that is given up, not for each of its three tries.
+        let given_up = r.missing_reads();
+        assert!(given_up >= round && given_up * 3 <= r.sink.stats().commit_errors);
+    }
+    let coord = {
+        let slot = r.srv.shared.slot();
+        let fs = slot.fs.read().unwrap();
+        fs.set_dirty_backpressure_threshold(1 << 20);
+        fs.txg()
+    };
+    // The error that is reported names the page.
+    let id = coord.mark_dirty();
+    let error = loop {
+        match coord.wait_for(id, TIMEOUT) {
+            Synced::Failed(e) => break e,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(keys.iter().any(|k| error.contains(k.as_str())), "{error}");
+
+    let unstable = |n: u64| {
+        let mut ops = r.at(r.inos[1]);
+        ops.write(n << 16, UNSTABLE4, &[n as u8; 1 << 16]);
+        ops
+    };
+    let begin = Instant::now();
+    let mut written = 0;
+    loop {
+        match c.call(b"write", unstable(written)).0 {
+            NFS4_OK => written += 1,
+            NFS4ERR_IO => break,
+            error => assert_eq!(error, NFS4ERR_DELAY),
+        }
+        assert!(written < 1000, "no limit");
+        assert!(begin.elapsed() < TIMEOUT, "told to try again for ever");
+    }
+    assert!(written >= 10, "{written}");
+    let mkdir = |root: bool| {
+        let mut ops = Ops::new();
+        match root {
+            true => ops.putrootfh(),
+            false => ops.putfh(&uuid, ROOT_INO),
+        }
+        ops.create_dir(b"d", 0o755);
+        ops
+    };
+    for root in [false, true] {
+        let (status, replies) = c.call(b"mkdir", mkdir(root));
+        // Nothing of it ran.
+        assert_eq!((status, replies.len()), (NFS4ERR_IO, 1), "{replies:?}");
+    }
+    // In a session the error is not for SEQUENCE, which counts.
+    let sid = session(&mut c);
+    for n in 1..=2 {
+        let mut ops = Ops::new();
+        ops.sequence(&sid, n, 0, true);
+        ops.putfh(&uuid, ROOT_INO);
+        ops.create_dir(b"d", 0o755);
+        let (status, replies) = c.call(b"session", ops);
+        assert_eq!((status, replies.len()), (NFS4ERR_IO, 2), "{replies:?}");
+    }
+    // What needs no commit goes on.
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), [9; LEN]);
+
+    // An outage is one also now: wait.
+    r.net.set_down(true);
+    let begin = Instant::now();
+    while c.call(b"write", unstable(written)).0 != NFS4ERR_DELAY {
+        assert!(begin.elapsed() < TIMEOUT, "an outage is an error");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.net.heal();
+
+    for (key, raw) in pages {
+        r.store.put(key, raw).unwrap();
+    }
+    let begin = Instant::now();
+    while c.call(b"write", r.write(0, &[10; LEN])).0 != NFS4_OK {
+        assert!(begin.elapsed() < TIMEOUT, "the commits still fail");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (status, _) = patient(&mut c, || mkdir(false));
+    assert_eq!(status, NFS4_OK);
+    let inos = r.inos.clone();
+    let fs = r.stop();
+    assert_eq!(fs.read(inos[0], 0, LEN).unwrap(), [10; LEN]);
+    // What was confirmed without a commit is not lost either.
+    for n in 0..written {
+        let part = fs.read(inos[1], n << 16, 1 << 16).unwrap();
+        assert!(part == [n as u8; 1 << 16], "part {n}");
+    }
+}
+
+/// A new session of NFSv4.1.
+fn session(c: &mut NfsClient) -> [u8; 16] {
+    let mut ops = Ops::new();
+    ops.exchange_id(&[1; 8], b"session");
+    let Reply::ClientId(id) = c.check_ok(b"exchange", ops)[0] else {
+        panic!("no client ID");
+    };
+    let mut ops = Ops::new();
+    ops.create_session(id, 1, 1);
+    match c.check_ok(b"create", ops)[0] {
+        Reply::Session(sid) => sid,
+        ref r => panic!("{r:?}"),
+    }
 }
 
 /// The attributes of some entries cannot be read. All names are listed: one

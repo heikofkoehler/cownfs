@@ -1084,7 +1084,7 @@ From V4.2, for V4.3 to V4.6:
 - There is one error for a missing object and one test for it, `missing_object` in core/health.rs. It names the volume that reads (here the fork), the object with its full key, which shows the parent, and the block.
 - `SegmentDevice::with_view` is the only place where "not found" leads to a second look. This item extends it: after a miss of an object of the parent, read the parent's newest manifest, look again if it is newer, and only then return the error.
 - [Why a second miss means loss](architecture.md#reads-and-the-lock) holds for a fork only with that step, because the parent's compaction does not give the fork a new table. So V4.3 must not serve forks without this item, or must keep the parent's objects until it is there.
-- Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`).
+- Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`; for a page that a commit misses, `sync_cycle`).
 - A hole still reads as zeros. In a fork, a segment without an entry in its own table must mean "ask the table of the parent". Only without an entry in any table is it a hole.
 - V4.8 can print `SegmentAudit::missing_objects`.
 

@@ -134,6 +134,60 @@ fn restorefh_brings_back_handle_and_volume() {
     assert!(s.saved_fh.is_none() && s.saved_slot.is_none());
 }
 
+/// Too much is uncommitted: a change has to wait, or fails if the commits do.
+/// The error of one volume is not for the others.
+#[test]
+fn a_full_volume_holds_back_its_changes() {
+    let (shared, x, y, _) = two_volumes();
+    // The same without a thread that commits.
+    let quiet = |old: Arc<VolumeSlot>| {
+        shared.slots.remove(&old.uuid()).unwrap();
+        let mut fs = placeholder_fs();
+        fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.set_dirty_backpressure_threshold(0);
+        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default()));
+        shared.slots.insert_another(Arc::clone(&slot));
+        slot
+    };
+    let (x, y) = (quiet(x), quiet(y));
+    let mut s = session(&shared);
+    let mut held = |from: Op, op: Op| {
+        s.refused = false;
+        let ops = vec![from, op];
+        let result = s.hold_back(&Compound { tag: b"", ops });
+        let status = result.map(|r| r.status);
+        assert_eq!(s.refused, status == Some(NFS4ERR_DELAY));
+        status
+    };
+    let in_x = || put(x.uuid(), ROOT_INO);
+    let in_y = || put(y.uuid(), ROOT_INO);
+    let change = || Op::Remove(b"f".to_vec());
+    let (delay, io) = (Some(NFS4ERR_DELAY), Some(NFS4ERR_IO));
+    for from in [in_x(), in_y(), Op::PutRootFh] {
+        assert_eq!(held(from, change()), delay);
+    }
+    x.set_failing(true);
+    assert_eq!(held(in_x(), change()), io);
+    assert_eq!(held(in_x(), getattr()), None);
+    assert_eq!(held(in_y(), change()), delay);
+    assert_eq!(held(Op::PutRootFh, change()), delay);
+    assert_eq!(held(in_x(), in_y()), None);
+
+    // Only x is full.
+    let fs = y.fs.read().unwrap();
+    fs.set_dirty_backpressure_threshold(u64::MAX);
+    drop(fs);
+    assert_eq!(held(in_x(), change()), io);
+    assert_eq!(held(in_y(), change()), None);
+    assert_eq!(held(Op::PutRootFh, change()), None);
+    shared.slots.remove(&y.uuid());
+    assert_eq!(held(Op::PutRootFh, change()), io);
+
+    // Perhaps another node has it by now.
+    x.close_gate();
+    assert_eq!(held(in_x(), change()), delay);
+}
+
 /// Each op works on the volume of its handle: data, verifier and open state.
 #[test]
 fn ops_use_the_volume_of_the_handle() {
