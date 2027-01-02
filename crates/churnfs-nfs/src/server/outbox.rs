@@ -387,6 +387,18 @@ impl Outbox {
         result
     }
 
+    /// Is there something to send, of which the client has not taken
+    /// [`STEP`] bytes for `stall`, and takes nothing now?
+    pub(super) fn is_stuck(&self, stall: Duration) -> bool {
+        let out = lock_recover(&self.out);
+        let Some(stream) = out.stream.clone() else {
+            return false;
+        };
+        let old = !out.queue.is_empty() && out.since.elapsed() >= stall;
+        drop(out);
+        old && !ready(&stream, Side::Send)
+    }
+
     /// Close the connection if replies that wait take much of the room of all,
     /// some of them wait here, and the client does not read. True if it is
     /// closed.

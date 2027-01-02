@@ -116,6 +116,8 @@ struct Hold {
     /// When the client last moved, as [`Budget::now`]. 0: it is the server
     /// that has something to do.
     since: AtomicU64,
+    /// See [`Permit::must_read`].
+    must_read: AtomicBool,
 }
 
 /// Memory for one request or reply. Dropping it gives the memory back, also
@@ -223,6 +225,7 @@ impl Budget {
             outbox: Arc::clone(outbox),
             side,
             since: AtomicU64::new(0),
+            must_read: AtomicBool::new(false),
         });
         let mut state = lock_recover(&self.state);
         let number = state.next;
@@ -308,7 +311,10 @@ impl Budget {
                 continue;
             };
             // Else the server is late, not the client.
-            let clients_turn = !ready(&stream, hold.side);
+            let clients_turn = match hold.must_read.load(Ordering::Acquire) {
+                true => hold.outbox.is_stuck(self.stall),
+                false => !ready(&stream, hold.side),
+            };
             if clients_turn && hold.since.load(Ordering::Relaxed) == since {
                 hold.outbox.close();
                 let line = lock_recover(&self.state).stalled.count();
@@ -353,6 +359,13 @@ impl Permit {
     /// From now on the server has to do something, however long it takes.
     pub(super) fn servers_turn(&self) {
         self.hold.since.store(0, Ordering::Relaxed);
+    }
+
+    /// The request is here, but begins only once the client has read replies
+    /// that came before. Until [`Self::servers_turn`].
+    pub(super) fn must_read(&mut self) {
+        self.clients_turn();
+        self.hold.must_read.store(true, Ordering::Release);
     }
 
     /// The client sent or took `n` bytes.
@@ -640,6 +653,46 @@ mod tests {
         until("the other one is closed", || b.stalled() == 2);
         assert_eq!(closed(), [true, false, false, false, true]);
         drop((apart, large, other, writable, runs, more));
+    }
+
+    /// A large request is here, and waits for room for its reply. Its client
+    /// has to read, whether it sends more or not.
+    #[test]
+    fn who_must_read_before_its_request_runs() {
+        const LEN: usize = 1 << 20;
+        let b = budget(100, 40);
+        let (got, names) = mpsc::channel();
+        let all = Arc::default();
+        let [stuck, waits] = [(); 2].map(|()| pair());
+        let [mut first, mut second] = [&stuck, &waits].map(|c| take(&b, 1, 20, &c.1));
+        // More than the buffers of a connection take.
+        for _ in 0..16 {
+            let place = stuck.1.place(&all, LEN).unwrap();
+            let _ = stuck.1.offer(vec![1; LEN].into(), place);
+        }
+        // The other one waits for the commit of an earlier request.
+        let _place = waits.1.place(&all, LEN).unwrap();
+        for (client, of) in [&stuck, &waits] {
+            (&*client).write_all(b"more").unwrap();
+            until("the data arrives", || {
+                ready(&of.stream().unwrap(), Side::Receive)
+            });
+        }
+        first.must_read();
+        second.must_read();
+        let more = wait(&b, "more", 1, 10, &got);
+        until("one is closed", || {
+            // The system may still take some of it.
+            let _ = stuck.1.resume();
+            b.stalled() == 1
+        });
+        assert!(stuck.1.is_closed());
+        drop(first);
+        // Who waited for it has looked at both.
+        assert_eq!(names.recv_timeout(LIMIT), Ok("more"));
+        assert!(!waits.1.is_closed() && b.stalled() == 1);
+        drop((more, second));
+        assert!(is_empty(&b));
     }
 
     /// Who moves enough keeps its connection.

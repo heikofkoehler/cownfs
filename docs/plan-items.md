@@ -680,10 +680,11 @@ nfs/server/{conn,budget,outbox}.rs, nfs/rpc.rs. Each connection keeps its thread
 
 Left:
 
-- One address can still take all places, and fill memory with client records, opens, lock owners (their length has no limit) and NFSv4.1 sessions, whose cached replies are not counted: K8.
+- One address can still take all places, and fill memory with client records, opens, lock owners (of up to 1,024 bytes each) and NFSv4.1 sessions, whose cached replies are not counted: K8.
 - Clients behind one address (NAT) share its 32 MiB and its turn. A hostile one among them delays the large requests of the others by about 5 s for each four of its connections.
 - A hostile client with many addresses (an IPv6 network) can hold all of this memory by moving just over 50 KB/s on each of 32 connections. Each then holds 8 MiB for up to 160 s, and others wait for their turn as long: K8.
 - During an outage a WRITE that must read a block first keeps its request memory until the store answers. 256 MiB of them stop the other large WRITEs of the node.
+- With the usual `vm.max_map_count` of 65,530 a Linux node serves 15,358 connections. `RESERVED_MAPS` keeps maps for about 1,000 other threads. More than about 500 open volumes, with two threads each, can take more until 4.19.
 - macOS: with thousands of idle connections small requests get much slower (80,000 GETATTRs took 19 s instead of 1 s beside 8,000), probably because every thread polls the same descriptor for the stop. Linux does not have it.
 
 ### 4.21 Stop, metrics and log without a loop over the volumes (S)
@@ -1442,7 +1443,7 @@ Without it a host cannot prove who it is, and everything travels in clear text.
 
 nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/security-decisions.md. After 4.20 and 6.5. Is [section 8](access-design.md#8-tls-in-the-server) of the access design. `--tls-cert` and `--tls-key` switch it on, and both files are read again on a signal. `--require-tls` refuses clear text except from loopback. Today a call with the flavor AUTH_TLS is dropped without an answer (`RpcError::BadAuth`). Without a certificate the server must answer that it does not know this flavor, so that the client gives up at once.
 
-Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
+Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. From 4.20: `read_some` in server/conn.rs is the only place that reads requests, and `budget::ready` looks at the raw socket, to see whether the server or the client is late. Both must count data that TLS has already taken from the socket, or a client that has sent everything is closed. The buffers of TLS count towards the 100 KB. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
 
 Merges into the wave that 6.7 and the gate of M6 rest on: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
 
@@ -1528,7 +1529,7 @@ nfs/server/{admin,conn}.rs, object/branch.rs, nfs/state.rs and nfs/state/*, the 
 - A fork for which V4.11 names a host or a group gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
 - Detaching (V4.9) copies the list and is announced, as [section 4](access-design.md#4-rights) of the access design says. Forks that have a list, or inherit one, can be detached from here on.
 - The limits for strangers in [section 6](access-design.md#6-the-check).
-- From 4.20: a limit for what one address has in client records, opens, length of a lock owner, and sessions with their cached replies.
+- From 4.20: a limit for what one address has in client records, opens, lock owners, and sessions with their cached replies.
 - The survivor of 6.5 brings up the tunnel of the dead node ([section 7](access-design.md#7-wireguard-the-fallback)).
 
 Tests: two nodes open a new fork at the same moment, and nobody but the named host ever writes; a detach while the list changes, and one without any list, after which the old parent gets one while the fork is open on another node; strangers that use up their share of connections, of client records and of reads, while a known host mounts and works; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.

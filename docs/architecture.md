@@ -212,16 +212,22 @@ Large requests and replies take memory from two budgets for the whole process
   goes back when its operations have run, before the reply waits for anything.
 - **A reply** asks before the request runs, for as much as its READs and READDIRs can
   return, and gives back what it does not need. When nothing is left the request waits,
-  and nothing of it has run.
+  and nothing of it has run. A repeated request of an NFSv4.1 session asks for as much as
+  the first one did, so the first reply fits. One that asks for less than that reply
+  holds is another request, and gets `NFS4ERR_SEQ_FALSE_RETRY`. A long tag counts too,
+  since it goes back to the client. No other reply is large: the owner of a lock, which
+  a refused LOCK returns, has at most 1,024 bytes.
 - **Turns.** Addresses that wait get memory in turns, one request each. Who does not fit
   into what is left is next, and nobody smaller passes it. An address whose own share is
   used up waits for its own requests only and stops nobody else. Small requests, such as
   a RENEW, need none of this. They only wait behind a large one on their own connection.
 - **Clients that do nothing.** Somebody who waits looks once a second for connections
   that hold memory and whose client has moved less than 256 KiB in 5 s, although the
-  server has nothing to read from it, or could send it nothing. Those are closed, and the
-  client sends its request again. If nobody waits, a slow client may take its time. Under
-  such pressure a link with less than about 50 KB/s can lose its connection.
+  server has nothing to read from it, or could send it nothing. A complete request can
+  also wait for its client, if earlier replies take all the room of the connection: then
+  the client has to read. Those are closed, and the client sends its request again. If
+  nobody waits, a slow client may take its time. Under such pressure a link with less
+  than about 50 KB/s can lose its connection.
 - **Replies that wait** have [limits of their own](#replies-that-wait). When half of what
   all connections may have is in use, those of clients that do not read are closed in the
   same way.

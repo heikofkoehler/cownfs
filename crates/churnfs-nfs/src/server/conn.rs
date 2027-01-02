@@ -20,7 +20,8 @@ use crate::drc::{Claimed, Follow};
 use crate::exports::{self, ExportRule};
 use crate::nfs4::{
     encode_compound, Compound, NfsError, Op, OpResult, NFS4ERR_BADXDR, NFS4ERR_MINOR_VERS_MISMATCH,
-    NFS4ERR_RESOURCE, NFS4_OK,
+    NFS4ERR_RESOURCE, NFS4ERR_SEQ_FALSE_RETRY, NFS4_OK, OP_READ, OP_READDIR, OP_READLINK,
+    OP_SEQUENCE,
 };
 use crate::perm::Cred;
 use crate::rpc::{self, Call, RecordReader, RpcError, SMALL};
@@ -386,12 +387,17 @@ fn serve_connection(
             held.moved(n);
         }
         while let Some(record) = rr.next_record()? {
-            let held = held.take();
-            if let Some(held) = &held {
-                held.servers_turn();
+            let mut held = held.take();
+            // There was room before the memory was taken, but replies can
+            // grow: see `follow`.
+            if let Some(held) = &mut held {
+                held.must_read();
             }
             if !outbox.wait_for_room(|| peer_gone(fd)) {
                 return Ok(());
+            }
+            if let Some(held) = &held {
+                held.servers_turn();
             }
             if connections.draining() {
                 finish();
@@ -576,12 +582,18 @@ impl Handled {
 fn reply_room(ops: &[Op]) -> usize {
     let most = |op: &Op| match op {
         Op::Read { count: n, .. } | Op::ReadDir { maxcount: n, .. } => (*n).min(1 << 20) as usize,
-        // A repeated request of an NFSv4.1 session gets the first reply,
-        // whatever else it asks for.
-        Op::Sequence { .. } => MAX_REPLY,
         _ => 0,
     };
     ops.iter().map(most).sum::<usize>().min(MAX_REPLY)
+}
+
+/// Do `results` have more data than a request with this [`reply_room`] can
+/// get? Then they are those of another request: see [`handle_record`].
+fn is_of_another(results: &[OpResult], room: usize) -> bool {
+    let data = |r: &&OpResult| matches!(r.opnum, OP_READ | OP_READDIR | OP_READLINK);
+    let bytes: usize = results.iter().filter(data).map(|r| r.body.len()).sum();
+    // The results have a few bytes besides the data.
+    bytes > room.max(SMALL) + SMALL
 }
 
 /// The reply to a COMPOUND, with its record mark.
@@ -691,10 +703,19 @@ fn handle_record(
         match session.shared.drc.claim(session.client_ip, id) {
             Claimed::Run(claim) => session.claim = Some(claim),
             Claimed::Reply(reply) => return Handled::done(reply, memory),
-            Claimed::Running(first) => return follow(first, session, outbox, memory),
+            Claimed::Running(first) => {
+                drop((ops, held));
+                return follow(first, session, outbox, memory);
+            }
         }
     }
-    let results = session.run(&Compound { tag: &tag, ops });
+    let mut results = session.run(&Compound { tag: &tag, ops });
+    // A slot of an NFSv4.1 session gives its last reply to whatever has the
+    // same number. A client that repeats its request asks for as much as
+    // before; any other would get more than there is memory for.
+    if is_of_another(&results, room) {
+        results = vec![OpResult::err(OP_SEQUENCE, NFS4ERR_SEQ_FALSE_RETRY)];
+    }
     // Before this waits for a commit or for the client.
     drop(held);
     let claim = session.claim.take();
