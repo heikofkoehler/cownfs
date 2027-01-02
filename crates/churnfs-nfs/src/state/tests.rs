@@ -2574,6 +2574,41 @@ fn a_lock_names_its_open() {
     assert_eq!(named(&sm), [0; 12]);
 }
 
+/// The record of a LOCK says nothing about the step of the open owner. So after
+/// a log or a move a repeated LOCK runs again: the same range, and the next
+/// state ID.
+#[test]
+fn a_repeated_lock_runs_again_elsewhere() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_one(&sm, cid, 1).unwrap();
+    let lock = |sm: &StateManager| {
+        let begun = sm.begin_step(StepOwner::Of(&open), 2, Asked::Lock(7));
+        let args = LockArgs {
+            open: Some(&open),
+            ..range(cid, b"l", key(1), 1, 0, 9)
+        };
+        match begun.step() {
+            Ok(step) => (true, sm.lock(Some(step.expect("it runs")), args).unwrap()),
+            Err(Answer::State(first)) => (false, first),
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    let (_, first) = lock(&sm);
+    assert_eq!(lock(&sm), (false, first.clone()));
+    let moved = StateManager::new();
+    moved.import_records(&sm.export_records());
+    for next in [replayed(&sm), moved] {
+        let seqid = first.seqid + 1;
+        let other = first.other;
+        assert_eq!(lock(&next), (true, StateId { seqid, other }));
+        assert_eq!(lock(&next), (false, StateId { seqid, other }));
+        assert_eq!(next.locks_of(&key(1).volume).len(), 1);
+        agrees_with_itself(&next);
+    }
+}
+
 /// A client is removed and comes back with the same IDs before its old locks
 /// are out of the tables: those are in nobody's way, and the new ones stay.
 #[test]

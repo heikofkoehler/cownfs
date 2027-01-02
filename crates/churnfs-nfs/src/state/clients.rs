@@ -393,8 +393,10 @@ impl StateManager {
     /// `give_way` and `lock_gives_way`.
     pub(super) fn sweep(&self, clientid: u64, held: Held) {
         let opens = held.opens.iter().map(|(_, other)| *other);
-        let busy = held.owners.values().filter(|o| o.busy).count();
-        assert_eq!(held.busy as usize, busy);
+        debug_assert_eq!(
+            held.busy as usize,
+            held.owners.values().filter(|o| o.busy).count()
+        );
         let closed = held.owners.values().filter_map(Owner::closed);
         for other in opens.chain(closed) {
             let b = self.bucket(clientid);

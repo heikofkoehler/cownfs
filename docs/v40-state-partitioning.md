@@ -109,8 +109,10 @@ every other number gets `BAD_SEQID` and changes nothing.
   before it in the compound, the connection is closed instead. So two OPENs of one
   owner in an NFSv4.1 session, which has no such numbers, can meet a `DELAY` too.
 - **An owner that came by a log or a move** may begin with any number that is ahead. Its
-  last OPEN, OPEN_DOWNGRADE and LOCK are known, but not its last CLOSE: that one gets
-  `EXPIRED` if it comes again after a move.
+  last OPEN and OPEN_DOWNGRADE are known. Its last LOCK is not: if it comes again, it
+  runs again, which gives the same owner the same range, and its state ID is one step
+  further than in the first answer. Nor is its last CLOSE: that one gets `EXPIRED` if it
+  comes again after a move.
 - A client keeps its 128 newest owners without an open, so that a repeated last CLOSE is
   known; that of an older one gets `EXPIRED`.
 
