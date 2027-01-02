@@ -193,6 +193,70 @@ fn every_truncate_of_every_run() {
     }
 }
 
+/// Notes the blocks that are read.
+#[derive(Default)]
+struct Reads(MemDevice, Mutex<BTreeSet<u64>>);
+
+impl BlockDevice for Reads {
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+    fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
+        self.1.lock().unwrap().insert(n);
+        self.0.read_block(n, buf)
+    }
+    fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
+        self.0.write_block(n, buf)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+}
+
+/// An extent that begins before the first block, or goes on behind the last,
+/// costs no node more than the keys of these blocks.
+#[test]
+fn reads_and_writes_need_only_the_nodes_of_their_blocks() {
+    for most in [1, RUN] {
+        let dev = Arc::new(Reads::default());
+        let mut fs = with_key(Fs::format_on(dev.clone(), 1 << 14).unwrap(), 1);
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        let blocks = 1000 * most;
+        let data = vec![1; blocks as usize * B];
+        fs.write(ino, 0, &data).unwrap();
+        fs.debug_join_extents(most).unwrap();
+        fs.commit().unwrap();
+        fs.ensure_pinned().unwrap();
+        let all = fs.extents.verify().unwrap();
+        let all: BTreeSet<u64> = all.iter().map(|id| id.idx).collect();
+        assert!(all.len() > 10);
+        let nodes = |f: &dyn Fn()| {
+            fs.set_node_cache_cap(1); // and no clean one stays
+            dev.1.lock().unwrap().clear();
+            f();
+            &*dev.1.lock().unwrap() & &all
+        };
+        for off in 0..blocks - 1 {
+            for n in 1..=2 {
+                let (at, end) = (off * B as u64, (off + n) * B as u64);
+                let key = |off| ExtentKey { ino, off };
+                let want = nodes(&|| {
+                    fs.extents.range(&key(off), &key(off + n - 1)).unwrap();
+                });
+                let read = nodes(&|| {
+                    fs.read(ino, at, n as usize * B).unwrap();
+                });
+                let write = nodes(&|| {
+                    let steps = fs.steps_of_write(ino, at, end, data.len() as u64);
+                    fs.extents.foresee(&steps.unwrap()).unwrap();
+                });
+                assert_eq!(read, want, "{n} blocks at {off}, up to {most} each");
+                assert_eq!(write, want, "{n} blocks at {off}, up to {most} each");
+            }
+        }
+    }
+}
+
 /// A snapshot keeps the one block that was overwritten, and the others stay
 /// shared. A second write changes the new block in place.
 #[test]
@@ -256,7 +320,7 @@ fn a_split_without_space_changes_no_block() {
     {
         for free in 0..12 {
             let ctx = format!("volume {volume}, {entries} entries, block {i}, {free} free");
-            let (mut fs, _) = new_fs(volume, 1 << 16);
+            let (mut fs, _) = new_fs(volume, 1 << 12);
             let mut runs = vec![(0, RUN)];
             runs.extend((1..entries).map(|n| (n * RUN, 1)));
             let (ino, want) = file_of(&mut fs, &runs);
@@ -365,7 +429,7 @@ fn a_write_to_a_run_on_a_full_disk() {
     for volume in [false, true] {
         let (mut done, mut refused) = (0, 0);
         for free in 0..60 {
-            let (mut fs, _) = new_fs(volume, 1 << 16);
+            let (mut fs, _) = new_fs(volume, 1 << 12);
             let mut runs = vec![(0, RUN)];
             runs.extend((1..83).map(|n| (n * RUN, 1)));
             let (ino, mut want) = file_of(&mut fs, &runs);
@@ -513,7 +577,7 @@ fn check_finds_extents_that_break_a_rule() {
 #[test]
 fn joining_changes_only_the_extents() {
     for volume in [false, true] {
-        let (mut fs, _) = new_fs(volume, 1 << 16);
+        let (mut fs, _) = new_fs(volume, 1 << 13);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.write(ino, B as u64, &vec![1; 2000 * B]).unwrap();
         fs.write(ino, 3000 * B as u64, &[1; 100]).unwrap();
@@ -536,7 +600,7 @@ fn joining_changes_only_the_extents() {
         let n = extents(&fs, ino).len();
         assert!(n < 600, "{n} extents");
         // Without space it does nothing.
-        let (mut fs, _) = new_fs(volume, 1 << 16);
+        let (mut fs, _) = new_fs(volume, 1 << 13);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.write(ino, 0, &vec![1; 1000 * B]).unwrap();
         fs.commit().unwrap();

@@ -44,6 +44,14 @@ pub(super) fn extent_at(tree: &ExtentTree, key: &ExtentKey) -> Result<Option<Fou
     Ok((i < ext.len()).then_some(Found { at, ext, i }))
 }
 
+/// The extent with the file block `key`, if it begins before that.
+fn extent_across(tree: &ExtentTree, key: &ExtentKey) -> Result<Option<Found>, StoreError> {
+    if key.off == window(key.off) {
+        return Ok(None); // none goes on into the next window
+    }
+    Ok(extent_at(tree, key)?.filter(|found| found.i > 0))
+}
+
 /// Files with readahead state, at most.
 const READAHEAD_INODES: usize = 10_000;
 
@@ -109,10 +117,16 @@ pub(super) fn read_from(
     // point lookup per block. A 1 MiB read does 256 point lookups; the
     // per-lookup root-to-leaf walk (~20us in debug) dominated the read
     // and serialized all readers on the extent arena's mutex. The scan
-    // descends once and walks the leaves. The first block may be in an extent
-    // that begins before it.
+    // descends once and walks the leaves.
     let key = |off| ExtentKey { ino, off };
-    let entries = extents.range(&key(window(start_blk)), &key(end_blk))?;
+    let entries = extents.range(&key(start_blk), &key(end_blk))?;
+    // The first block may be in an extent that begins before it. That one is
+    // in a node that the scan has read, so it costs no other.
+    let across = match entries.first() {
+        Some((at, _)) if at.off == start_blk => None,
+        _ => extent_across(extents, &key(start_blk))?,
+    };
+    let entries = across.map(|f| (f.at, f.ext)).into_iter().chain(entries);
     let hole = |blk_off| (blk_off, u64::MAX, 0);
     let mut mappings: Vec<_> = (start_blk..=end_blk).map(hole).collect();
     for (at, ext) in entries {
@@ -760,8 +774,10 @@ impl Fs {
     }
 
     /// What a write to `offset..end` does to the extents of a file of `size`
-    /// bytes. The first and the last one may be split, each in its window.
-    fn steps_of_write(
+    /// bytes. The first and the last one may be split. That changes the entry
+    /// before the first block and adds one behind the last. No key is between
+    /// these and the blocks, so they need no node that the range does not have.
+    pub(super) fn steps_of_write(
         &self,
         ino: u64,
         offset: u64,
@@ -770,8 +786,7 @@ impl Fs {
     ) -> Result<Vec<Step<ExtentKey, Extent>>, FsError> {
         let key = |off| ExtentKey { ino, off };
         let (first, last) = (offset / BLOCK_SIZE as u64, (end - 1) / BLOCK_SIZE as u64);
-        let behind = (last + 1).min(window(last) + RUN - 1);
-        let mut steps = vec![Step::PutRange(key(window(first)), key(behind))];
+        let mut steps = vec![Step::PutRange(key(first), key(last))];
         if self.free_block_count() <= SHORT + 2 * (last - first) {
             // The space may run out, see `end_partial_write`.
             let any = Extent::one(0, 0);
@@ -953,7 +968,7 @@ impl Fs {
         self.ensure_pinned()?;
         let mut gone = Vec::new();
         let key = |off| ExtentKey { ino, off };
-        let cut = self.extent_across(ino, first)?;
+        let cut = extent_across(&self.extents, &key(first))?;
         if let Some(Found { at, ext, i }) = &cut {
             self.extents.replace(at, ext.part(0..*i))?;
             gone.extend(ext.part(*i..ext.len()).blocks());
@@ -972,15 +987,6 @@ impl Fs {
         Ok(())
     }
 
-    /// The extent with the file block `off`, if it begins before that.
-    fn extent_across(&self, ino: u64, off: u64) -> Result<Option<Found>, FsError> {
-        if off == window(off) {
-            return Ok(None); // none goes on into the next window
-        }
-        let found = extent_at(&self.extents, &ExtentKey { ino, off })?;
-        Ok(found.filter(|found| found.i > 0))
-    }
-
     /// Shrinking takes space too, for new tree nodes and a new last block.
     /// If there is too little, nothing changes.
     fn truncate_raw(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
@@ -996,7 +1002,7 @@ impl Fs {
             // Read before the first change.
             self.ensure_pinned()?;
             tail = self.read_tail(ino, size)?;
-            cut = self.extent_across(ino, first)?;
+            cut = extent_across(&self.extents, &ExtentKey { ino, off: first })?;
             self.check_space(Change::Truncate)?;
         } else {
             // Growing: check quota for the new blocks.
