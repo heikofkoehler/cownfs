@@ -386,7 +386,7 @@ any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
 volume scale design, on the same day, decision 16 on 2026-12-31, and on 2027-01-01
-decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. No question is open.
+decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. Question 28 is open; it needs an answer before 5.19.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -417,6 +417,7 @@ decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. No qu
 | 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. Our reading of bytes: what files and checkpoints still need, shared data once. The bucket can hold up to about four times as much until it is cleaned. Our addition: an operator can also limit what each fork of a volume may hold with everything below it, so that one runaway workspace does not use up the tree. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
 | 26 | How does a client prove that it may use a volume? | **With a key for each host** (owner, 2027-01-01): "go with TLS client certificates, WireGuard as the fallback", "go with one key per host" and "go with both, rights per volume tree and limiting user IDs". What the owner agreed to with these words: the host mounts the volumes, and sandboxes never see the key. A key gets read-only or read-write access to certain trees, and forks inherit that. The server limits which user IDs a host may claim. No Kerberos: "to heavy weight and centralized". When: "Yes, after the trial". Our proposals: the limit is a range, and an ID outside it is refused, not mapped; the nearest volume above that has a list decides; volumes without a list stay open until the operator closes the cluster; a right that is withdrawn is gone on all nodes normally after 5 s, at most after about 20 s. How: [access design](access-design.md) | M7 |
 | 27 | Must a round of work be merged before the next one starts? | **No** (owner, 2027-01-02). Asked whether to "work in parallel lanes, overlap the rounds and split the GitHub test job", he said "Yes, tell the main session to do all three". As it was put to him: the lanes are the NFS side, the storage engine, and packaging and tooling; a lane starts its next item once what that needs is ready; the next work is designed and built while the present one is tested and merged. Real dependencies keep their order. No item is dropped or moved for it, no machine is rented, and there are no fewer reviews. The rules and the order [in the lanes](#lanes) are ours | Nothing |
+| 28 | May a listing give the files of a large directory in random order, also for their data? | **Open.** Since 5.7 `ls -l`, `rm -r` or a copy of a directory that is larger than the cache reads inodes and data in random places ([figures](benchmark.md#directories)). The other way is a second record for each name, in the order of creation, for listings only, as btrfs has: more bytes for each name and more work for each create, rename and remove. Recommendation: keep one record, and decide with the figures of 5.22a, after 5.6 and 5.8 have made it cheaper. After the freeze a second record needs a migration | M5 |
 
 ## Milestones in detail
 
@@ -704,6 +705,7 @@ All rows run again in 5.22a. A row that a later change of the format touches run
 | Manifest size stays flat over 10,000 commits with a reader pin | in-memory store | commit loop on RustFS |
 | 40,000 one-file commits end in under 1,000 objects | in-memory store: about 735, each night (5.5) | list the bucket after the 80,000-file unpack |
 | 10 million files; one million names listed with work proportional to their number | large-volume store, count node reads | one million files through the project's client; 100,000 names through a kernel client while another deletes |
+| `ls -l` and `rm -r` of one directory with one million files that were made in the order of their names: no target yet, the figures are for question 28 | `listing_cost`, count segments fetched per file | the same through a kernel client |
 | Deleting a 100 GiB file never delays others by more than 1 s; a sparse 1 PiB file goes in under 1 s | large-volume store | sparse and 20 GB files |
 | Extent node bytes: sequential at least 2.5 times fewer; small files and random overwrites at most 5% more | large-volume store | no |
 | Check of 100 million blocks in under 500 MB of memory; fewer blocks if building takes too long | large-volume store | filled volume |

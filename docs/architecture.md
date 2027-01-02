@@ -73,9 +73,13 @@ The entries of a directory are sorted by a hash of the name, not by the name
   of the snapshot plus 2.
 - **A replay** of the local log gives each name the same place, because that follows
   from the entries that are there and the order of the changes.
-- **The price**: names that are made in ascending order do not end up beside each other.
-  A commit with many new names in one huge directory writes up to two tree nodes for
-  each ([measured](benchmark.md#directories)).
+- **The price**, all of it in directories that are larger than the cache
+  ([measured](benchmark.md#directories)): names that are made in ascending order do not end
+  up beside each other. A commit with many new names in one huge directory writes up to
+  two tree nodes for each, and reads those that are not in memory. And whoever goes
+  through the files in the order of a listing (`ls -l`, `rm -r`, a copy) finds their
+  inodes and data in random places. In a bucket that can be more than one request for
+  each file, each for a segment of up to 2 MiB.
 
 ### Server (`churnfs-nfs`)
 

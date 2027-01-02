@@ -1,5 +1,5 @@
-//! What a directory costs: nodes and bytes per name, blocks that a commit
-//! writes, and the time of each operation. The results are in
+//! What a directory costs: nodes and bytes per name, blocks that are read and
+//! written, and the time of each operation. The results are in
 //! docs/benchmark.md. By hand:
 //! `cargo test --release -p churnfs-core --test dir_scale -- --ignored --nocapture`.
 
@@ -15,7 +15,7 @@ use churnfs_core::superblock::read_slot;
 use churnfs_core::volume::{tree, SinkError, VolumeCommit, VolumeSink};
 use churnfs_core::{Block, BLOCK_SIZE};
 
-/// 8 GiB. Larger images can be damaged by this (docs/plan.md, unplanned work).
+/// 8 GiB.
 const BLOCKS: u64 = 1 << 21;
 
 /// Counts the blocks that are written, and has the last commit of a volume.
@@ -23,6 +23,7 @@ const BLOCKS: u64 = 1 << 21;
 struct Mem {
     blocks: Mutex<HashMap<u64, Box<Block>>>,
     written: AtomicU64,
+    read: AtomicU64,
     dir_nodes: AtomicU64,
 }
 
@@ -31,6 +32,7 @@ impl BlockDevice for Mem {
         1 << 40
     }
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
+        self.read.fetch_add(1, Relaxed);
         match self.blocks.lock().unwrap().get(&n) {
             Some(b) => buf.copy_from_slice(&b[..]),
             None => buf.fill(0),
@@ -195,4 +197,54 @@ fn what_a_directory_costs() {
     for len in [60, 250] {
         run(&case(false, 1, M / 10, true, len));
     }
+}
+
+/// One directory with a million files that were made in the order of their
+/// names, and then used in the order of a listing. The image has more pages
+/// of its bitmap (128) than stay in memory. What a volume in a bucket pays:
+/// `listing_cost` of churnfs-object.
+#[test]
+#[ignore = "minutes, for the table in docs/benchmark.md"]
+fn a_large_directory_in_the_order_of_its_listing() {
+    const FILES: u64 = 1_000_000;
+    const REMOVED: usize = 50_000;
+    let dev = Arc::new(Mem::default());
+    let mut fs = Fs::format_on(dev.clone(), 1 << 22).unwrap();
+    let bitmap = fs.last_bitmap_write_bytes() / BLOCK_SIZE as u64;
+    let show = |what: &str, files: u64, commits: u64| {
+        let per_file = |n: u64| n as f64 / files as f64;
+        let read = dev.read.swap(0, Relaxed);
+        let written = dev.written.swap(0, Relaxed) - commits * bitmap;
+        println!(
+            "| {what} | {:.2} | {:.2} |",
+            per_file(read),
+            per_file(written)
+        );
+    };
+    println!("| | Blocks read per file | Written, without the bitmap |");
+    show("Nothing", 1, 0);
+    for i in 0..FILES {
+        fs.create(ROOT_INO, format!("file-{i:010}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
+        if (i + 1) % 1000 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    show("Create", FILES, FILES / 1000);
+    // `readdir` would sort them by name.
+    let (names, _) = fs.readdir_paged(ROOT_INO, 0, 2 * FILES as usize).unwrap();
+    assert_eq!(names.len() as u64, FILES);
+    show("List the names", FILES, 0);
+    for e in &names[..REMOVED] {
+        fs.getattr(e.ino).unwrap();
+    }
+    show("Attributes, as listed", REMOVED as u64, 0);
+    for (i, e) in names[..REMOVED].iter().enumerate() {
+        fs.unlink(ROOT_INO, &e.name).unwrap();
+        if (i + 1) % 1000 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    show("Remove, as listed", REMOVED as u64, REMOVED as u64 / 1000);
+    fs.check().unwrap();
 }
