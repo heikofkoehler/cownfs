@@ -4,3 +4,4 @@ build/
 *.img
 .git/
 e2e/conformance/
+**/.env

@@ -326,6 +326,17 @@ not use the replica until a later `send` has finished**: it may be damaged witho
 a sign. Read the [known faults](docs/scaleout.md#known-faults) before you rely on a
 replica.
 
+### Run it as a service
+
+[deploy/](deploy/README.md) has an image of the server to build, an example for Docker
+Compose with two servers and a RustFS, and a systemd unit. Its README says how to use
+them, what signals and exit codes mean, and where the credentials go.
+
+```sh
+docker build -f deploy/Dockerfile -t churnfs-deploy-server .   # not published anywhere
+docker run --rm churnfs-deploy-server --help
+```
+
 ---
 
 ## Testing
@@ -416,8 +427,8 @@ curl http://127.0.0.1:3049/healthz
 # change was committed; restart the server to reopen the last committed state.
 # If the error names a corrupt block, or status 4 repeats, restarting does not
 # help: clients resend the change and the server exits again. Keep the
-# supervisor from restarting it, run churnfs-fsck and restore from a backup;
-# until then, serve with --read-only
+# supervisor from restarting it, as the unit in deploy/ does, run churnfs-fsck
+# and restore from a backup; until then, serve with --read-only
 
 # Offline full backup
 churnfs-backup create /data/churn.img /backups/churn.bak
@@ -482,6 +493,7 @@ crates/
   churnfs-mkfs/     program that creates an image or a volume
   churnfs-fsck/     program that checks one, and frees leaked space
   churnfs-bench/    benchmarks of the engine and over NFS
+deploy/             server image, example for Docker Compose, systemd unit
 e2e/                tests with kernel NFS clients in containers
 fuzz/               fuzz targets for the decoders (a workspace of its own)
 scripts/            perf-gate.sh: compares a benchmark run with docs/perf-baseline.txt

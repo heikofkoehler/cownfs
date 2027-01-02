@@ -1011,11 +1011,20 @@ fuzz/, nightly.yml. Manifest, table pages, packs, cluster logs, members and sess
 
 ### 5.16 Server image and systemd unit (M)
 
+*Merged.*
+
 The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-*Local log*: the options come with 3.37, which also changes `deploy/`. This item only prepares for them: `StateDirectory=` in the unit, one named volume for each server in the example, and **no** `VOLUME` line in the image, unlike e2e/Dockerfile for `/data`: an anonymous volume passes the check of the directory and is gone with the container. The unit and the example give a stop at least 45 s (`TimeoutStopSec=`, `stop_grace_period`), because a clean stop may take 30 s and Docker kills after 10 s by default.
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+
+- 3.37: the directories are there and empty: `StateDirectory=churnfs/%i` in the unit, which is the default path of `--log-dir`, and one named volume for each server in the example. `--log-dir none` belongs behind `churnfs-server` in the `ENTRYPOINT`. But the server takes the **first** value of an option that is given twice (`position` in churnfs-server.rs), so a directory given later would be ignored: let the last one win, and test it. deploy_files.rs adds up the three limits of today: add every new step of a stop to that sum (the commit that clears the mark, the last sync of the log).
+- 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
+- 3.38: `churnfs-log` gets into the image by itself.
+- 4.14, 4.21: status 4 ends a node with all its volumes, and the unit keeps it down. Docker restarts it, since it cannot tell codes apart. Change the unit and the table in deploy/README.md together with the code. The new order of a stop in 4.21 belongs in the sum of deploy_files.rs as well.
+- 5.19: deploy/README.md says under "Upgrade" that no two versions may run side by side.
+- K1 and K2: the private key of a node goes into `/etc/churnfs`, beside the env file. Only root can read that one; the key has to be readable for the server's user.
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
 

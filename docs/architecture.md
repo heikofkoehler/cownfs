@@ -549,7 +549,8 @@ without ending its session: a taker then waits as after a crash. A listener that
 broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
 answer a repeated CREATE or REMOVE with an error, because it does not know the
-first one.
+first one. How long a supervisor has to wait, and what each exit status means, is in
+[deploy/README.md](../deploy/README.md#stopping-and-what-follows-an-exit).
 
 ## Global namespace
 
@@ -716,7 +717,8 @@ could not read does not count as silence, so an outage for all ends no session.
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
 of the old volume is left in memory. Run nodes under a supervisor that restarts
-them in both cases; the node then rejoins as a spare.
+them in both cases, as [deploy/](../deploy/README.md) does; the node then rejoins as
+a spare.
 
 ### Placement and failover
 
