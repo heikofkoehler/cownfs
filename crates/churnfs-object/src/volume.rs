@@ -2404,14 +2404,17 @@ mod tests {
         let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
         let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
         v.wait_gc();
-        v.set_gc_policy(GcPolicy {
-            orphan_scan_interval: HOUR,
-            compact_live_percent: 50,
-            compact_after: 0,
-            ..GcPolicy::eager()
-        });
+        let compact = |percent| {
+            v.set_gc_policy(GcPolicy {
+                orphan_scan_interval: HOUR,
+                compact_live_percent: percent,
+                compact_after: 0,
+                ..GcPolicy::eager()
+            })
+        };
+        // Not yet: a commit earns credit, which could be spent at once.
+        compact(0);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-        v.gc.compact.set_credit(0);
         fs.write(ino, 0, &[1; 100 * 4096]).unwrap();
         fs.commit().unwrap();
         v.wait_gc();
@@ -2419,12 +2422,14 @@ mod tests {
             if i == 1 {
                 fs.write(ino, 0, &[2; 70 * 4096]).unwrap();
             }
-            v.gc.compact.set_credit(0);
             fs.mark_txg_dirty();
             fs.commit().unwrap();
-            v.gc.compact.set_credit(0);
             v.wait_gc();
         }
+        v.gc.compact.set_credit(0);
+        compact(50);
+        v.compact_if_due();
+        v.wait_gc();
         let sums = v.last_manifest().table.segment_sums();
         assert!(sums.sparsest.is_some_and(|s| s <= 500), "{sums:?}");
         let gets = || store.calls(BucketOp::Get) + store.calls(BucketOp::GetRange);
