@@ -299,6 +299,66 @@ fn a_split_without_space_changes_no_block() {
     assert_eq!(halfway, [(false, 1), (true, 0)].into());
 }
 
+/// Cut a run and remove what is behind it with 0, 1, 2, ... free blocks, in a
+/// tree of two levels: all of it, or nothing. Where a small rest of a node is
+/// left, the removal needs its neighbour too, after the cut.
+#[test]
+fn a_cut_without_space_changes_nothing() {
+    for (volume, n) in [false, true]
+        .iter()
+        .flat_map(|v| (1..200).step_by(6).map(move |n| (*v, n)))
+    {
+        for free in 0.. {
+            let ctx = format!("volume {volume}, run {n}, {free} free");
+            let (mut fs, _) = new_fs(volume, 1 << 12);
+            let runs: Vec<_> = (0..200).map(|n| (n * RUN, 1 + n % 2)).collect();
+            let (ino, _) = file_of(&mut fs, &runs);
+            assert_eq!(fs.extents.height().unwrap(), 2);
+            fs.commit().unwrap();
+            fs.ensure_pinned().unwrap();
+            let (old, count) = (extents(&fs, ino), fs.file_blocks);
+
+            let taken = fill(&fs, free);
+            let r = fs.remove_extents_from(ino, n * RUN + 1);
+            give_back(&fs, taken);
+            match r {
+                Ok(()) => {
+                    let mut want = runs[..=n as usize].to_vec();
+                    want[n as usize].1 = 1;
+                    assert_eq!(extents(&fs, ino), want, "{ctx}");
+                    break;
+                }
+                Err(FsError::NoSpace) => {
+                    assert_eq!(extents(&fs, ino), old, "{ctx}");
+                    assert_eq!(fs.file_blocks, count, "{ctx}");
+                }
+                Err(e) => panic!("{ctx}: {e}"),
+            }
+            fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        }
+    }
+}
+
+/// Whether a block may change in place is asked for each block of a run, since
+/// a run may have blocks of two commits.
+#[test]
+fn only_the_new_blocks_of_a_run_change_in_place() {
+    for volume in [false, true] {
+        for other in 0..RUN {
+            let (mut fs, _) = new_fs(volume, 1 << 16);
+            let (ino, _) = file_of(&mut fs, &[(0, RUN)]);
+            let had = places(&fs, ino);
+            // As if the commit before this one had it.
+            fs.txg_allocated.lock().unwrap().remove(&had[&other]);
+            for off in 0..RUN {
+                fs.write(ino, off * B as u64, &[7; B]).unwrap();
+                let moved = places(&fs, ino)[&off] != had[&off];
+                assert_eq!(moved, off == other, "volume {volume}, {off}, {other}");
+            }
+        }
+    }
+}
+
 /// The same with whole writes and truncates on a disk with little space.
 #[test]
 fn a_write_to_a_run_on_a_full_disk() {
