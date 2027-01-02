@@ -416,10 +416,11 @@ fn metadata_changes_are_limited_during_an_upload() {
 
     r.store.open();
     for (i, ops) in requests().into_iter().enumerate() {
-        let mut ops = Some(ops);
+        // The same bytes each time: a refused OPEN has not used its number.
+        let (ops, mut xid) = (ops.finish(), 2_000_000 + 100_000 * i as u32);
         wait_until("room for changes", || {
-            let retry = requests().into_iter().nth(i).unwrap();
-            c.call(b"retry", ops.take().unwrap_or(retry)).0 == 0
+            xid += 1;
+            c.call_with_xid(b"retry", ops.clone(), xid).0 == 0
         });
     }
     let mut ops = Ops::new();
