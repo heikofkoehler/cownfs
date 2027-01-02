@@ -788,7 +788,10 @@ fn a_cached_read_asks_nobody() {
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
     let (ino, _) = p.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
-    let n = p.0.debug_extent_blocks(ino).unwrap()[3];
+    // Two blocks of one extent, so that no tree node is between them.
+    let blocks = p.0.debug_extent_blocks(ino).unwrap();
+    let n = blocks[4];
+    assert_eq!(blocks[5], n + 1);
     branch_of(&store, "r", "p", snap, "b");
     let log = Log::new(store);
     let bucket: Store = log.clone();
@@ -803,7 +806,7 @@ fn a_cached_read_asks_nobody() {
     };
     let all = n..n + 2;
     assert_eq!(cached().1, std::slice::from_ref(&all));
-    let want = &data(20, 1)[3 * B..5 * B];
+    let want = &data(20, 1)[4 * B..6 * B];
     let mut buf = vec![0; 2 * B];
     dev.read_blocks(n, &mut buf).unwrap();
     assert!(buf == want);

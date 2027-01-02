@@ -453,6 +453,57 @@ fn a_full_disk_asks_no_store_under_the_lock() {
     assert!(refused > 5, "{refused} refused");
 }
 
+/// A write that makes one extent of several old ones takes entries out of the
+/// tree, and so may need the neighbours of its nodes. Here every node has as few
+/// entries as it may have.
+#[test]
+fn writes_that_join_extents_read_before_their_first_step() {
+    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let blocks = 12_000;
+    fs.debug_longest_extent(1);
+    for off in (1..blocks).step_by(200) {
+        fs.write(ino, off * BLOCK, &[1; 200 * BLOCK as usize])
+            .unwrap();
+    }
+    fs.commit().unwrap();
+    sink.wait_gc();
+    drop((fs, sink));
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
+    sink.device().set_cache_segments(0);
+    let mut rng = Rng(7);
+    // Two files in turn, so that no extent can go on. In this tree the nodes
+    // above the leaves end at the multiples of 1,764 blocks, so the extent just
+    // before the second write is in another one than those that it replaces.
+    let other = fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+    for off in (1..=6).map(|k| k * 1764) {
+        for (ino, off, n) in [(ino, off, 1), (other, off, 1), (ino, off + 1, 3)] {
+            fs.set_node_cache_cap(1);
+            let data = vec![2; (n * BLOCK) as usize];
+            let write = |fs: &mut Fs| fs.write(ino, off * BLOCK, &data);
+            change(&mut fs, &net, write, |_| ()).0.unwrap().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+    for round in 0..300u64 {
+        let off = rng.below(blocks - 40);
+        // At once, or a few blocks in order.
+        let (writes, n) = [(1, 1 + rng.below(40)), (8, 1), (4, 3)][rng.below(3) as usize];
+        for i in 0..writes {
+            fs.set_node_cache_cap(1);
+            let data = vec![round as u8; (n * BLOCK) as usize];
+            let write = |fs: &mut Fs| fs.write(ino, (off + i * n) * BLOCK, &data);
+            change(&mut fs, &net, write, |_| ()).0.unwrap().unwrap();
+        }
+        if round % 4 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    sink.wait_gc();
+    fs.check().unwrap();
+}
+
 /// Nothing reads the extent trees of the snapshots: an overwrite fetches no
 /// more than without them, and a snapshot only a path of their own tree.
 #[test]

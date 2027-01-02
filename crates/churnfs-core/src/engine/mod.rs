@@ -9,6 +9,7 @@
 //! never expose torn data: the previous generation is always intact.
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -583,7 +584,7 @@ impl Extent {
         (self.place >> PLACE_BITS) + 1
     }
 
-    pub fn blocks(&self) -> std::ops::Range<u64> {
+    pub fn blocks(&self) -> Range<u64> {
         let first = self.place & ((1 << PLACE_BITS) - 1);
         first..first + self.len()
     }
@@ -594,7 +595,7 @@ impl Extent {
     }
 
     /// The blocks `r` of it, counted from its first one.
-    fn part(&self, r: std::ops::Range<u64>) -> Self {
+    fn part(&self, r: Range<u64>) -> Self {
         let mut sums = [0; RUN as usize];
         let old = &self.sums()[r.start as usize..r.end as usize];
         sums[..old.len()].copy_from_slice(old);
@@ -752,6 +753,9 @@ pub struct Fs {
     extents: ExtentTree,
     /// The data blocks in `extents`. Stored as its number of entries.
     file_blocks: u64,
+    /// Blocks in one extent that a write makes, at most: [`RUN`], or fewer in a
+    /// test.
+    longest: u64,
     snaps: SnapTree,
     /// Object volume: the blocks that only snapshots have (see
     /// [`dead_lists`]). There from the first snapshot on. Locked because a
@@ -1109,6 +1113,7 @@ impl Fs {
             dirs,
             extents,
             file_blocks: 0,
+            longest: RUN,
             snaps,
             dead: Mutex::new(None),
             closing: Vec::new(),
@@ -1884,26 +1889,29 @@ impl Fs {
         Ok(blk)
     }
 
-    /// Allocate a block for file data, preferring `hint` (for contiguous
-    /// runs). The last free blocks are not for data: a write that runs out
-    /// of space must still be able to change the trees, to clean up. A change
-    /// that has counted its blocks may take them.
-    fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
+    /// Allocate up to `n` blocks in a row for file data, preferring `hint` (for
+    /// contiguous runs). Fewer at the end of a segment, between blocks that are
+    /// in use, and on a disk that is nearly full. The last free blocks are not
+    /// for data: a write that runs out of space must still be able to change
+    /// the trees, to clean up. A change that has counted its blocks may take
+    /// them.
+    fn alloc_data(&mut self, mut n: u64, hint: Option<u64>) -> Result<Range<u64>, FsError> {
         if self.counted.is_none() && self.replaying.is_none() {
             let free = self.free_block_count();
-            if free <= SHORT && free <= self.tree_reserve()? {
-                return Err(FsError::NoSpace);
+            if free <= SHORT + n {
+                n = n.min(free.saturating_sub(self.tree_reserve()?));
             }
         }
-        if let Some(hint) = hint {
-            let taken = self.shared.lock().unwrap().space.alloc_at(hint);
-            if taken.map_err(|e| FsError::Store(StoreError::Io(e)))? {
-                self.changes += 1;
-                self.txg_allocated.lock().unwrap().insert(hint);
-                return Ok(hint);
-            }
+        if n == 0 {
+            return Err(FsError::NoSpace);
         }
-        self.alloc_block()
+        let run = self.shared.lock().unwrap().space.alloc_run(n, hint);
+        let run = run
+            .map_err(|e| FsError::Store(StoreError::Io(e)))?
+            .ok_or(FsError::NoSpace)?;
+        self.changes += run.end - run.start;
+        self.txg_allocated.lock().unwrap().extend(run.clone());
+        Ok(run)
     }
 
     /// A number for a new file. [`Fs::next_inode`] moves on only when it is
@@ -1923,7 +1931,7 @@ impl Fs {
     /// Use up file numbers as if `n` files had been made, or as many as there
     /// are before the next commit (tests).
     #[doc(hidden)]
-    pub fn debug_use_numbers(&mut self, n: u64) -> Result<std::ops::Range<u64>, FsError> {
+    pub fn debug_use_numbers(&mut self, n: u64) -> Result<Range<u64>, FsError> {
         self.check_writable()?;
         let from = self.next_inode_number()?;
         self.next_inode = self.inode_limit.min(from.saturating_add(n));
@@ -1972,17 +1980,18 @@ impl Fs {
         })
     }
 
-    /// The tree nodes that one more data block and the clean-up of its write
-    /// may allocate. Per level of the extent tree: 2 to insert the block (also
-    /// if it splits an extent: both inserts are at one place, and a node that
-    /// was split has room for the second), 2 to remove what lies beyond the
-    /// size, 1 to change the last block. Per
-    /// level of the inode tree: 1 to store the inode. And 2 in case the
-    /// extent tree gets a new root. After that there must still be space for
-    /// a change of names, without waiting for a commit.
+    /// The tree nodes that one more piece of a write, up to [`RUN`] data blocks,
+    /// and the clean-up of that write may allocate. Per level of the extent
+    /// tree: 3 to put the new extent in the place of old ones
+    /// ([`BTree::replace_range`]), 2 to remove what lies beyond the size, 1 to
+    /// change the last block. An insert takes 2, also if it splits an extent:
+    /// both inserts are at one place, and a node that was split has room for
+    /// the second. Per level of the inode tree: 1 to store the inode. And 2 in
+    /// case the extent tree gets a new root. After that there must still be
+    /// space for a change of names, without waiting for a commit.
     fn tree_reserve(&self) -> Result<u64, FsError> {
         let h = self.heights()?;
-        let write = 5 * h.extents + h.inodes + 2;
+        let write = 6 * h.extents + h.inodes + 2;
         Ok(write + Change::Names.blocks(h) + Change::Names.leaves(h))
     }
 
