@@ -92,7 +92,7 @@
 //! session is over. Deleting the object of a *running* process by hand lets that
 //! one answer reads for up to `T` beside the next owner of its volumes.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -833,9 +833,9 @@ pub struct NodeLease {
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
     replaced: AtomicBool,
-    volumes: Mutex<Vec<Weak<ObjectVolume>>>,
-    /// How many there were.
-    opened: AtomicU64,
+    /// Those that this process has open, by UUID. One that was taken over again is
+    /// there twice until the older one is gone.
+    volumes: Mutex<HashMap<VolumeId, Vec<Weak<ObjectVolume>>>>,
     stopped: AtomicBool,
     round: Mutex<()>,
     /// When a failed beat was last reported.
@@ -1013,8 +1013,7 @@ impl NodeLease {
                 beats: Mutex::default(),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
-                volumes: Mutex::new(Vec::new()),
-                opened: AtomicU64::new(0),
+                volumes: Mutex::default(),
                 stopped: AtomicBool::new(false),
                 round: Mutex::new(()),
                 noted: Mutex::new(None),
@@ -1527,7 +1526,7 @@ impl NodeLease {
 
     fn fence_all(&self) {
         let volumes = self.volumes.lock().unwrap();
-        for v in volumes.iter().filter_map(Weak::upgrade) {
+        for v in volumes.values().flatten().filter_map(Weak::upgrade) {
             v.mark_fenced();
         }
     }
@@ -1542,7 +1541,8 @@ impl NodeLease {
     ) -> (SessionObject, u64) {
         let volumes = self.volumes.lock().unwrap();
         let held = volumes
-            .iter()
+            .values()
+            .flatten()
             .filter_map(Weak::upgrade)
             .filter(|v| !v.is_fenced());
         let mut volumes: Vec<String> = held.map(|v| v.vol_id().to_string()).collect();
@@ -1631,8 +1631,11 @@ impl NodeLease {
     pub fn add_volume(&self, v: &Arc<ObjectVolume>) {
         v.set_lease(Arc::clone(&self.confirmed));
         // First there, then away here: each beat has it.
-        self.volumes.lock().unwrap().push(Arc::downgrade(v));
-        self.opened.fetch_add(1, Ordering::SeqCst);
+        let uuid = v.last_manifest().uuid;
+        {
+            let mut volumes = self.volumes.lock().unwrap();
+            volumes.entry(uuid).or_default().push(Arc::downgrade(v));
+        }
         {
             let mut list = self.list.lock().unwrap();
             let was_left = list.left.remove(v.vol_id()).is_some();
@@ -1651,10 +1654,10 @@ impl NodeLease {
         if self.is_stopped() || self.is_replaced() {
             return;
         }
-        self.volumes
-            .lock()
-            .unwrap()
-            .retain(|w| w.strong_count() > 0);
+        self.volumes.lock().unwrap().retain(|_, open| {
+            open.retain(|w| w.strong_count() > 0);
+            !open.is_empty()
+        });
         if let Err(e) = self.beat(Say::Live) {
             if !self.is_replaced() && once_a_minute(&mut self.noted.lock().unwrap()) {
                 eprintln!(
@@ -1681,14 +1684,23 @@ impl NodeLease {
     /// the bucket: each that it had open was committed after it stopped serving.
     ///
     /// Not every volume of the log was open. If the log may have changes of one
-    /// that the bucket lacks, this does not say `stopped`, and is no error: others
-    /// wait until the session is silent for long enough, and the next process of
-    /// this node finds its session and its log again.
+    /// that the bucket lacks, or was not read yet, this does not say `stopped`, and is
+    /// no error: others wait until the session is silent for long enough, and the next
+    /// process of this node finds its session and its log again.
     pub fn stop_clean(&self) -> io::Result<()> {
         let _one = self.ends();
         // No volume is open any more, or each has made its last commit.
-        self.judge_records_now();
+        self.judge_last_records();
         let log = self.log.current();
+        let reading = log.is_none() && self.log.why_not().is_none();
+        if reading && self.repeat.is_some() {
+            eprintln!(
+                "node {}: it stops before its log was read, which may have the last changes of \
+                 some volumes. The session stays as it is, so that the next start finds them",
+                self.node
+            );
+            return Ok(());
+        }
         let closed = log.as_ref().map_or(Ok(()), |log| log.close());
         if let Err(e) = &closed {
             eprintln!("node {}: the log was not closed: {e}", self.node);
@@ -1713,7 +1725,7 @@ impl NodeLease {
             );
             return Ok(());
         }
-        self.say_stopped(self.continued || self.repeats_for_good() || nameless)
+        self.say_stopped(self.continued || self.repeats_for_good() || nameless || reading)
     }
 
     fn ends(&self) -> MutexGuard<'_, ()> {

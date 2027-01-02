@@ -20,7 +20,9 @@ use churnfs_object::liveness::{
     Begun, Break, Free, Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
 };
 use churnfs_object::local_log::sim::{Rng, SimDisk};
-use churnfs_object::local_log::{LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId};
+use churnfs_object::local_log::{
+    Disk, DiskFile, LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId,
+};
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, FaultBucket,
@@ -882,7 +884,6 @@ fn a_takeover_arrives_after_the_end() {
         p.lease().stop_clean().unwrap();
         gate.fail(&call);
         gate.open();
-        p.lease().stop_clean().unwrap();
         opens.join().unwrap();
         drop(p);
         gate.deliver(&call);
@@ -1562,6 +1563,297 @@ fn a_new_disk_after_a_clean_stop() {
     p.serve("v");
     assert!(p.lacks("v", &ledger).is_empty());
     assert_eq!(p.sink("v").loss(), None);
+}
+
+/// A disk that gives back no segment until it is told to.
+struct SlowDisk {
+    inner: SimDisk,
+    held: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl SlowDisk {
+    fn let_go(&self) {
+        *self.held.lock().unwrap() = false;
+        self.changed.notify_all();
+    }
+}
+
+impl Disk for SlowDisk {
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn DiskFile>> {
+        if name.starts_with("log-") {
+            let held = self.held.lock().unwrap();
+            drop(self.changed.wait_while(held, |held| *held).unwrap());
+        }
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> std::io::Result<Box<dyn DiskFile>> {
+        self.inner.create(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        self.inner.sync_dir()
+    }
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+    fn beside(&self, job: Box<dyn FnOnce() + Send>) {
+        self.inner.beside(job)
+    }
+}
+
+/// The server is stopped while it still reads its log. Nobody knows what that has, so
+/// the next start must not take another directory for it.
+#[test]
+fn a_stop_while_the_log_is_read() {
+    for reboot in [true, false] {
+        let (store, disk) = (mem(), SimDisk::new(1));
+        volume(&store, "v");
+        let mut ledger = Ledger::new();
+        let mut p = Proc::with(&store, "n", dir_on(&disk), quick());
+        p.serve_marked("v", &mut ledger);
+        p.confirm("v", "f", &mut ledger);
+        drop(p);
+
+        let slow = Arc::new(SlowDisk {
+            inner: disk.clone(),
+            held: Mutex::new(true),
+            changed: Condvar::new(),
+        });
+        let options = LogOptions {
+            size: 64 << 20,
+            may_vanish: false,
+        };
+        let dir = LogDir::on(slow.clone(), &options).unwrap();
+        let dir = if reboot { dir.on_boot("third") } else { dir };
+        let p = Proc::with(&store, "n", Ok(dir), quick());
+        let how = match reboot {
+            true => Begun::AfterWait,
+            false => Begun::Continued,
+        };
+        assert_eq!(p.it().how, how);
+        p.lease().stop_clean().unwrap();
+        let object = session_of(&store, "r", p.lease());
+        assert_eq!(object.state, SessionState::Live);
+        assert!(object.synced.is_some());
+        slow.let_go();
+        drop(p);
+
+        // The disk is not mounted.
+        let mut p = Proc::with(&store, "n", other_dir(&SimDisk::new(2)), quick());
+        assert_eq!(p.it().how, Begun::AfterWait);
+        let said = refused(p.try_open("v"));
+        assert!(said.contains("it is not the log that this node used last"));
+        p.lease().stop_clean().unwrap();
+        drop(p);
+        let mut p = Proc::with(&store, "n", dir_on(&disk), quick());
+        p.serve("v");
+        assert!(p.lacks("v", &ledger).is_empty());
+        assert_eq!(p.sink("v").loss(), None);
+    }
+}
+
+/// A node that stops while it reads a log for the first time has nothing to keep.
+#[test]
+fn a_stop_while_a_new_log_is_read() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    drop(Proc::start(&store, "x", &disk).log());
+    let slow = Arc::new(SlowDisk {
+        inner: disk,
+        held: Mutex::new(true),
+        changed: Condvar::new(),
+    });
+    let dir = LogDir::on(slow.clone(), &LogOptions::default()).unwrap();
+    let p = Proc::with(&store, "n", Ok(dir), quick());
+    p.lease().stop_clean().unwrap();
+    let object = session_of(&store, "r", p.lease());
+    assert!(object.state == SessionState::Stopped && object.unclean);
+    slow.let_go();
+}
+
+/// A node with many volumes is killed, and each has records.
+fn many(store: &Arc<dyn Bucket>, disk: &SimDisk, n: usize, policy: LivenessPolicy) -> Vec<String> {
+    let names: Vec<String> = (0..n).map(|i| format!("a{i:03}")).collect();
+    let mut p = Proc::with(store, "n", dir_on(disk), policy);
+    for vol in &names {
+        volume(store, vol);
+        p.serve_marked(vol, &mut Ledger::new());
+        p.confirm(vol, "f", &mut Ledger::new());
+    }
+    names
+}
+
+const READS: [BucketOp; 4] = [
+    BucketOp::Get,
+    BucketOp::GetRange,
+    BucketOp::Head,
+    BucketOp::List,
+];
+
+/// A pass over the old records of many volumes, whose names nobody knows yet. It asks
+/// for several at a time, whoever opens a volume meanwhile does not wait for that, and
+/// the next pass asks nothing.
+#[test]
+fn a_pass_over_many_volumes() {
+    let (inner, disk) = (mem(), SimDisk::new(1));
+    let names = many(&inner, &disk, 40, steady());
+    let faults = Arc::new(FaultBucket::new(inner));
+    let gate = Gate::new(faults.clone());
+    let store: Arc<dyn Bucket> = gate.clone();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.log();
+    let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
+    // Without a list of the names this thread does nothing.
+    p.lease().judge_records(store.clone()).unwrap();
+    let before = reads();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reads(), before);
+
+    let last = names.last().unwrap().clone();
+    let (waiting, other) = (Arc::new(AtomicU64::new(0)), last.clone());
+    let count = waiting.clone();
+    gate.hold(move |op, key| {
+        let it = op == BucketOp::Get && key.contains("/manifest/") && !key.contains(&other);
+        count.fetch_add(u64::from(it), Ordering::SeqCst);
+        it
+    });
+    let lease = p.lease().clone();
+    let pass = std::thread::spawn(move || lease.judge_records_now());
+    until("eight at a time", || waiting.load(Ordering::SeqCst) >= 8);
+    let (lease, direct) = (p.lease().clone(), store.clone());
+    let vol = last.clone();
+    let opens = std::thread::spawn(move || {
+        let opened = acquire_volume(&direct, "r", &vol, &lease, |_| {});
+        opened.unwrap()
+    });
+    until("opening beside the pass", || opens.is_finished());
+    p.open.insert(last, {
+        let (fs, sink, _) = opens.join().unwrap();
+        (fs, sink)
+    });
+    assert!(!pass.is_finished());
+    gate.open();
+    assert_eq!(pass.join().unwrap(), 40);
+    // A LIST and a GET for each name, and for each volume.
+    let asked = reads() - before;
+    assert!(asked <= 4 * 40 + 20, "{asked} requests");
+    let before = reads();
+    assert_eq!(p.lease().judge_records_now(), 40);
+    assert_eq!(reads(), before);
+}
+
+/// The names come from the table of the cluster: no volume is asked for its own.
+#[test]
+fn a_pass_with_a_table_of_names() {
+    let (inner, disk) = (mem(), SimDisk::new(1));
+    let names = many(&inner, &disk, 10, steady());
+    let ns = NamespaceLog::new(inner.clone(), "r").unwrap();
+    for vol in &names {
+        ns.add(&inner, "r", vol, vol).unwrap();
+    }
+    let faults = Arc::new(FaultBucket::new(inner));
+    let store: Arc<dyn Bucket> = faults.clone();
+    let p = Proc::start(&store, "n", &disk);
+    p.log();
+    p.lease().set_names(ns.table().unwrap());
+    let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
+    let before = reads();
+    assert_eq!(p.lease().judge_records_now(), 10);
+    assert_eq!(reads() - before, 2 * 10);
+}
+
+/// The last pass has no beats beside it, so it ends after a while. What it has not
+/// judged may be needed.
+#[test]
+fn a_stop_does_not_wait_for_all_volumes() {
+    let (inner, disk) = (mem(), SimDisk::new(1));
+    let policy = LivenessPolicy {
+        interval: Duration::from_millis(50),
+        stale_after: Duration::from_secs(3),
+        margin: HOUR,
+    };
+    // More than it can ask for in a second with such a store.
+    many(&inner, &disk, 60, policy.clone());
+    let faults = Arc::new(FaultBucket::new(inner));
+    let store: Arc<dyn Bucket> = faults.clone();
+    let p = Proc::with(&store, "n", dir_on(&disk), policy);
+    p.log();
+    let reads = || faults.calls(BucketOp::Get) + faults.calls(BucketOp::List);
+    faults.set_delay(BucketOp::Get, Duration::from_millis(300));
+    faults.set_delay(BucketOp::List, Duration::from_millis(300));
+    let before = reads();
+    p.lease().stop_clean().unwrap();
+    // Two rounds of 16 names.
+    assert!(reads() - before <= 2 * 2 * 16, "{}", reads() - before);
+    let object = session_of(&store, "r", p.lease());
+    assert_eq!(
+        (object.state, object.volumes.len()),
+        (SessionState::Live, 60)
+    );
+}
+
+/// Who holds the log is asked for when the store is away, so the answer comes from
+/// memory.
+#[test]
+fn who_holds_the_log_while_the_store_is_away() {
+    let (beats, disk) = (mem(), SimDisk::new(1));
+    let options = LogOptions {
+        size: 16 << 20,
+        may_vanish: false,
+    };
+    let dir = || LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
+    let (v, w) = (volume(&beats, "v"), volume(&beats, "w"));
+    let (mut ledger, mut other) = (Ledger::new(), Ledger::new());
+    let mut p = Proc::with(&beats, "n", dir(), steady());
+    p.serve_marked("v", &mut ledger);
+    p.serve_marked("w", &mut other);
+    p.confirm("v", "f", &mut ledger);
+    p.confirm("w", "f", &mut other);
+    drop(p);
+    let faults = Arc::new(FaultBucket::new(beats.clone()));
+    let mut p = Proc::with(&beats, "n", dir(), steady());
+    p.store = faults.clone();
+    p.lease().judge_records(faults.clone()).unwrap();
+    p.try_open("v").unwrap();
+    p.attach("v");
+    assert!(p.lease().holders().is_empty());
+    let log = p.log();
+    let is_half_full = || log.status().needed * 2 > log.status().most;
+    for i in 0.. {
+        if is_half_full() {
+            break;
+        }
+        p.create("v", &format!("big{i}"), &vec![7; 200 << 10]);
+        let (m, seq) = (p.sink("v").last_manifest(), p.open["v"].0.last_seq());
+        until("frame", || {
+            log.want(m.uuid, m.epoch, seq.unwrap()).is_some()
+        });
+    }
+    faults.set_down(true);
+    let reads = || READS.iter().map(|op| faults.calls(*op)).sum::<u64>();
+    let before = reads();
+    let mut want = [(v, "v".to_string()), (w, hex(&w))];
+    want.sort_unstable();
+    for _ in 0..3 {
+        assert_eq!(p.lease().holders(), want.clone().map(|(_, name)| name));
+    }
+    assert_eq!(reads(), before);
+    // Once somebody has looked for the name it is known.
+    faults.set_down(false);
+    p.lease().judge_records_now();
+    want.iter_mut()
+        .filter(|(id, _)| *id == w)
+        .for_each(|(_, name)| *name = "w".into());
+    faults.set_down(true);
+    assert_eq!(p.lease().holders(), want.map(|(_, name)| name));
 }
 
 /// An operator takes a volume by force, on the node that has its log: nothing is

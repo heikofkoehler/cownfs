@@ -3,14 +3,14 @@
 //! must not open, and records that nobody will replay. See
 //! `docs/local-log-design.md`, sections 3 to 5.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{FsError, Record};
 
-use super::{hex_id, io_err, no_longer, Failed, Free, NodeLease, Waiter, Want};
+use super::{hex_id, io_err, is_temporary, no_longer, Failed, Free, NodeLease, Waiter, Want};
 use crate::gc::now_secs;
 use crate::keys::VolumeKeys;
 use crate::local_log::{Found, LocalLog, VolumeId};
@@ -75,7 +75,6 @@ pub(super) struct OldRecords {
     bucket: Mutex<Option<Arc<dyn Bucket>>>,
     /// The newest junction table, read after the log was locked.
     table: Mutex<Option<Arc<NsTable>>>,
-    /// The name of each volume that was looked up, and since when one is unknown.
     names: Mutex<Names>,
     /// Somebody wants the next pass now.
     now: Mutex<bool>,
@@ -84,11 +83,43 @@ pub(super) struct OldRecords {
     unknown: AtomicUsize,
 }
 
+/// What is known of volumes that no junction table has, and of old records.
 #[derive(Default)]
 struct Names {
-    /// By name. None: there is no such volume.
+    /// What the bucket said of each name. None: there is no such volume.
     uuids: HashMap<String, Option<VolumeId>>,
+    /// The same the other way round.
+    names: HashMap<VolumeId, String>,
+    /// Nobody has found a name for these.
     unknown: HashMap<VolumeId, Instant>,
+    /// The newest manifest names our session and needs the records. So only this process
+    /// can change that, with a commit that drops them: nobody asks again.
+    needed: HashSet<VolumeId>,
+}
+
+/// How many names are looked up at the same time.
+const NAMES_AT_ONCE: usize = 16;
+
+/// The longest time for the last pass, at the stop. By then there are no beats, so it
+/// is also never longer than a third of the time after which others may break the
+/// session.
+const LAST_PASS: Duration = Duration::from_secs(5);
+
+/// One pass over the records from before the start.
+struct Pass {
+    now: u64,
+    /// Since the start, more than it was.
+    passed: Duration,
+    /// Where the manifests are read.
+    bucket: Arc<dyn Bucket>,
+    /// No request begins after that. What is not judged by then counts as needed.
+    end: Option<Instant>,
+}
+
+impl Pass {
+    fn is_over(&self) -> bool {
+        self.end.is_some_and(|end| Instant::now() >= end)
+    }
 }
 
 /// An operator looks at the first few.
@@ -333,6 +364,9 @@ impl NodeLease {
     /// once a minute, and whenever [`Self::judge_records_soon`] says so. In a thread
     /// that ends when there is nothing of that left. `bucket` is the one with the
     /// volumes.
+    ///
+    /// In a cluster it begins with the first junction table ([`Self::set_names`]).
+    /// Without that each volume of [`Self::left`] would be asked for its UUID.
     pub fn judge_records(self: &Arc<Self>, bucket: Arc<dyn Bucket>) -> std::io::Result<()> {
         *self.old.bucket.lock().unwrap() = Some(bucket);
         if self.log.why_not().is_some() {
@@ -340,14 +374,19 @@ impl NodeLease {
         }
         let (weak, log) = (Arc::downgrade(self), Arc::clone(&self.log));
         let judge = move || {
-            if log.wait_recovered().is_err() {
+            let Ok(log) = log.wait_recovered() else {
                 return;
-            }
+            };
             while let Some(me) = weak.upgrade().filter(|me| !me.is_stopped()) {
-                if me.judge_records_now() == 0 {
+                let old = Arc::clone(&me.old);
+                let has_names = me.only.is_some() || old.table.lock().unwrap().is_some();
+                let is_done = match has_names {
+                    true => me.judge_records_now() == 0,
+                    false => log.old_records().is_empty(),
+                };
+                if is_done {
                     return;
                 }
-                let old = Arc::clone(&me.old);
                 drop(me);
                 // A short wait, so that the end of the lease is noticed.
                 let end = Instant::now() + JUDGE_AGAIN;
@@ -375,7 +414,10 @@ impl NodeLease {
     /// The newest junction table of the cluster, which has the names of volumes. The
     /// log knows only their UUIDs.
     pub fn set_names(&self, table: Arc<NsTable>) {
-        *self.old.table.lock().unwrap() = Some(table);
+        let before = self.old.table.lock().unwrap().replace(table);
+        if before.is_none() {
+            self.judge_records_soon();
+        }
     }
 
     /// One pass over the records from before this start. Returns how many volumes
@@ -387,11 +429,34 @@ impl NodeLease {
     /// For tests: as if it were `now`, and `passed` more had passed since the start.
     #[doc(hidden)]
     pub fn judge_records_at(&self, now: u64, passed: Duration) -> usize {
+        let bucket = self.old.bucket.lock().unwrap().clone();
+        self.judge_all(&Pass {
+            now,
+            passed,
+            bucket: bucket.unwrap_or_else(|| Arc::clone(&self.bucket)),
+            end: None,
+        })
+    }
+
+    /// The last pass, when the process stops. It reads through the bucket of the beats:
+    /// with a store that does not answer, no request there takes long.
+    pub(super) fn judge_last_records(&self) {
+        let most = LAST_PASS.min(self.policy.stale_after / 3);
+        self.judge_all(&Pass {
+            now: now_secs(),
+            passed: Duration::ZERO,
+            bucket: Arc::clone(&self.bucket),
+            end: Some(Instant::now() + most),
+        });
+    }
+
+    fn judge_all(&self, pass: &Pass) -> usize {
         let Some(log) = self.log.current() else {
             return 0;
         };
         let found = log.old_records();
-        let mut open = Open::new(self);
+        // Before any volume is locked, since whoever opens one waits for its lock.
+        let all_named = self.find_names(&found, pass);
         let (mut left, mut unknown) = (0, 0);
         for records in found.chunk_by(|a, b| a.volume == b.volume) {
             let volume = records[0].volume;
@@ -400,7 +465,7 @@ impl NodeLease {
                 left += 1;
                 continue;
             };
-            if let Some(needs) = open.needs_old_records(volume) {
+            if let Some(needs) = self.open_needs_old_records(&volume) {
                 match needs {
                     true => left += 1,
                     // Nothing is missing: a commit has them, or the takeover has
@@ -409,7 +474,7 @@ impl NodeLease {
                 }
                 continue;
             }
-            match self.judge(&log, volume, records, now, passed) {
+            match self.judge(&log, volume, records, pass, all_named) {
                 Judged::Needed => left += 1,
                 Judged::Unknown => (left, unknown) = (left + 1, unknown + 1),
                 Judged::Over(vol) => self.release(&log, &vol, records),
@@ -419,32 +484,59 @@ impl NodeLease {
         left
     }
 
+    /// None: this process does not have it open. Ask under its lock, without which
+    /// nobody opens it.
+    fn open_needs_old_records(&self, volume: &VolumeId) -> Option<bool> {
+        let open = self.open_as(volume);
+        (!open.is_empty()).then(|| open.iter().any(|v| v.needs_old_records()))
+    }
+
+    fn open_as(&self, volume: &VolumeId) -> Vec<Arc<ObjectVolume>> {
+        let volumes = self.volumes.lock().unwrap();
+        let open = volumes.get(volume).into_iter().flatten();
+        let open = open.filter_map(|v| v.upgrade());
+        open.filter(|v| !v.is_fenced()).collect()
+    }
+
     /// Judge the records of a volume that is not open here.
     fn judge(
         &self,
         log: &LocalLog,
         volume: VolumeId,
         records: &[Found],
-        now: u64,
-        passed: Duration,
+        pass: &Pass,
+        all_named: bool,
     ) -> Judged {
-        let name = match self.name_of(&volume) {
-            Ok(Some(name)) => {
-                self.old.names.lock().unwrap().unknown.remove(&volume);
-                name
-            }
-            Ok(None) => return self.judge_unknown(log, volume, records, now, passed),
-            Err(_) => return Judged::Needed,
+        if self.old.names.lock().unwrap().needed.contains(&volume) {
+            return Judged::Needed;
+        }
+        let Some(name) = self.name_of(&volume) else {
+            return match all_named {
+                true => self.judge_unknown(log, volume, records, pass),
+                false => Judged::Needed,
+            };
         };
-        match self.newest(&name) {
+        self.old.names.lock().unwrap().unknown.remove(&volume);
+        if pass.is_over() {
+            return Judged::Needed;
+        }
+        match self.newest(&pass.bucket, &name) {
             Ok(Some(m)) if m.uuid == volume => match may_need(&m, |id| Holds::of(log, id)) {
-                true => Judged::Needed,
+                true => {
+                    if self.is_ours(&m) {
+                        self.old.names.lock().unwrap().needed.insert(volume);
+                    }
+                    Judged::Needed
+                }
                 false => Judged::Over(format!("volume {name}")),
             },
             // It was deleted, and perhaps made again.
             Ok(_) => {
-                self.old.names.lock().unwrap().uuids.remove(&name);
-                self.judge_unknown(log, volume, records, now, passed)
+                let mut names = self.old.names.lock().unwrap();
+                names.names.remove(&volume);
+                names.uuids.remove(&name);
+                drop(names);
+                self.judge_unknown(log, volume, records, pass)
             }
             // Asked again with the next pass.
             Err(_) => Judged::Needed,
@@ -458,8 +550,7 @@ impl NodeLease {
         log: &LocalLog,
         volume: VolumeId,
         records: &[Found],
-        now: u64,
-        passed: Duration,
+        pass: &Pass,
     ) -> Judged {
         let since = {
             let mut names = self.old.names.lock().unwrap();
@@ -480,9 +571,9 @@ impl NodeLease {
             })
         };
         let is_listed = self.old.table.lock().unwrap().is_some();
-        let long_ago = |time: u64| time.saturating_add(UNKNOWN_AGE_SECS) < now;
+        let long_ago = |time: u64| time.saturating_add(UNKNOWN_AGE_SECS) < pass.now;
         let over = is_listed
-            && since.elapsed() + passed >= UNKNOWN_FOR
+            && since.elapsed() + pass.passed >= UNKNOWN_FOR
             && time_of_last(log, records).is_some_and(long_ago);
         // Without the table it may be a volume that is only not known yet.
         let given_up = (is_listed || self.only.is_some()) && self.accept.has_uuid(&volume);
@@ -519,43 +610,75 @@ impl NodeLease {
         (self.old.names.lock().unwrap().unknown).contains_key(volume)
     }
 
-    fn newest(&self, vol: &str) -> std::io::Result<Option<Manifest>> {
-        let bucket = self.old.bucket.lock().unwrap().clone();
-        let bucket = bucket.unwrap_or_else(|| Arc::clone(&self.bucket));
-        ManifestLog::in_bucket(bucket, &VolumeKeys::new(&self.root, vol)?).head(0)
+    fn newest(&self, bucket: &Arc<dyn Bucket>, vol: &str) -> std::io::Result<Option<Manifest>> {
+        ManifestLog::in_bucket(Arc::clone(bucket), &VolumeKeys::new(&self.root, vol)?).head(0)
     }
 
-    /// The name of a volume in the bucket: from the junction table, or from the
-    /// list of those that the process before had. An error if that cannot be said
-    /// now.
-    fn name_of(&self, volume: &VolumeId) -> std::io::Result<Option<String>> {
+    /// The name of a volume, as far as it is known here. Sends no request.
+    fn name_of(&self, volume: &VolumeId) -> Option<String> {
+        if let Some(v) = self.open_as(volume).first() {
+            return Some(v.vol_id().to_string());
+        }
         let table = self.old.table.lock().unwrap().clone();
-        let junction = table.as_ref().and_then(|t| t.by_uuid(volume));
-        if let Some(j) = junction {
-            return Ok(Some(j.volume.clone()));
+        if let Some(j) = table.as_ref().and_then(|t| t.by_uuid(volume)) {
+            return Some(j.volume.clone());
         }
+        self.old.names.lock().unwrap().names.get(volume).cloned()
+    }
+
+    /// If a volume of `found` has no name: ask the bucket for the UUIDs of those that
+    /// the process before had and that no junction table has, each once. False: that
+    /// was not possible for all of them, so nobody can say that a name is missing.
+    fn find_names(&self, found: &[Found], pass: &Pass) -> bool {
+        if found.iter().all(|f| self.name_of(&f.volume).is_some()) {
+            return true;
+        }
+        let table = self.old.table.lock().unwrap().clone();
         let listed = |vol: &String| table.as_ref().is_some_and(|t| t.by_volume(vol).is_some());
-        let only = self.only.iter().cloned();
-        for vol in only.chain(self.left()).filter(|v| !listed(v)) {
-            let known = self.old.names.lock().unwrap().uuids.get(&vol).copied();
-            let uuid = match known {
-                Some(uuid) => uuid,
-                None => {
-                    let uuid = self.newest(&vol)?.map(|m| m.uuid);
-                    let mut names = self.old.names.lock().unwrap();
-                    names.uuids.insert(vol.clone(), uuid);
-                    uuid
-                }
-            };
-            if uuid.as_ref() == Some(volume) {
-                return Ok(Some(vol));
-            }
+        let mut ask: Vec<String> = self.only.iter().cloned().chain(self.left()).collect();
+        ask.retain(|vol| !listed(vol));
+        {
+            let names = self.old.names.lock().unwrap();
+            ask.retain(|vol| !names.uuids.contains_key(vol));
         }
-        Ok(None)
+        let (next, all, goes_on) = (
+            AtomicUsize::new(0),
+            AtomicBool::new(true),
+            AtomicBool::new(true),
+        );
+        let look = || {
+            while let Some(vol) = ask.get(next.fetch_add(1, SeqCst)) {
+                if pass.is_over() || !goes_on.load(SeqCst) {
+                    return all.store(false, SeqCst);
+                }
+                match self.newest(&pass.bucket, vol) {
+                    Ok(m) => {
+                        let uuid = m.map(|m| m.uuid);
+                        let mut names = self.old.names.lock().unwrap();
+                        names.uuids.insert(vol.clone(), uuid);
+                        uuid.map(|uuid| names.names.insert(uuid, vol.clone()));
+                    }
+                    Err(e) => {
+                        all.store(false, SeqCst);
+                        // One that cannot be read says nothing about the others.
+                        goes_on.fetch_and(!is_temporary(&e), SeqCst);
+                    }
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..ask.len().min(NAMES_AT_ONCE) {
+                // Without more threads it takes longer.
+                let _ = std::thread::Builder::new().spawn_scoped(s, look);
+            }
+            look();
+        });
+        all.into_inner()
     }
 
     /// If more than half of the log is in use: the first volumes among those that keep
-    /// its oldest segment, by name.
+    /// its oldest segment, by name. Sends no request: this is asked for when the store
+    /// is slow or away.
     pub fn holders(&self) -> Vec<String> {
         let Some(log) = self.log.current() else {
             return Vec::new();
@@ -577,9 +700,9 @@ impl NodeLease {
         (self.log.why_not()).or_else(|| log.and_then(|log| log.status().not_used))
     }
 
-    /// For an operator: each volume of `held` by its name, if it has one.
+    /// For an operator: each volume of `held` by its name, if that is known here.
     pub(super) fn named(&self, held: &[(VolumeId, u64)]) -> Vec<String> {
-        let name = |v| self.name_of(v).ok().flatten().unwrap_or_else(|| hex_id(v));
+        let name = |v| self.name_of(v).unwrap_or_else(|| hex_id(v));
         held.iter().map(|(v, _)| name(v)).collect()
     }
 }
@@ -603,48 +726,4 @@ fn time_of_last(log: &LocalLog, records: &[Found]) -> Option<u64> {
     let read = log.read(f.volume, f.log, f.epoch, f.last_seq, &mut each);
     read.ok()?;
     time
-}
-
-/// The volumes that this process has open.
-struct Open<'a> {
-    lease: &'a NodeLease,
-    volumes: HashMap<VolumeId, Vec<Arc<ObjectVolume>>>,
-    /// [`NodeLease::opened`] when they were counted.
-    opened: u64,
-}
-
-impl<'a> Open<'a> {
-    fn new(lease: &'a NodeLease) -> Self {
-        let mut open = Open {
-            lease,
-            volumes: HashMap::new(),
-            opened: 0,
-        };
-        open.count();
-        open
-    }
-
-    fn count(&mut self) {
-        self.opened = self.lease.opened.load(SeqCst);
-        self.volumes.clear();
-        let volumes: Vec<Arc<ObjectVolume>> = {
-            let volumes = self.lease.volumes.lock().unwrap();
-            volumes.iter().filter_map(|v| v.upgrade()).collect()
-        };
-        for v in volumes.into_iter().filter(|v| !v.is_fenced()) {
-            let uuid = v.last_manifest().uuid;
-            self.volumes.entry(uuid).or_default().push(v);
-        }
-    }
-
-    /// None: it is not open. Ask under its lock, without which nobody opens it.
-    fn needs_old_records(&mut self, volume: VolumeId) -> Option<bool> {
-        if self.opened != self.lease.opened.load(SeqCst) {
-            self.count();
-        }
-        let open = self.volumes.get(&volume)?;
-        let mut open = open.iter().filter(|v| !v.is_fenced()).peekable();
-        open.peek()?;
-        Some(open.any(|v| v.needs_old_records()))
-    }
 }
