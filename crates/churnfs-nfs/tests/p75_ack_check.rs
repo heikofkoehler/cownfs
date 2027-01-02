@@ -32,13 +32,14 @@ use churnfs_core::engine::FaultPoint;
 use churnfs_nfs::cluster::placeholder_fs;
 use churnfs_nfs::local_log::{Durability, Limits, LocalReplies};
 use churnfs_nfs::nfs4::{
-    FATTR4_SIZE, FILE_SYNC4, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
+    FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4,
+    UNSTABLE4,
 };
 use churnfs_nfs::server::Shared;
 use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
 use churnfs_object::{Bucket, BucketOp, Fault, FaultBucket, NodeLog};
-use common::{establish_client, NfsClient, Ops, Reply, TestServer};
+use common::{NfsClient, Ops, Reply, TestServer};
 
 /// Changes per client and owner.
 const OPS: u64 = 25;
@@ -124,7 +125,11 @@ fn start(
             let life = Arc::clone(&life);
             std::thread::spawn(move || {
                 let who = format!("client {w}");
-                life.ctx.guard(n, &who, || Client::new(&life, w).run());
+                life.ctx.guard(n, &who, || {
+                    if let Some(mut client) = Client::new(&life, w) {
+                        client.run();
+                    }
+                });
                 life.left.fetch_sub(1, SeqCst);
             })
         })
@@ -267,31 +272,62 @@ struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    fn new(life: &'a Life, w: usize) -> Self {
-        let mut nfs = NfsClient::connect(&life.addr);
-        let id = establish_client(&mut nfs, format!("client {w}").as_bytes());
-        Client {
+    /// None if the next owner has the volume before this client has begun: on a busy
+    /// machine its thread may start that late.
+    fn new(life: &'a Life, w: usize) -> Option<Self> {
+        let mut client = Client {
             life,
             rng: Rng::new(life.ctx.seed, life.n, 1 + w as u64),
             dir: life.n as usize % 2 * WORKERS + w,
             who: format!("client {w}"),
-            nfs,
-            id,
+            nfs: NfsClient::connect(&life.addr),
+            id: 0,
             inos: HashMap::new(),
+        };
+        match client.begin() {
+            Ok(()) => Some(client),
+            Err(NFS4ERR_DELAY) if life.replaced.load(SeqCst) => {
+                life.ctx.event(life.n, &client.who, "too late to begin");
+                None
+            }
+            Err(status) => panic!("cannot begin: status {status}"),
         }
     }
 
-    fn run(&mut self) {
+    /// Make this client known, and find the files of its directory.
+    fn begin(&mut self) -> Result<(), u32> {
+        let mut ops = Ops::new();
+        ops.setclientid(&[0xA1; 8], self.who.as_bytes());
+        let confirm = match self.nfs.call(b"setclientid", ops) {
+            (NFS4_OK, replies) => match replies[0] {
+                Reply::NewClient { id, confirm } => {
+                    self.id = id;
+                    confirm
+                }
+                ref r => panic!("setclientid: {r:?}"),
+            },
+            (status, _) => return Err(status),
+        };
+        let mut ops = Ops::new();
+        ops.confirm(self.id, &confirm);
+        match self.nfs.call(b"confirm", ops).0 {
+            NFS4_OK => {}
+            status => return Err(status),
+        }
         let dir = self.life.world.dirs[self.dir];
         let names: Vec<String> = {
             let track = self.life.world.track(self.dir);
             track.last().keys().cloned().collect()
         };
         for name in names {
-            let found = self.nfs.lookup_fh(&self.life.uuid, dir, name.as_bytes());
-            let ino = found.expect("a file of the last owner").inode;
-            self.inos.insert(name, ino);
+            let found = self.nfs.lookup_fh(&self.life.uuid, dir, name.as_bytes())?;
+            self.inos.insert(name, found.inode);
         }
+        Ok(())
+    }
+
+    fn run(&mut self) {
+        let dir = self.life.world.dirs[self.dir];
         for _ in 0..OPS {
             if self.life.ctx.failed() || !self.change() {
                 return;
