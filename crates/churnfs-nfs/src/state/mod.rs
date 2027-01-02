@@ -22,8 +22,9 @@
 //! 2. the bucket of a client
 //! 3. the part of `opens` or of `locks` with a file
 //! 4. the part of either with a state ID
-//! 5. `adopted`
+//! 5. `adopted`, or the table of grace periods
 //! 6. the state log
+//! 7. the lease of a client
 //!
 //! Nobody holds two of the same line.
 //! A change goes to the state log before its locks are released, so the log
@@ -33,11 +34,11 @@
 use crate::nfs4::{
     base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_BAD_STATEID,
     NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL,
-    NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_OPENMODE, NFS4ERR_RESOURCE,
+    NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_OPENMODE, NFS4ERR_RECLAIM_BAD, NFS4ERR_RESOURCE,
     NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID, NFS4ERR_STALE_STATEID, READ_LT, WRITE_LT,
 };
 use crate::slot::FileKey;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -45,19 +46,23 @@ use std::time::{Duration, Instant};
 use churnfs_core::health::StoreHealth;
 
 mod clients;
+mod grace;
 mod locks;
 mod log;
 mod opens;
 mod steps;
 mod table;
 
-use clients::{Bucket, Held, Names, NUM_BUCKETS};
+use clients::{Bucket, Held, Lease, Names, NUM_BUCKETS};
+use grace::{Asks, Graces};
 use locks::Locks;
 use log::StateLog;
 use opens::Opens;
 use steps::Last;
+use table::Other;
 
-pub use clients::ClientRecord;
+pub use clients::{ClientRecord, InUse};
+pub use grace::Ended;
 pub use locks::{LockArgs, LockRecord, Locker};
 pub use log::{StateLogRecord, STATE_VERSION};
 pub use opens::{Claim, Modes, OpenArgs, OpenRecord, Opened, Reserved};
@@ -108,13 +113,35 @@ impl Counter {
 }
 
 /// The generations of IDs that other processes issued and that came here with
-/// their state, by a log or a move.
+/// their state.
 #[derive(Default)]
 struct Adopted {
-    /// High halves of client IDs.
+    /// High halves of client IDs, by a log: with it came all that the other
+    /// process had.
     clients: HashSet<u32>,
-    /// The first 8 bytes of state IDs.
+    /// The first 8 bytes of state IDs, by a log.
     states: HashSet<u64>,
+    /// The same by a move, which brings what one volume has: in the others the
+    /// IDs of that process are not known. Of each volume the newest last, at
+    /// most [`MAX_MOVED`]. No client IDs: a client has state in other volumes
+    /// of that process, which it may have to reclaim.
+    moved: HashMap<[u8; 16], Vec<u64>>,
+}
+
+/// Of so many processes that had a volume before, the state IDs are told from
+/// those of a stranger.
+const MAX_MOVED: usize = 16;
+
+/// The state of one volume, as it moves.
+#[derive(Debug, Clone, Default)]
+pub struct VolumeState {
+    /// Its grace period was not over: clients may still have something to
+    /// reclaim, and the next owner runs one.
+    pub grace_due: bool,
+    /// Whose state IDs are known in it, see [`Adopted::moved`].
+    pub generations: Vec<u64>,
+    /// The clients first.
+    pub records: Vec<StateLogRecord>,
 }
 
 pub struct StateManager {
@@ -125,12 +152,8 @@ pub struct StateManager {
     locks: Locks,
     /// Confirmed and pending clients by name.
     names: Mutex<Names>,
-    /// Post-restart grace period (RFC 7530 §8.4). While `Some(deadline)` is
-    /// in the future, the server accepts reclaim (CLAIM_PREVIOUS / reclaim
-    /// locks) and rejects new state establishment with NFS4ERR_GRACE.
-    /// Entered at server startup; `None` once expired or never entered.
-    /// Only ever locked alone (never nested inside bucket/names locks).
-    grace_until: Mutex<Option<Instant>>,
+    /// The volumes in their grace period (RFC 7530 §8.4).
+    graces: Graces,
     /// Names this server in the state IDs it issues, see
     /// docs/v40-state-partitioning.md §4.2. Never 0.
     server_id: AtomicU32,
@@ -188,6 +211,12 @@ pub(crate) fn random_id() -> u32 {
     (random() as u32).max(1)
 }
 
+/// One of the special state IDs (RFC 7530 §9.1.4.3), which name no open and no
+/// lock.
+fn is_special(stateid: &StateId) -> bool {
+    stateid.other == [0; 12] || stateid.other == [0xff; 12]
+}
+
 impl StateManager {
     pub fn new() -> Self {
         Self::with_server_id(0)
@@ -205,7 +234,7 @@ impl StateManager {
             opens: Opens::new(),
             locks: Locks::new(),
             names: Mutex::default(),
-            grace_until: Mutex::new(None),
+            graces: Graces::default(),
             server_id: AtomicU32::new(match server_id {
                 0 => random_id(),
                 id => id,
@@ -221,31 +250,6 @@ impl StateManager {
         }
     }
 
-    /// Enter the post-restart grace period (RFC 7530 §8.4): until the lease
-    /// duration elapses, reclaim is accepted and new state establishment
-    /// fails with NFS4ERR_GRACE. Called once at server startup.
-    pub fn enter_grace_period(&self) {
-        self.enter_grace_period_for(self.lease());
-    }
-
-    /// Enter a grace period of custom length (for tests).
-    pub fn enter_grace_period_for(&self, d: Duration) {
-        *self.grace_until.lock().unwrap() = Some(Instant::now() + d);
-    }
-
-    /// Leave the grace period immediately (for tests).
-    pub fn exit_grace_period(&self) {
-        *self.grace_until.lock().unwrap() = None;
-    }
-
-    /// True while the server is in its post-restart grace period.
-    pub fn in_grace(&self) -> bool {
-        match *self.grace_until.lock().unwrap() {
-            Some(t) => t > Instant::now(),
-            None => false,
-        }
-    }
-
     /// Apply a tailed log record (standby side). Replicates the primary's
     /// mutation without re-validating: the primary already checked.
     /// Idempotent for the record types we generate. What a client opened or
@@ -253,6 +257,11 @@ impl StateManager {
     /// would ever remove its state.
     pub fn apply_record(&self, record: &StateLogRecord) {
         self.adopt(record);
+        self.apply(record, false);
+    }
+
+    /// `moved`: it came with a volume, and not with all that a process had.
+    fn apply(&self, record: &StateLogRecord, moved: bool) {
         match record {
             StateLogRecord::ClientConfirmed {
                 clientid,
@@ -260,12 +269,19 @@ impl StateManager {
                 name,
             } => {
                 let mut names = self.names.lock().unwrap();
+                // Another ID of this client, which it got here or elsewhere.
+                let other = || {
+                    let here = names.same_start(verifier, false);
+                    here.or_else(|| names.same_start(verifier, true))
+                };
+                let other = moved.then(other).flatten();
+                let lease = other.and_then(|id| self.lease_of(id));
+                let lease = lease.unwrap_or_else(|| Lease::new(self.lease()));
                 let mut b = self.bucket(*clientid);
-                let lease_expiry = Instant::now() + self.lease();
                 // Known already: an ID names one start of a client, so there is
                 // nothing else to change.
-                if let Some(c) = b.clients.get_mut(clientid) {
-                    c.lease_expiry = lease_expiry;
+                if let Some(c) = b.clients.get(clientid) {
+                    c.lease.renew(self.lease());
                     return;
                 }
                 let client = ClientRecord {
@@ -273,10 +289,12 @@ impl StateManager {
                     name: name.clone(),
                     confirm: None,
                     principal: None,
-                    lease_expiry,
+                    lease,
                     held: Held::default(),
                 };
+                client.lease.renew(self.lease());
                 b.clients.insert(*clientid, client);
+                names.add_start(verifier, moved, *clientid);
                 // One that registered here under this name stays the first.
                 let known = names.by_name.entry(name.clone()).or_default();
                 known.clients.push(*clientid);
@@ -408,20 +426,26 @@ impl StateManager {
 
     /// The error for a state ID that names nothing of the kind that was asked
     /// for. Stale and expired differ as in [`Self::missing_client`].
-    pub fn missing_state(&self, stateid: &StateId) -> u32 {
-        // The special state IDs (RFC 7530 §9.1.4.3) name no open and no lock.
-        if stateid.other == [0; 12] || stateid.other == [0xff; 12] {
+    /// `volume`: where the client uses it, if that is known.
+    pub fn missing_state(&self, volume: Option<&[u8; 16]>, stateid: &StateId) -> u32 {
+        if is_special(stateid) {
             return NFS4ERR_BAD_STATEID;
         }
         let generation = Self::stateid_generation(stateid);
-        if self.owns_stateid(stateid) || self.adopted.lock().unwrap().states.contains(&generation) {
+        let came = || {
+            let adopted = self.adopted.lock().unwrap();
+            let moved = volume.and_then(|volume| adopted.moved.get(volume));
+            adopted.states.contains(&generation)
+                || moved.is_some_and(|moved| moved.contains(&generation))
+        };
+        if self.owns_stateid(stateid) || came() {
             NFS4ERR_EXPIRED
         } else {
             NFS4ERR_STALE_STATEID
         }
     }
 
-    fn lease(&self) -> Duration {
+    pub(crate) fn lease(&self) -> Duration {
         Duration::from_millis(self.lease_duration.load(Ordering::Relaxed))
     }
 
@@ -466,7 +490,7 @@ impl StateManager {
                     verifier: c.verifier,
                     name: c.name.clone(),
                 });
-                self.export_opens(&c.held, &mut rest);
+                self.export_opens(&c.held, &c.held.opens, &mut rest);
                 for (_, other) in &c.held.locks {
                     let ranges = self.lock_records(&c.held, *other);
                     rest.extend(ranges.into_iter().map(StateLogRecord::Lock));
@@ -477,9 +501,15 @@ impl StateManager {
         clients
     }
 
-    fn export_opens(&self, held: &Held, out: &mut Vec<StateLogRecord>) {
+    /// `opens`: with the number of the owner, as in `held`.
+    fn export_opens<'a>(
+        &self,
+        held: &Held,
+        opens: impl IntoIterator<Item = &'a (u32, Other)>,
+        out: &mut Vec<StateLogRecord>,
+    ) {
         let mut downgraded = Vec::new();
-        for (no, other) in &held.opens {
+        for (no, other) in opens {
             out.extend(self.export_open(held, other));
             // So that the next server knows a repetition of this step.
             let owner = held.owner(*no);
@@ -508,6 +538,92 @@ impl StateManager {
             self.apply_record(r);
         }
         records.len()
+    }
+
+    /// What a volume takes along in a planned move: the clients that have
+    /// something open or locked in it, and that. Looks at nothing else. Asked
+    /// once no request reaches the volume any more. `grace_due`: whether its
+    /// grace period was not over.
+    pub fn export_volume(&self, volume: &[u8; 16], grace_due: bool) -> VolumeState {
+        // By client: opens and locks, with the number of their owner.
+        let mut held: BTreeMap<u64, [Vec<(u32, Other)>; 2]> = BTreeMap::new();
+        for (client, no, other) in self.opens.held_in(volume) {
+            held.entry(client).or_default()[0].push((no, other));
+        }
+        for (client, no, other) in self.locks.held_in(volume) {
+            held.entry(client).or_default()[1].push((no, other));
+        }
+        let (mut records, mut rest) = (Vec::new(), Vec::new());
+        for (clientid, [mut opens, mut locks]) in held {
+            let b = self.bucket(clientid);
+            let Some(c) = b.clients.get(&clientid) else {
+                continue;
+            };
+            opens.retain(|open| c.held.opens.contains(open));
+            locks.retain(|lock| c.held.locks.contains(lock));
+            let before = rest.len();
+            self.export_opens(&c.held, &opens, &mut rest);
+            for (_, other) in locks {
+                let ranges = self.lock_records(&c.held, other);
+                rest.extend(ranges.into_iter().map(StateLogRecord::Lock));
+            }
+            if rest.len() > before {
+                records.push(StateLogRecord::ClientConfirmed {
+                    clientid,
+                    verifier: c.verifier,
+                    name: c.name.clone(),
+                });
+            }
+        }
+        records.extend(rest);
+        let own = (self.server_id() as u64) << 32 | self.boot_gen as u64;
+        let adopted = self.adopted.lock().unwrap();
+        let mut generations = adopted.moved.get(volume).cloned().unwrap_or_default();
+        generations.retain(|generation| *generation != own);
+        generations.push(own);
+        generations.drain(..generations.len().saturating_sub(MAX_MOVED));
+        VolumeState {
+            grace_due,
+            generations,
+            records,
+        }
+    }
+
+    /// Takes over the state of a volume that moved here, in place of what there
+    /// is of it. See [`Self::import_records`] for the IDs. Returns how many
+    /// records there were.
+    pub fn import_volume(&self, volume: &[u8; 16], state: &VolumeState) -> usize {
+        self.drop_volume(volume);
+        for record in &state.records {
+            self.apply(record, true);
+        }
+        let generations = state.generations.clone();
+        self.adopted
+            .lock()
+            .unwrap()
+            .moved
+            .insert(*volume, generations);
+        state.records.len()
+    }
+
+    /// The volume is not served here any more: its opens, its locks and its
+    /// grace period go, which is not taken for a complete one. The clients stay
+    /// with what they have elsewhere. Returns how many opens and locks there
+    /// were.
+    pub fn drop_volume(&self, volume: &[u8; 16]) -> usize {
+        let mut dropped = 0;
+        for (client, _, other) in self.opens.held_in(volume) {
+            self.drop_open_of(client, &other);
+            dropped += 1;
+        }
+        // Mostly they went with their opens.
+        for (client, _, other) in self.locks.held_in(volume) {
+            self.drop_lock_of(client, &other);
+            dropped += 1;
+        }
+        self.adopted.lock().unwrap().moved.remove(volume);
+        self.forget_grace(volume);
+        dropped
     }
 }
 

@@ -486,9 +486,10 @@ fn main() {
         // One that handed the volume off is done, whether the request or a
         // retry in the background made the last commit.
         let fenced_slot = shared.slot();
-        let watched = owned.clone();
+        let (watched, state) = (owned.clone(), shared.state.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            state.end_grace_periods();
             if let Some((sink, lease)) = &watched {
                 if sink.handed_off() {
                     eprintln!("the volume was handed off; exiting");
@@ -559,30 +560,39 @@ fn main() {
         shared.set_overflow_addr(addr.clone());
         eprintln!("admission control overflow -> {addr}");
     }
+    // Changes that clients had been told of may be gone, and since then no
+    // grace period is complete.
+    let loss = (owned.as_ref()).is_some_and(|(sink, _)| sink.loss().is_some_and(|l| l.open));
     // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
-    // IDs stay valid beside those this process issues. Otherwise write a
-    // fresh header.
+    // IDs stay valid beside those this process issues. Otherwise, and after a
+    // loss, begin it.
     if let Some((path, mut wal, existing)) = state_wal {
-        let ready = match existing {
-            Some(_) => wal.replay(&shared.state).map(|got| {
+        let existing = existing.is_some();
+        let replayed = wal.begin(&shared.state, existing, loss);
+        match replayed.unwrap_or_else(|e| state_wal_error(&path, &e)) {
+            Some(got) => {
                 eprintln!("state WAL replayed: {} records", got.records);
                 if got.torn > 0 {
                     eprintln!("state WAL: {} bytes at its end were torn", got.torn);
                 }
-            }),
-            None => wal
-                .write_header(shared.state.server_id(), shared.state.boot_gen())
-                .map(|()| eprintln!("state WAL initialized at {path}")),
-        };
-        ready.unwrap_or_else(|e| state_wal_error(&path, &e));
+            }
+            None if existing => {
+                eprintln!("state WAL emptied, since changes may be lost: clients reclaim")
+            }
+            None => eprintln!("state WAL initialized at {path}"),
+        }
         shared.state.set_wal(wal);
     }
     // RFC 7530 §8.4: every (re)start enters the grace period so clients can
     // reclaim pre-restart state. 0 disables it (tests/development).
-    if grace_period_secs == 0 {
+    let grace = std::time::Duration::from_secs(grace_period_secs);
+    match &owned {
+        Some((sink, _)) => shared.begin_grace_of(sink, grace, loss),
+        None => shared.enter_grace_period_for(grace),
+    }
+    if grace.is_zero() {
         eprintln!("grace period disabled");
     } else {
-        shared.enter_grace_period_for(std::time::Duration::from_secs(grace_period_secs));
         eprintln!("grace period {grace_period_secs}s");
     }
     let shared = match ds_addr {

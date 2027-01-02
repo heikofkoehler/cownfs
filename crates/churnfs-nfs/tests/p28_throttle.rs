@@ -5,10 +5,7 @@ use churnfs_nfs::throttle::{Limit, Throttle, ThrottleConfig};
 use std::net::IpAddr;
 
 fn key(ino: u64) -> FileKey {
-    FileKey {
-        volume: [9; 16],
-        ino,
-    }
+    FileKey::live([9; 16], ino)
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -151,13 +148,7 @@ fn file_limits_go_together() {
 /// The same inode number in two volumes is two files.
 #[test]
 fn volumes_have_their_own_limits() {
-    let (x, y) = (
-        key(7),
-        FileKey {
-            volume: [8; 16],
-            ino: 7,
-        },
-    );
+    let (x, y) = (key(7), FileKey::live([8; 16], 7));
     let t = Throttle::new(ThrottleConfig {
         file_bytes_per_sec: ONE,
         file_max_writers: 1,

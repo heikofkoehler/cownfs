@@ -8,21 +8,37 @@
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
 //! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
-//! what is inside the `Fs`. Nobody locks the `fs` of two slots.
+//! what is inside the `Fs`. Nobody locks the `fs` of two slots. A planned move
+//! waits for [`VolumeSlot::settling`] with `fs` locked, and takes that for a
+//! moment only.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
 
-/// A file in any volume: inode numbers repeat between volumes.
+/// A file in any volume: inode numbers repeat between volumes, and between the
+/// live files of one and its snapshots. Sorted by volume first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileKey {
     pub volume: [u8; 16],
+    /// 0: a live file.
+    pub snap: u32,
     pub ino: u64,
+}
+
+impl FileKey {
+    /// A file that is in no snapshot.
+    pub fn live(volume: [u8; 16], ino: u64) -> FileKey {
+        FileKey {
+            volume,
+            snap: 0,
+            ino,
+        }
+    }
 }
 
 /// One served volume. It lives as long as anyone holds the `Arc`; new
@@ -48,6 +64,8 @@ pub struct VolumeSlot {
     commit: Mutex<CommitTry>,
     /// See [`Self::large_change`].
     pub(crate) large: Mutex<()>,
+    /// See [`Self::settling`].
+    settling: RwLock<()>,
 }
 
 /// A commit that takes longer than this is taken for an outage, although no
@@ -86,6 +104,7 @@ impl VolumeSlot {
             txg_interval_ms,
             commit: Mutex::default(),
             large: Mutex::default(),
+            settling: RwLock::default(),
         }
     }
 
@@ -93,6 +112,24 @@ impl VolumeSlot {
     /// volume has them in memory. Never ask for this with the lock of `fs`.
     pub(crate) fn large_change(&self) -> MutexGuard<'_, ()> {
         self.large.lock().unwrap()
+    }
+
+    /// Hold this from the moment when it is known whether the commit of an OPEN
+    /// has failed until its open is taken back. Whoever holds it waits neither
+    /// for `fs` nor for a commit.
+    pub(crate) fn settling(&self) -> RwLockReadGuard<'_, ()> {
+        self.settling.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settling(&self) -> bool {
+        self.settling.try_write().is_err()
+    }
+
+    /// Returns once no open is about to be taken back. From then on none will
+    /// be, if all commits are made and the lock on `fs` keeps others out.
+    pub(crate) fn wait_settled(&self) {
+        drop(self.settling.write());
     }
 
     pub fn uuid(&self) -> [u8; 16] {
@@ -107,12 +144,9 @@ impl VolumeSlot {
         self.volume.as_ref()
     }
 
-    /// The key of this volume's file `ino`.
+    /// The key of this volume's live file `ino`.
     pub fn key(&self, ino: u64) -> FileKey {
-        FileKey {
-            volume: self.uuid,
-            ino,
-        }
+        FileKey::live(self.uuid, ino)
     }
 
     /// May requests for this volume be answered now? False while an object

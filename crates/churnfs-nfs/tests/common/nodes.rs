@@ -770,8 +770,13 @@ impl Rig {
 
     /// Is the node that serves `vol` in its grace period for it?
     pub fn in_grace(&self, vol: &str) -> bool {
-        // For the whole process until item 4.10.
-        self.node(&self.owner(vol)).shared.state.in_grace()
+        let uuid = self
+            .vols
+            .iter()
+            .find(|v| v.id == vol)
+            .expect("a volume")
+            .uuid;
+        self.node(&self.owner(vol)).shared.state.in_grace(&uuid)
     }
 
     /// The controller by the newest decision in the store.

@@ -65,8 +65,9 @@ pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
 /// Version of the encoded records. 1 did not name the volume of a file, 2
 /// neither the modes of each OPEN nor its answer, in 3 a lock owner had one
-/// range, and in 4 a lock went with its last range and stayed after CLOSE.
-pub const STATE_VERSION: u8 = 5;
+/// range, in 4 a lock went with its last range and stayed after CLOSE, and 5 had
+/// the snapshot of a file in the high half of its number.
+pub const STATE_VERSION: u8 = 6;
 
 impl StateLogRecord {
     /// Discriminant for the wire format.
@@ -111,6 +112,7 @@ impl StateLogRecord {
         }
         fn file(out: &mut Vec<u8>, f: &FileKey) {
             out.extend_from_slice(&f.volume);
+            u32b(out, f.snap);
             u64b(out, f.ino);
         }
         let mut out = Vec::new();
@@ -241,8 +243,9 @@ impl StateLogRecord {
         let file = |buf: &[u8], pos: &mut usize| -> Option<FileKey> {
             let volume = buf.get(*pos..*pos + 16)?.try_into().ok()?;
             *pos += 16;
+            let snap = u32b(buf, pos)?;
             let ino = u64b(buf, pos)?;
-            Some(FileKey { volume, ino })
+            Some(FileKey { volume, snap, ino })
         };
         let flag = |buf: &[u8], pos: &mut usize| -> Option<bool> {
             let v = match buf.get(*pos)? {

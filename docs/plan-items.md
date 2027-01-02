@@ -479,6 +479,7 @@ server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/arch
 - A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
 - **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
 - The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
+- From 4.9: a reply that waits keeps the lease of its client, by a field of `Unsettled`. One that waits for the log must have its `Unsettled` with it until it may be sent.
 - A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
 - The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
 - **Update every node to a build with 3.36a before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
@@ -618,43 +619,33 @@ From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` i
 
 From 4.7: LOCKT is `Range::asked` and `Locks::rival`, with the own lock from `Held::find(Kind::Lock, name)` and `Locks::own`. RELEASE_LOCKOWNER finds the owner in the same way, answers `NFS4ERR_LOCKS_HELD` (not in nfs4.rs yet) if one of its locks has a range, and else calls `drop_lock` for each. It needs a record of its own, and so a new `STATE_VERSION`: without one, whoever follows or replays the log keeps these locks as idle ones, and they push older ones out of its 1,024 places that this server still has. After a promotion or a restart such a state ID would be `EXPIRED`, and the client may take its locks for lost. Until then a client keeps up to 1,024 locks without a range.
 
+From 4.9: both name a client ID, so they renew its lease (RFC 7530 §9.5): add them to `Session::keep_client`, with `use_client`.
+
 ### 4.9 Reads and writes renew the lease (M)
 
-A client that only streams can lose its locks.
+*Merged.*
 
-nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index lookup per request, so it follows 4.4.
+A client that only streams could lose its locks.
 
-From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
-
-From 4.11a: after a move the target never gets a RENEW for the old client ID ([R7](#answers-of-411a)), so use of the volume must renew the state that came with it. The source goes on getting RENEW for that ID as long as the host has another volume there. So the source must drop the state of the moved volume itself, and not wait for the lease to end.
-
-From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
-
-From 4.7: the client of a state ID is `opens.client_of(other)`, or else `locks.client_of(other)`; both look into one small table. Steps of lock owners count in `Held::busy` too.
+nfs/nfs4.rs, state/clients.rs, server/{exec,waiting}.rs. PS-13. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals). `Session::keep_client` is the one place that decides which client a request keeps, and `InUse` keeps it. What READ, WRITE and SETATTR do not check is in 6.4. After a move the two IDs of a host share a lease (4.10).
 
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
-One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
+*Merged.*
 
-nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. After 3.36a, which brings the section `loss`, and 4.7. Serving several volumes waits for it.
+One takeover blocked opens on the other volumes of the node, and a move inside a grace period lost locks.
 
-From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
+nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layouts}.rs, server/{exec,waiting,ops_open}.rs. What clients see: [architecture.md](architecture.md#when-a-volume-changes-its-owner). What a move stores: [storage-layout.md](storage-layout.md#keys-of-a-volume).
 
-Density (decision 17): there is one grace period per process today (`grace_until`), and every takeover starts it again, so a node that takes volume after volume never leaves it. A move exports the state of the whole process: 95 MB with 1.2 million records.
+- **Grace periods** are in one table (state/grace.rs) with an entry only for a volume that is in its period. Each ends once, by the removal of its entry, and then runs a hook: `end_loss` after a takeover that may have lost changes. Who asks for a volume ends a period that is due, and `end_grace_periods` ends the others; it is called in each round of the cluster agent and by the watchdog of a single server.
+- **OPEN and LOCK look twice**: early, and again under the lock of the part of the table that has the file. Before, a late reclaim could come after the new lock of another client.
+- **A move** waits until no open is being taken back (`VolumeSlot::wait_settled`), because such an open would have no client at the next owner. Any code that decides what becomes of a reply that waits has to do so through `Ticket::decided`. A move that is given up marks the volume as changed, so the next try has a generation, and so a key, of its own.
+- **Two IDs, one lease**: by the verifier of the client, never by its name alone, and only for records that came by a move, not for those of a log.
+- The state names a file by volume, snapshot and inode. Its records have version 6.
 
-From 4.4: `opens_of(volume)` gives the opens of one volume without a look at others. `state_of` in cluster.rs filters the export of the whole process by volume, and `decode_state` refuses a blob with a file of another one. If the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`.
+Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
-While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
-
-From 4.11a: the client has another name at the target, and renews only its new client ID there ([R7](#answers-of-411a)). The source drops what belonged to the volume itself: its lease for the client may live on. STALE_STATEID to a client whose ID is known makes it repeat without an end ([L4](#answers-of-411a)).
-
-From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
-
-*Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets an error, `NFS4ERR_RECLAIM_BAD` by the proposal of 4.11a, since `NO_GRACE` holds up every other file of the host ([L2](#answers-of-411a)). While it is held up, `umount -f` can crash the host if it has unsaved data. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed: `ObjectVolume::end_loss` does that, and `loss` says what the newest manifest has. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
-
-From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
-
-From 4.7: LOCK calls `check_grace` once, where the file and so the volume is known. `same_client` compares the client ID in the owner of a LOCK with that of its open: a client with two IDs needs it changed. Every lock has an open, so a volume without an open has no lock. `locks_of(volume)` gives what an export needs; a record with length 0 in it is a lock without a range, so a question whether anything is locked must skip those. An export may leave out an open only if no lock names it. A LOCK that was repeated in a grace period and refused may still name the state ID of before the first one (`Owner::again`); keep that when the period is per volume.
+Two records share a lease from the moment the second one is known: `apply` does it for a record that came by a move, `confirm` for a client that registers later. Set no lease in another way than by `renew` or `Lease::new`, and never replace that of a known record: requests that run count on it.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -741,6 +732,16 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 
 *Local log*: one log for all slots. Nothing in `Session::hold_back` or at the junction looks at the log of other volumes.
 
+From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
+
+The same happens to more clients once the process goes on after a move: node A hands a volume to B, B crashes, and A takes it back. Every state ID that A itself has issued for the volume then gets `EXPIRED` in the grace period, also on a new connection, and RENEW is answered with OK while the lease at A lives. So nobody reclaims, and all locks of the volume are lost although nobody else can have them. That is safe, but with two or three nodes it is the usual way back. A possible repair: while a volume is in a grace period that began with a crash, answer `STALE_STATEID` for state IDs of its earlier time here (`missing_state`), unless the client is known on this connection.
+
+A record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. One that holds nothing any more could go with the volume (`drop_volume`).
+
+A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
+
+Not repaired, and older than 4.10: a single server on `s3://` with `--state-wal` replays its file also if another node had the volume meanwhile, and may have given the locks to others. Tie the file to the epoch of the volume, or refuse the option for a volume in a bucket, as `--cluster` does.
+
 ### 4.14 Losing or moving one volume does not end the process (M)
 
 One bad volume must not take the others down.
@@ -752,6 +753,8 @@ From 4.5: an owner can have opens in several volumes, and its last step may be i
 Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
 
 *Local log*: a half-applied change reopens the volume from the newest manifest and this node's own log, by the rule of 3.36. The half-applied change has no record, since a record is made only at its end, so nothing confirmed is lost. Everything confirmed before it must be on the disk first: write the buffer of the volume, then drop the `Fs`. If the replay differs (rule 6), this volume stays closed and the others go on.
+
+From 4.10: `forget_state` in cluster.rs drops the state of a volume when its gate is closed. A request that holds the slot can still add an open after that, and with a process that goes on it would stay. Call `StateManager::drop_volume` again when the last holder of the slot is gone. It sets `loose` and may be repeated. A volume that is opened again needs a new slot, since the slot has the write verifier.
 
 ### 4.15 Process-wide budgets for cache, dirty data, uploads and background work (M)
 
@@ -798,6 +801,8 @@ Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volume
 
 From V5.1: the uuids in `vols=` of a session and in the lines of the control log are text of 32 digits each. Both go here. The controller takes every session under `cluster/session/` for a node of the cluster, also that of a server without `--cluster`, and gives it a volume that it never serves, without a word in the log. Only sessions of cluster nodes may be placed on: say so in the session, for example by a field `key=value`, which earlier builds skip. Then the warnings in README.md and architecture.md go. Test: such a server beside one node, and every volume is served or reported.
 
+From 4.10: a move of a mounted volume takes the state along under the old client ID. If the host is not registered at the target, or not with the same verifier, and does not use the volume for a whole lease, that state ends: nothing tells the host to look (`NFS4ERR_LEASE_MOVED` is not built). 6.7 measures it.
+
 ### 4.17 Scale test of a node and of the cluster (M)
 
 Shows that the M4 targets hold together, and decides the default of `--max-volumes`.
@@ -835,6 +840,8 @@ From 4.20: `RESERVED_MAPS` in server/conn.rs keeps memory maps for about 1,000 t
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
+
+From 4.10: `next_grace_end` says when the next grace period ends, over all volumes, in one step. The hook of a period (`Ended`) is where the reason "the word `open` is to be cleared" enters the queue.
 
 ### 4.20 10,000 connections (S)
 
@@ -890,6 +897,8 @@ Tests: 1,000 volumes change hosts and the hosts still use only their home nodes;
 
 *Local log*: "nothing is unsaved" means in the bucket and without the mark. A change that only the log has counts as unsaved. So the owner first commits, which takes two requests, and then gives the volume up. A container that stops and starts elsewhere within a second finds everything it had confirmed.
 
+From 4.10: `StateManager::at_rest(volume)` is the first rule: no open, no lock, no grace period. Ask after the gate is closed and the running requests have ended.
+
 ### 4.23 No I/O error when all nodes start again (S)
 
 `deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again: whether it was whole is not known. Two other runs of the check, on the commits merged just before, passed.
@@ -897,6 +906,8 @@ Tests: 1,000 volumes change hosts and the hosts still use only their home nodes;
 The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
 
 nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
+
+From 4.10: in the log of the run, n1 handed the volume over inside its own grace period. The next owner then skipped the grace period and knew none of the opens that had not been reclaimed. That is repaired: it runs a full one now. Whether it was the cause of the error is not known.
 
 ### V2.1 "Released" manifest on a clean close **F** (S)
 
@@ -909,6 +920,8 @@ A released manifest may name a successor (4.22). That is only a hint: any node m
 From 3.36a: tag 21 is free for the section of a released manifest. `validate` refuses a mark beside a successor, and `MarkState::plan` leaves it out there: let both do the same for a released manifest. Its takeover is a `TakeOver` with `Numbers::Known` and `MarkFate::NoMark`.
 
 *Local log*: a released manifest has no mark. If the volume had one, the release commit is also the one that clears it. Test: a crash between the last change and the release; the volume is opened by its old node with the log, and by another one without, which then reports a loss.
+
+From 4.10: the decision is the line `needs` in `acquire`. Until this item a released or a new volume gets a grace period at its first takeover.
 
 ### V2.2 Open on demand (M)
 
@@ -933,6 +946,8 @@ Without it, "several volumes per node" means a fixed set.
 nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for an hour (an option), no open or lock, nothing dirty, and its grace period is over. Close the gate first, let the requests that hold the volume end, and only then look for opens, locks and unsaved data; if there are any, open the gate again. Otherwise an OPEN that was just granted is lost. At rest a volume costs 9 KB, but closing and opening it costs about 10 requests, so the time is long; its memory is freed much earlier (V2.8). Find the volumes that are due without a look at all of them, for example with a list in the order of the last use. At the limit, close the volume unused for longest that meets the same conditions. Handles stay valid.
 
 *Local log*: "nothing dirty" includes that the mark is gone, which it is a minute after the last change.
+
+From 4.10: `StateManager::at_rest`, as in 4.22.
 
 ### V2.5 Listing never opens a volume (S)
 
@@ -1182,7 +1197,7 @@ nfs/tests/p71 helpers. Crash, controller crash, unreadable manifest, non-zero gr
 
 As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes.rs. A `Rig` is a cluster that runs by itself on a store in memory. `kill`, `cut`, `heal` and `start` act on a node, `spoiled` on objects, and `Line::hold` stops a node at the create of a manifest. `write_all` starts clients that write into every volume; `Ledger::check` ends the test and compares what was confirmed with what clients and the store have. New crash tests should use them:
 
-- 4.13 and 4.14: raise `RigOptions::volumes_per_node` and pass it on to the server in `Rig::start`. `owners`, `serving` and `until_taken` already work per volume, and `Rig::spares` means nodes without any volume. `Rig::in_grace` asks the whole process until 4.10. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
+- 4.13 and 4.14: raise `RigOptions::volumes_per_node` and pass it on to the server in `Rig::start`. `owners`, `serving` and `until_taken` already work per volume, and `Rig::spares` means nodes without any volume. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
 - 6.x: `Rig::connect` finds the owner as a client does. Locks and reclaims are in `grace_after_a_takeover`.
 - Wait with `Rig::until`, never for a fixed time. Prove that what the test is about happened, and with `Others::went_on` that the other volumes were served meanwhile.
 
@@ -1407,6 +1422,8 @@ nfs/state/{opens,locks}.rs. Uses the per-file index, so a reclaim is not a scan.
 
 From 4.7: `StateManager::lock` finds the conflict of a reclaim already and passes over it by one condition (`reclaim`).
 
+From 4.10: `end_grace(volume)` ends a period early and counts as a complete one, so it also closes a loss. Call it only when every client that held something is back.
+
 ### 6.3 Check the target of a move (S)
 
 A typo hands a volume to a node that does not exist.
@@ -1423,9 +1440,13 @@ From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of anoth
 
 From 4.7: each lock names its open (`Lock::open`), and `Opens::for_lock` gives the modes of that, so the state ID of a lock leads to the modes too.
 
+From 4.9: `Op::Read`, `Op::Write` and `Op::SetAttr` have the state ID. They renew the lease by it and check nothing: not whether it is known (EXPIRED, STALE_STATEID or BAD_STATEID), nor its number (OLD_STATEID), its file, or the mode of its open (OPENMODE). Nor do they look at the special IDs in a grace period. To count first: `use_state` says None in `Session::keep_client` for a special ID and for one that nobody has here.
+
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
 From 4.11a: what EXPIRED, BAD_STATEID and STALE_STATEID do to a program is in [L4](#answers-of-411a).
+
+From 4.10: `missing_state` takes the volume, which READ, WRITE and SETATTR have from their filehandle.
 
 ### 6.5 Address per node that a survivor takes over (M)
 
@@ -1436,6 +1457,8 @@ nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of i
 Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Linux follows a referral for a volume it has mounted ([R2](#answers-of-411a)), with one connection for each ([R3](#answers-of-411a)). Two things to avoid: survivors that refer volumes of one host in a circle ([R6](#answers-of-411a)), and STALE_STATEID to a client that is known here ([L4](#answers-of-411a)).
 
 From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
+
+From 4.9: thousands of clients that register at once cost time that grows with the square of their number, because each SETCLIENTID looks at the leases of all clients, and RENEW, OPEN and LOCK at those of one of the 64 buckets. This was so before 4.9, which made each look several times slower. Measured on Linux with 4 CPUs on a busy machine: 0.5 ms for a SETCLIENTID with 20,000 clients, so 5 s of CPU until all are registered, or 10 s if they come to a node that has as many already, and 1.3 to 2.1 ms with 50,000. With 200,000, in another run, 8 to 10 ms, and 0.12 to 0.17 ms for an OPEN. Remedy: each bucket remembers the earliest end of a lease that its last scan saw, and is not scanned again before that; in a trial a SETCLIENTID then took 7 µs with any number of clients. The remembered time must be set back when a client is added, when a record gets the `Lease` of another one (4.10), and when a test shortens or ends leases (`set_lease`, `end_lease`). The trial did not do all of that, and `records_can_share_a_lease` failed. `many_clients` in `open_state_scale` prints the times.
 
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
 
@@ -1449,6 +1472,8 @@ From 3.27: a commit could also store the last reply of each client (4.0) or sess
 
 *Local log*: this record is for other nodes, so a client's first open waits for the bucket at both levels. Count what that costs a sandbox: one wait for each volume and client, not for each file.
 
+From 4.10: a client that was away for a complete grace period can still reclaim in the one after the next crash, although others had its locks meanwhile (RFC 7530 §8.6.3). This record ends that.
+
 ### 6.7 Hard-mounted client through moves and crashes (M)
 
 Nobody knows yet what a mounted Linux client does here.
@@ -1456,6 +1481,8 @@ Nobody knows yet what a mounted Linux client does here.
 e2e. Testing 6 and 7: open file, lock and appends across a planned move, a crash with return and a crash without. Includes one client using two volumes of one node, then moving one; a survivor that takes over the address of a dead node; a referral for a volume the client has already mounted; and a move to a node that already knows the client. If the kernel client rejects two IDs with one lease (4.10), that move uses a grace period instead. Also two volumes of one host that change places, and three that move in a circle over three nodes ([R6](#answers-of-411a)), and a move to a node that does not answer ([R5](#answers-of-411a)).
 
 *Local log*: also with a takeover that loses changes: a writer that appends, a reader with cached pages and names of files that went back, a holder of a lock, a program in a directory that is gone. Write down what each one sees and correct [section 1](local-log-design.md#1-the-promise) and the table of section 5 of the log design. One point there is from memory: that a client takes a change value that went back for a change.
+
+From 4.10, each from memory or from the code only: whether Linux sends the same verifier to two nodes, which is what joins its two IDs, or 0xff to drop its state; if not, set `grace_due` for the move of a mounted volume. Whether it goes on with both IDs at one node. After a move it may open a file again under the new ID while the open that came along stays, and its own older lock could then stand against it. Also the case under 4.13.
 
 ### 6.8 Slow store and nightly kills with kernel clients (M)
 
@@ -1484,6 +1511,8 @@ nfs/cluster.rs, nfs/slot.rs. Delete the stored state if the hand-off commit fail
 Density (decision 17): not one object and one commit for each volume. The node writes the state of all its volumes into a few objects under its session, sorted by volume and with an index, and names them in the session object as an additional word, which older readers skip. Then it writes `stopped`. 1.2 million records are about 95 MB. A taker reads only the part of its volume. If the state is missing, or the volume was still in its grace period, a grace period follows as before.
 
 *Local log*: this covers the planned restart. A crash still needs a grace period, although no change is lost. Opens in the log would remove it; that is in the backlog. `stopped` comes after the last commits, and the state files are in the bucket, not in the log, because another node may read them.
+
+From 4.10: `VolumeState` has what the state of one volume is, with the word that its grace period was not over. Today a clean stop stores none, so the next owner runs a grace period.
 
 ### 7.2 Retiring a node, removing broken volumes, slow audit (M)
 

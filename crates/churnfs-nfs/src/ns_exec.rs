@@ -640,7 +640,7 @@ impl Session {
                 };
                 if let Some(slot) = self.shared.slots.get(&uuid) {
                     if !self.changed && !slot.serving() {
-                        return Some(self.keep_out_of_volume(OP_PUTFH));
+                        return Some(self.keep_out_of_volume(&uuid, OP_PUTFH));
                     }
                     return None;
                 }
@@ -706,18 +706,19 @@ impl Session {
                     self.enter_ns(NsFh::Root);
                     return Some(OpResult::ok(OP_LOOKUPP, Vec::new()));
                 }
-                if !self.changed && self.slot.as_ref().is_some_and(|s| !s.serving()) {
-                    return Some(self.keep_out_of_volume(opnum));
+                if self.changed {
+                    return None;
                 }
-                None
+                let volume = self.slot.as_ref().filter(|s| !s.serving())?.uuid();
+                Some(self.keep_out_of_volume(&volume, opnum))
             }
         }
     }
 
     /// The gate of the volume is closed. Asked only before the compound
     /// changes anything; after that `check_owner` decides.
-    fn keep_out_of_volume(&mut self, opnum: u32) -> OpResult {
-        self.shared.state.health().touch();
+    fn keep_out_of_volume(&mut self, volume: &[u8; 16], opnum: u32) -> OpResult {
+        self.shared.state.keep_out(volume);
         self.kept_out = true;
         OpResult::err(opnum, NFS4ERR_DELAY)
     }
@@ -765,7 +766,7 @@ impl Session {
                 };
                 if let Some(slot) = self.shared.slots.get(&j.uuid.0) {
                     if !self.changed && !slot.serving() {
-                        return self.keep_out_of_volume(OP_LOOKUP);
+                        return self.keep_out_of_volume(&j.uuid.0, OP_LOOKUP);
                     }
                     self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {
