@@ -50,6 +50,8 @@ pub mod node_log;
 #[cfg(test)]
 mod numbers_model;
 pub mod pins;
+#[cfg(test)]
+mod replay_model;
 pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;

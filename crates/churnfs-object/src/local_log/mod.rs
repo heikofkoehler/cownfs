@@ -253,10 +253,21 @@ impl LogDir {
         })
     }
 
-    /// On a disk of a test.
+    /// On a disk of a test. The segments are small: each start fills one.
     #[cfg(any(test, feature = "sparse-mem"))]
     pub fn on(disk: Arc<dyn Disk>, options: &LogOptions) -> Result<LogDir, OpenError> {
-        Self::with_sizes(disk, Sizes::real(options.size))
+        const KIB: usize = 1 << 10;
+        let segment = 2048 * KIB as u32;
+        let sizes = Sizes {
+            segment,
+            frame: 512 * KIB,
+            share: 128 * KIB,
+            record: 256 * KIB,
+            idle: 128 * KIB,
+            files: (options.size / u64::from(segment)).clamp(4, 1 << 20) as usize,
+            ..Sizes::real(options.size)
+        };
+        Self::with_sizes(disk, sizes)
     }
 
     #[cfg(any(test, feature = "sparse-mem"))]
@@ -471,7 +482,12 @@ impl LocalLog {
     /// nothing about the older ones, which may be needed.
     pub fn release(&self, volume: VolumeId) {
         self.core.with(|st| {
-            if let Some(epoch) = st.volumes.get(&volume).and_then(|v| v.recovered) {
+            let Some(v) = st.volumes.get(&volume) else {
+                return;
+            };
+            if let Some(epoch) = v.recovered {
+                let epochs = v.spans.iter().map(|s| (volume, s.epoch));
+                st.released.extend(epochs);
                 st.cover(&volume, epoch, u64::MAX);
             }
         });
@@ -594,10 +610,14 @@ impl LocalLog {
         }
     }
 
+    /// The same for one volume.
+    pub fn old_records_of(&self, volume: &VolumeId) -> Vec<Found> {
+        recover::old_records_of(&self.core.state(), volume)
+    }
+
     /// Hands over the records that recovery has found, in order, from `from_seq`
     /// on and up to the first gap, or until `each` returns false. Returns the
-    /// last `seq` that `each` got. An error means that the disk does not give
-    /// back any more what it gave at the start.
+    /// last `seq` that `each` got.
     pub fn read(
         &self,
         volume: VolumeId,
@@ -605,7 +625,7 @@ impl LocalLog {
         epoch: u64,
         from_seq: u64,
         each: &mut dyn FnMut(u64, &[u8]) -> bool,
-    ) -> io::Result<Option<u64>> {
+    ) -> Result<Option<u64>, ReadError> {
         recover::read(&self.core, volume, log, epoch, from_seq, each)
     }
 
@@ -631,6 +651,34 @@ impl LocalLog {
 impl Drop for LocalLog {
     fn drop(&mut self) {
         let _ = self.end(Stop::Now);
+    }
+}
+
+/// Why [`LocalLog::read`] cannot say what the log has.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The records were released in this run, so nobody can read them any more.
+    Released,
+    /// This process has written records of this epoch itself. They are not among
+    /// those that recovery has found.
+    WrittenHere,
+    /// The disk does not give back any more what it gave at the start.
+    Disk(io::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Released => write!(f, "the log has released these records"),
+            ReadError::WrittenHere => write!(f, "these records were written since the start"),
+            ReadError::Disk(e) => write!(f, "reading the log: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        ReadError::Disk(e)
     }
 }
 

@@ -1,7 +1,7 @@
 //! What the log keeps in memory: which volumes have records that are not in the
 //! bucket, where those are, and who waits for them. No call of a disk is here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use super::frame::{self, Note, GROUP, HEAD, LEN, NOTE};
@@ -165,6 +165,8 @@ pub(super) struct State {
     /// Every ID that this directory had before this start, but for one with which
     /// nothing was written. It does not change.
     pub had: Vec<LogId>,
+    /// Volumes and epochs whose records were found and then released.
+    pub released: HashSet<(VolumeId, u64)>,
     pub status: LogStatus,
 }
 

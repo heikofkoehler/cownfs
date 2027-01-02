@@ -94,20 +94,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, LogPosition, ROOT_INO};
 use churnfs_core::store::StoreError;
 
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::local_log::{
-    LastBeat, LockIdentity, LogDir, LogId, LogLock, LogNotify, Place, Verdict as LogVerdict,
+    Found as OldRecords, LastBeat, LockIdentity, LogDir, LogId, LogLock, LogNotify, Place,
+    ReadError, Verdict as LogVerdict,
 };
-use crate::manifest::{Manifest, ManifestLog, MarkFate};
-use crate::node_log::NodeLog;
+use crate::manifest::{invalid, LogMark, Manifest, ManifestLog, MarkFate};
+use crate::node_log::{Holds, NodeLog, VolumeLock};
 use crate::volume::{
     once_a_minute, open_volume_read_only, open_volume_with, wrong_format, ObjectVolume, Stamp,
 };
@@ -125,6 +126,9 @@ const MAX_UNRESOLVED: usize = 1024;
 
 /// How often a process tries to go on with the session of a dead one.
 const CONTINUE_TRIES: usize = 10;
+
+/// The longest pause between two tries to open a volume. Each needs an epoch.
+const MOST_PAUSE: Duration = Duration::from_secs(60);
 
 /// Timing of beats and takeovers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -791,11 +795,18 @@ pub struct NodeLease {
     more: Vec<String>,
     log: Arc<NodeLog>,
     list: Mutex<List>,
+    /// What this process must not open.
+    refused: Mutex<Refused>,
+    old: Arc<OldRecordsOfLog>,
+    /// The only volume of this server, if it has no more.
+    only: Option<String>,
     beats: Mutex<Beats>,
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
     replaced: AtomicBool,
     volumes: Mutex<Vec<Weak<ObjectVolume>>>,
+    /// How many there were.
+    opened: AtomicU64,
     stopped: AtomicBool,
     round: Mutex<()>,
     /// When a failed beat was last reported.
@@ -805,8 +816,12 @@ pub struct NodeLease {
 /// The volumes that a beat names although this process does not have them open.
 #[derive(Default)]
 struct List {
-    /// The process before had them, or was about to take them.
-    left: BTreeSet<String>,
+    /// The process before had them, or was about to take them, or this one took
+    /// them over and could not open them. With the time of that: a takeover
+    /// manifest may have been under way.
+    left: BTreeMap<String, Instant>,
+    /// Goes up with each change of `left`.
+    left_changes: u64,
     /// A takeover manifest may be sent for these. Each with its number.
     intended: BTreeMap<String, u64>,
     /// The last number that was given out.
@@ -952,10 +967,14 @@ impl NodeLease {
                     None => NodeLog::without("there is no log"),
                 },
                 list: Mutex::default(),
+                refused: Mutex::default(),
+                old: Arc::default(),
+                only: only.map(str::to_string),
                 beats: Mutex::default(),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
                 volumes: Mutex::new(Vec::new()),
+                opened: AtomicU64::new(0),
                 stopped: AtomicBool::new(false),
                 round: Mutex::new(()),
                 noted: Mutex::new(None),
@@ -1121,7 +1140,8 @@ impl NodeLease {
 
     fn has_gone_on(&mut self, before: &SessionObject, beats: Beats, t0: Option<Stamp>) {
         (self.repeat, self.more) = (before.synced, before.more.clone());
-        let left = before.volumes.iter().cloned().collect();
+        let now = Instant::now();
+        let left = before.volumes.iter().map(|v| (v.clone(), now)).collect();
         self.list.get_mut().unwrap().left = left;
         *self.beats.get_mut().unwrap() = beats;
         t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
@@ -1487,7 +1507,7 @@ impl NodeLease {
             .filter(|v| !v.is_fenced());
         let mut volumes: Vec<String> = held.map(|v| v.vol_id().to_string()).collect();
         let list = self.list.lock().unwrap();
-        let mut more: BTreeSet<&String> = list.left.iter().collect();
+        let mut more: BTreeSet<&String> = list.left.keys().collect();
         more.extend(list.intended.keys());
         if !more.is_empty() {
             volumes.iter().for_each(|v| _ = more.remove(v));
@@ -1526,7 +1546,7 @@ impl NodeLease {
 
     /// The volumes that the process before had and that are not settled yet.
     pub fn left(&self) -> Vec<String> {
-        self.list.lock().unwrap().left.iter().cloned().collect()
+        self.list.lock().unwrap().left.keys().cloned().collect()
     }
 
     /// Put `vol` on the list of the session, and return when a beat with it is
@@ -1538,7 +1558,7 @@ impl NodeLease {
     fn intend(&self, vol: &str) -> io::Result<()> {
         let mine = {
             let mut list = self.list.lock().unwrap();
-            if list.left.contains(vol) {
+            if list.left.contains_key(vol) {
                 // On every beat, since the first one.
                 return Ok(());
             }
@@ -1572,11 +1592,14 @@ impl NodeLease {
         v.set_lease(Arc::clone(&self.confirmed));
         // First there, then away here: each beat has it.
         self.volumes.lock().unwrap().push(Arc::downgrade(v));
+        self.opened.fetch_add(1, Ordering::SeqCst);
         {
             let mut list = self.list.lock().unwrap();
-            list.left.remove(v.vol_id());
+            let was_left = list.left.remove(v.vol_id()).is_some();
+            list.left_changes += u64::from(was_left);
             list.intended.remove(v.vol_id());
         }
+        self.refused.lock().unwrap().opened(v.vol_id());
         if self.is_replaced() {
             v.mark_fenced();
         }
@@ -1623,24 +1646,34 @@ impl NodeLease {
     /// this node finds its session and its log again.
     pub fn stop_clean(&self) -> io::Result<()> {
         let _one = self.ends();
+        // No volume is open any more, or each has made its last commit.
+        self.judge_records_now();
         let log = self.log.current();
         let closed = log.as_ref().map_or(Ok(()), |log| log.close());
-        let held = log.map_or(Vec::new(), |log| log.held());
         if let Err(e) = &closed {
             eprintln!("node {}: the log was not closed: {e}", self.node);
         }
-        if !held.is_empty() {
-            let names: Vec<String> = held.iter().take(5).map(|(v, _)| hex_id(v)).collect();
+        let mut held = log.map_or(Vec::new(), |log| log.held());
+        let nameless = held.len();
+        held.retain(|(v, _)| !self.is_unknown(v));
+        let nameless = nameless > held.len();
+        let mut names = self.named(&held);
+        names.extend(self.refused_ours());
+        names.sort_unstable();
+        names.dedup();
+        if !names.is_empty() {
+            let n = names.len();
+            names.truncate(5);
             eprintln!(
-                "node {}: its log may have the last changes of {} volumes that were not opened, \
-                 such as {}. The session stays as it is, so that the next start finds them",
+                "node {}: its log may have the last changes of {n} volumes that were not opened: \
+                 {}{}. The session stays as it is, so that the next start finds them",
                 self.node,
-                held.len(),
-                names.join(", ")
+                names.join(", "),
+                if n > names.len() { " and others" } else { "" },
             );
             return Ok(());
         }
-        self.say_stopped(self.continued || self.repeats_for_good())
+        self.say_stopped(self.continued || self.repeats_for_good() || nameless)
     }
 
     fn ends(&self) -> MutexGuard<'_, ()> {
@@ -1851,13 +1884,25 @@ fn judge(
         return Verdict::Free(Free::Missing);
     };
     watch.saw(version.clone(), asked, now, policy.interval);
-    let clean = object.as_ref().is_some_and(SessionObject::ended_clean);
-    match object.as_ref().map(|o| o.state) {
-        Some(SessionState::Stopped) if clean => Verdict::Free(Free::Stopped),
-        Some(SessionState::Stopped) => Verdict::Free(Free::Unclean),
-        Some(SessionState::Broken) => Verdict::Free(Free::Broken),
-        Some(SessionState::Live) | None if watch.is_due(policy) => Verdict::Due,
-        Some(SessionState::Live) | None => Verdict::Wait,
+    match why_free(Some(object.as_ref())) {
+        Some(why) => Verdict::Free(why),
+        None if watch.is_due(policy) => Verdict::Due,
+        None => Verdict::Wait,
+    }
+}
+
+/// Why the volumes of a session with this object are free. None: they are not.
+/// The object may be missing, and one that is there may not be readable.
+pub(crate) fn why_free(object: Option<Option<&SessionObject>>) -> Option<Free> {
+    match object {
+        None => Some(Free::Missing),
+        Some(None) => None,
+        Some(Some(o)) => match o.state {
+            SessionState::Stopped if o.ended_clean() => Some(Free::Stopped),
+            SessionState::Stopped => Some(Free::Unclean),
+            SessionState::Broken => Some(Free::Broken),
+            SessionState::Live => None,
+        },
     }
 }
 
@@ -1898,8 +1943,26 @@ struct Waiter<'a> {
     /// Our takeover manifest was sent for the generation after this one, and
     /// nobody knows what became of it.
     sent: Option<u64>,
+    /// Its records were released in this process, so nobody can replay them.
+    gone: Option<LogMark>,
+    /// How long to wait before the next try, after a takeover that was of no use.
+    pause: Duration,
     /// When trouble with the store was last reported.
     noted: Option<Instant>,
+}
+
+/// An opened volume, and the lock that keeps others away from it.
+type Opened = (Fs, Arc<ObjectVolume>, VolumeLock);
+
+/// Why a volume was not opened.
+enum Failed {
+    /// Look again, now.
+    Again,
+    Because(FsError),
+}
+
+fn no_longer(vol: &str) -> io::Error {
+    io::Error::other(format!("volume {vol} is not to be opened any more"))
 }
 
 impl<'a> Waiter<'a> {
@@ -1921,12 +1984,22 @@ impl<'a> Waiter<'a> {
             seen: None,
             opened: None,
             sent: None,
+            gone: None,
+            pause: Duration::ZERO,
             noted: None,
         })
     }
 
     fn pause(&self) {
-        std::thread::sleep((self.lease.policy.interval / 2).max(Duration::from_millis(10)));
+        let step = (self.lease.policy.interval / 2).max(Duration::from_millis(10));
+        let end = Instant::now() + self.pause.max(step);
+        while !self.lease.is_stopped() && !self.lease.is_replaced() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(step));
+        }
     }
 
     /// Report `e` and go on, but not more than once a minute. An error that
@@ -2002,18 +2075,155 @@ impl<'a> Waiter<'a> {
         Ok(None)
     }
 
-    /// Take the volume over from generation `gen`, which is free. `fate` says
-    /// what becomes of the mark of a log.
-    fn take(
-        &self,
-        gen: u64,
-        fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
-    ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
-        let me = (self.lease.node(), self.lease.session());
+    /// What becomes of the mark of `head`, which we may take over because of `why`.
+    /// Waits until the log of this node is read, if it has to. An error if the
+    /// volume stays closed.
+    fn fate(&self, head: &Manifest, why: Free) -> io::Result<MarkFate> {
+        let lease = self.lease;
+        let Some(mark) = &head.log else {
+            return Ok(MarkFate::NoMark);
+        };
+        if let Some(said) = lease.does_not_fit(self.vol, mark) {
+            return Err(invalid(said));
+        }
+        let mut no_log = None;
+        let holds = |id: &LogId| match lease.log.wait_recovered() {
+            Ok(log) => {
+                let holds = Holds::of(&log, id);
+                no_log = Some(format!(
+                    "the log here is another one, {}",
+                    hex_id(&log.id())
+                ));
+                holds
+            }
+            Err(why) => {
+                no_log = Some(why);
+                Holds::No
+            }
+        };
+        match MarkFate::of(head, why, lease.node(), holds) {
+            // Some records of a sound log are gone all the same.
+            Some(MarkFate::Keep) if self.gone.as_ref() == Some(mark) => Ok(MarkFate::KeepAndLost),
+            Some(fate) => Ok(fate),
+            None => {
+                let why = no_log.expect("it was asked");
+                Err(invalid(lease.refuse(head, mark, why)))
+            }
+        }
+    }
+
+    /// Take the volume over from generation `gen`, which is free because of `why`,
+    /// and replay what the log of this node has. The lock of the volume is held
+    /// from the decision about its mark on: the caller keeps it until the volume is
+    /// on the list of those that are open, or given away. `still` is asked under
+    /// this lock, right before the takeover manifest is sent.
+    fn open(&mut self, gen: u64, why: Free, still: &dyn Fn() -> bool) -> Result<Opened, Failed> {
+        let (lease, vol) = (self.lease, self.vol);
+        let (mut lock, mut mark, mut sent) = (None, None, false);
+        let fate = |head: &Manifest| {
+            lock = Some(lease.log.lock_volume(head.uuid));
+            if !still() {
+                return Err(no_longer(vol));
+            }
+            let fate = self.fate(head, why)?;
+            lease.intend(vol)?;
+            if lease.is_stopped() {
+                return Err(lease.has_stopped());
+            }
+            if !still() {
+                return Err(no_longer(vol));
+            }
+            if matches!(fate, MarkFate::Keep | MarkFate::KeepAndLost) {
+                mark = head.log.map(|mark| (mark, fate));
+            }
+            sent = true;
+            Ok(fate)
+        };
+        let me = (lease.node(), lease.session());
         let bucket = Arc::clone(self.bucket);
-        let (fs, sink) = open_volume_with(bucket, self.root, self.vol, me, Some(gen), fate)?;
-        self.lease.add_volume(&sink);
-        Ok((fs, sink))
+        let opened = open_volume_with(bucket, self.root, vol, me, Some(gen), fate);
+        let opened = opened.map_err(Failed::Because).and_then(|(mut fs, sink)| {
+            if let Some((mark, fate)) = mark {
+                self.replay(&mut fs, &sink, &mark, fate)?;
+            }
+            Ok((fs, sink))
+        });
+        match opened {
+            Ok((fs, sink)) => Ok((fs, sink, lock.expect("taken above"))),
+            Err(e) => {
+                if sent && !matches!(e, Failed::Because(FsError::Fenced)) {
+                    self.sent = Some(gen);
+                    // The next try has an epoch of its own.
+                    let pause = (self.pause * 2).max(self.lease.policy.interval / 2);
+                    self.pause = pause.min(MOST_PAUSE);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Repeat the changes behind `mark`, the mark of the manifest before ours.
+    fn replay(
+        &mut self,
+        fs: &mut Fs,
+        sink: &ObjectVolume,
+        mark: &LogMark,
+        fate: MarkFate,
+    ) -> Result<(), Failed> {
+        let head = sink.last_manifest();
+        let refuse = |why: String| {
+            let said = self.lease.refuse_record(&head, mark, why);
+            Failed::Because(io_err(invalid(said)))
+        };
+        let log = self.lease.log.wait_recovered();
+        let log = log.map_err(|e| Failed::Because(io_err(io::Error::other(e))))?;
+        fs.begin_replay(LogPosition {
+            seq: mark.seq,
+            change: mark.change,
+        })
+        .map_err(Failed::Because)?;
+        let mut failed = None;
+        let mut each = |seq: u64, raw: &[u8]| match fs.replay(seq, raw) {
+            Ok(()) => true,
+            Err(e) => {
+                failed = Some((seq, e));
+                false
+            }
+        };
+        let read = log.read(head.uuid, mark.log, mark.epoch, mark.seq + 1, &mut each);
+        let lost = fate == MarkFate::KeepAndLost;
+        let last = match (failed, read) {
+            (Some((_, e @ FsError::Store(StoreError::Io(_)))), _) => {
+                return Err(Failed::Because(e))
+            }
+            (Some((seq, e @ FsError::IncompatibleFeature(_))), _) => {
+                return Err(refuse(format!(
+                    "change {seq} in the log of this node is of a newer build, so start that one \
+                     ({e})"
+                )))
+            }
+            (Some((seq, e)), _) => {
+                let what = "in the log of this node does not fit the volume";
+                return Err(refuse(format!("change {seq} {what}: {e}")));
+            }
+            (None, Ok(last)) => last.unwrap_or(mark.seq),
+            (None, Err(ReadError::Released)) if lost => mark.seq,
+            (None, Err(ReadError::Released)) => {
+                self.gone = Some(*mark);
+                return Err(Failed::Again);
+            }
+            (None, Err(e)) => return Err(refuse(format!("{e}; a new start reads it again"))),
+        };
+        let its = |f: &OldRecords| (f.log, f.epoch) == (mark.log, mark.epoch) && f.last_seq > last;
+        if !lost && log.old_records_of(&head.uuid).iter().any(its) {
+            let missing = last + 1;
+            return Err(refuse(format!(
+                "change {missing} is missing in the log of this node, which has later ones"
+            )));
+        }
+        let records = fs.end_replay().map_err(Failed::Because)?;
+        sink.replay_ended(log, records);
+        Ok(())
     }
 
     /// One look at the volume, and the next step if its owner is silent.
@@ -2021,8 +2231,6 @@ impl<'a> Waiter<'a> {
         // The manifest first. Nobody else can take the volume without writing
         // another one, and the session it names cannot come back.
         let head = self.head()?;
-        // An error if we must not take it: before a session is broken for it.
-        MarkFate::of(&head, self.lease.node()).map_err(io_err)?;
         let gen = head.generation;
         if self.opened.is_none() && !self.can_open(gen)? {
             return Ok(Look::Wait);
@@ -2070,6 +2278,11 @@ impl<'a> Waiter<'a> {
                 Ok(Look::Wait)
             }
             Verdict::Due => {
+                // An error if we must not take it: before a session is broken for
+                // it.
+                self.fate(&head, Free::Broken).map_err(io_err)?;
+                let seen = self.seen.as_ref().expect("set above");
+                let (node, session) = seen.owner.as_ref().expect("judged above");
                 let (object, version) = found.as_ref().expect("seen for W");
                 let (watched, by) = ((object.as_ref(), version), (lease.node(), lease.session()));
                 break_session(bucket, self.root, node, *session, watched, by).map_err(io_err)?;
@@ -2106,33 +2319,27 @@ impl<'a> Waiter<'a> {
                     // The head has moved on.
                     Ok(false) => continue,
                     Err(e) => self.trouble(e, &mut note)?,
-                    Ok(true) => {
-                        let listed = lease.intend(vol);
-                        if lease.is_replaced() || lease.is_stopped() {
+                    Ok(true) => match self.open(gen, why, &|| true) {
+                        Ok((fs, sink, lock)) => {
+                            lease.add_volume(&sink);
+                            drop(lock);
+                            if !sink.is_fenced() {
+                                return Ok(Some((fs, sink, why)));
+                            }
+                            // Our session has ended meanwhile.
                             continue;
                         }
-                        match listed {
-                            Err(e) => self.trouble(io_err(e), &mut note)?,
-                            Ok(()) => match self.take(gen, |h| MarkFate::of(h, lease.node())) {
-                                Ok((fs, sink)) if !sink.is_fenced() => {
-                                    return Ok(Some((fs, sink, why)))
-                                }
-                                // Our session has ended meanwhile.
-                                Ok(_) => continue,
-                                Err(FsError::Fenced) => {
-                                    let taken = gen + 1;
-                                    note(&format!(
-                                        "volume {vol}: another node took generation {taken} first"
-                                    ));
-                                    continue;
-                                }
-                                Err(e) => {
-                                    self.sent = Some(gen);
-                                    self.trouble(e, &mut note)?;
-                                }
-                            },
+                        Err(_) if lease.is_replaced() || lease.is_stopped() => continue,
+                        Err(Failed::Again) => continue,
+                        Err(Failed::Because(FsError::Fenced)) => {
+                            let taken = gen + 1;
+                            note(&format!(
+                                "volume {vol}: another node took generation {taken} first"
+                            ));
+                            continue;
                         }
-                    }
+                        Err(Failed::Because(e)) => self.trouble(e, &mut note)?,
+                    },
                 },
             }
             if !self.may_still_arrive() && cancel() {
@@ -2147,6 +2354,21 @@ impl<'a> Waiter<'a> {
     fn may_still_arrive(&self) -> bool {
         let newest = self.seen.as_ref().map(|s| s.generation);
         self.sent.is_some_and(|gen| newest.is_none_or(|n| n <= gen))
+    }
+
+    /// Does the newest manifest name our session, or may it soon?
+    fn may_be_ours(&self) -> bool {
+        let (node, session) = (self.lease.node(), self.lease.session());
+        let owner = self.seen.as_ref().and_then(|s| s.owner.as_ref());
+        self.may_still_arrive() || owner.is_some_and(|o| (o.0.as_str(), o.1) == (node, session))
+    }
+
+    /// The volume was not opened.
+    fn gives_up(&self) {
+        match self.may_be_ours() {
+            true => self.lease.leaves(self.vol),
+            false => self.lease.intends_no_more(self.vol),
+        }
     }
 }
 
@@ -2182,8 +2404,8 @@ pub fn acquire_volume_unless(
 ) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
     let mut waiter = Waiter::new(bucket, root, vol, want, lease)?;
     let taken = waiter.acquire(note, cancel);
-    if !waiter.may_still_arrive() {
-        lease.intends_no_more(vol);
+    if !matches!(taken, Ok(Some(_))) {
+        waiter.gives_up();
     }
     taken
 }
@@ -2193,8 +2415,8 @@ pub fn acquire_volume_unless(
 /// all its volumes with its next beat, and may answer reads until then, for
 /// less than `T`.
 ///
-/// If the log of a node may hold newer changes, this is an error before anything
-/// is written, unless `accept_loss`.
+/// If the log of another node may hold newer changes, this is an error before
+/// anything is written, unless `accept_loss`.
 pub fn force_volume(
     bucket: &Arc<dyn Bucket>,
     root: &str,
@@ -2204,37 +2426,52 @@ pub fn force_volume(
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     let want = Want::default();
     let mut waiter = Waiter::new(bucket, root, vol, &want, lease)?;
-    let fate = |head: &Manifest| match head.log {
-        Some(_) if accept_loss => Ok(MarkFate::Lost),
-        _ => MarkFate::none_of(head),
-    };
+    let taken = force(&mut waiter, accept_loss);
+    if taken.is_err() {
+        waiter.gives_up();
+    }
+    taken
+}
+
+fn force(waiter: &mut Waiter, accept_loss: bool) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    let (lease, root) = (waiter.lease, waiter.root);
     // A running owner can beat or commit between two of our steps.
     for _ in 0..FORCE_TRIES {
         let head = waiter.head()?;
-        fate(&head).map_err(io_err)?;
         let owner = waiter.owner_of(&head).map_err(io_err)?;
         let ours = (lease.node().to_string(), lease.session());
-        if let Some((node, session)) = owner.filter(|o| *o != ours) {
-            let bucket = lease.bucket.as_ref();
-            let found = read_session(bucket, root, &node, session).map_err(io_err)?;
-            if let Some((object, version)) = found {
-                let ended = object.as_ref().is_some_and(|o| o.state.is_final());
-                let by = (ours.0.as_str(), ours.1);
-                if !ended {
-                    let watched = (object.as_ref(), &version);
-                    let done = break_session(bucket, root, &node, session, watched, by);
-                    let changed = done.map_err(io_err)? == Break::Changed;
-                    if changed {
-                        continue;
-                    }
-                }
+        let (bucket, mut lives, mut why) = (lease.bucket.as_ref(), None, Free::NoSession);
+        if let Some((node, session)) = owner {
+            if (&node, session) == (&ours.0, ours.1) {
+                why = Free::Ours;
+            } else {
+                let found = read_session(bucket, root, &node, session).map_err(io_err)?;
+                why = why_free(found.as_ref().map(|(o, _)| o.as_ref())).unwrap_or(Free::Broken);
+                let ended =
+                    |o: &Option<SessionObject>| o.as_ref().is_some_and(|o| o.state.is_final());
+                lives = found.filter(|(o, _)| !ended(o)).map(|f| (node, session, f));
+            }
+        }
+        // Before the session of the owner is broken.
+        let fate = waiter.fate(&head, why).map_err(io_err)?;
+        if fate == MarkFate::Lost && !accept_loss {
+            MarkFate::none_of(&head).map_err(io_err)?;
+        }
+        if let Some((node, session, (object, version))) = lives {
+            let (watched, by) = ((object.as_ref(), &version), (ours.0.as_str(), ours.1));
+            let done = break_session(bucket, root, &node, session, watched, by);
+            if done.map_err(io_err)? == Break::Changed {
+                continue;
             }
         }
         if waiter.can_open(head.generation)? {
-            lease.intend(vol).map_err(io_err)?;
-            match waiter.take(head.generation, fate) {
-                Err(FsError::Fenced) => {}
-                taken => return taken,
+            match waiter.open(head.generation, why, &|| true) {
+                Ok((fs, sink, _lock)) => {
+                    lease.add_volume(&sink);
+                    return Ok((fs, sink));
+                }
+                Err(Failed::Again | Failed::Because(FsError::Fenced)) => {}
+                Err(Failed::Because(e)) => return Err(e),
             }
         }
     }
@@ -2243,6 +2480,10 @@ pub fn force_volume(
 
 /// How often [`force_volume`] tries.
 const FORCE_TRIES: usize = 10;
+
+mod left;
+pub use left::{Given, Refusal};
+use left::{OldRecords as OldRecordsOfLog, Refused};
 
 #[cfg(test)]
 mod model;

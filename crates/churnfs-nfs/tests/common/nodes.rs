@@ -25,6 +25,8 @@ use churnfs_core::health::unavailable;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
+use churnfs_object::local_log::sim::SimDisk;
+use churnfs_object::local_log::{LogDir, LogNotify, LogOptions, Outcome, VolumeId};
 use churnfs_object::namespace::{ControlLog, MembersTable, NamespaceLog};
 use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched, GcPolicy,
@@ -45,6 +47,13 @@ pub fn policy() -> LivenessPolicy {
         stale_after: Duration::from_millis(400),
         margin: Duration::from_millis(200),
     }
+}
+
+/// Nobody waits for the log.
+struct Silent;
+
+impl LogNotify for Silent {
+    fn logged(&self, _: VolumeId, _: u64, _: Outcome) {}
 }
 
 pub struct Node {
@@ -88,12 +97,14 @@ impl Node {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_listener_until(listener, &shared, &stop);
         };
-        Node::launch(cfg, setup, serve).0
+        Node::launch(cfg, None, setup, serve).0
     }
 
-    /// Also returns the thread that runs `serve`.
+    /// Also returns the thread that runs `serve`. With `log` the changes of each
+    /// volume go there, but no client gets an answer from it.
     fn launch(
         cfg: ClusterConfig,
+        log: Option<&SimDisk>,
         setup: impl FnOnce(&mut Shared),
         serve: impl FnOnce(TcpListener, Shared, Arc<AtomicBool>) + Send + 'static,
     ) -> (Node, JoinHandle<()>) {
@@ -103,7 +114,19 @@ impl Node {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
         let report = move |e| ev.lock().unwrap().push((Instant::now(), e));
-        let agent = ClusterAgent::new(cfg, &mut shared, report).expect("start node");
+        let agent = match log {
+            None => ClusterAgent::new(cfg, &mut shared, report),
+            Some(disk) => {
+                let options = LogOptions {
+                    size: 64 << 20,
+                    may_vanish: true,
+                };
+                let dir = LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
+                let notify = Arc::new(Silent);
+                ClusterAgent::with_log_for_tests(cfg, dir, notify, &mut shared, report)
+            }
+        };
+        let agent = agent.expect("start node");
         let listener = common::bind_free();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -573,6 +596,8 @@ pub struct RigOptions {
     pub gc: GcPolicy,
     /// 1 until item 4.13.
     pub volumes_per_node: usize,
+    /// Each node has a log of its own.
+    pub logs: bool,
 }
 
 impl Default for RigOptions {
@@ -589,6 +614,7 @@ impl Default for RigOptions {
             },
             gc: GcPolicy::eager(),
             volumes_per_node: 1,
+            logs: false,
         }
     }
 }
@@ -625,6 +651,8 @@ pub struct Rig {
     /// Earlier processes of nodes that were started again.
     former: Vec<Member>,
     opts: RigOptions,
+    /// By node: the disk with its log.
+    pub disks: BTreeMap<String, SimDisk>,
     directory: Directory,
     stored: Arc<Mutex<Vec<Stored>>>,
 }
@@ -642,6 +670,7 @@ impl Rig {
             nodes: BTreeMap::new(),
             former: Vec::new(),
             opts,
+            disks: BTreeMap::new(),
             directory: Arc::default(),
             stored: Arc::default(),
         };
@@ -811,6 +840,14 @@ impl Rig {
             assert!(m.hurt, "{name} runs");
             self.former.push(m);
         }
+        if self.opts.logs {
+            // What is left of the process before does not get at this one.
+            let disk = SimDisk::new(1);
+            if let Some(before) = self.disks.get(name) {
+                disk.put_back(&before.copy());
+            }
+            self.disks.insert(name.to_string(), disk);
+        }
         let line = Arc::new(Line {
             node: name.to_string(),
             store: Arc::clone(&self.store),
@@ -836,7 +873,7 @@ impl Rig {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_concurrent_until(listener, shared, stop);
         };
-        let (node, server) = Node::launch(cfg, setup, serve);
+        let (node, server) = Node::launch(cfg, self.disks.get(name), setup, serve);
         let rounds = node.agent.spawn();
         let mut directory = self.directory.lock().unwrap();
         directory.insert(name.to_string(), node.addr);

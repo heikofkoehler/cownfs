@@ -8,7 +8,7 @@ mod ownership_common;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
@@ -20,8 +20,8 @@ use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{
     LocalLog, LogDir, LogNotify, LogOptions, OpenError, Outcome, VolumeId,
 };
-use churnfs_object::{create_volume, Bucket, BucketOp, CreateError, ETag, Fetched, MemObjectStore};
-use churnfs_object::{ObjectMeta, ReplaceError};
+use churnfs_object::{create_volume, Bucket, BucketOp, MemObjectStore};
+use common::cut::Cut;
 use common::dir_bucket::DirBucket;
 use ownership_common::{session_key, session_of, Gate, HOUR};
 
@@ -332,66 +332,6 @@ fn the_request_that_goes_on_is_lost() {
     }
 }
 
-/// Every request after the first `left` fails.
-struct Cut {
-    inner: Arc<dyn Bucket>,
-    left: Mutex<u64>,
-}
-
-impl Cut {
-    fn next(&self) -> std::io::Result<&dyn Bucket> {
-        let mut left = self.left.lock().unwrap();
-        if *left == 0 {
-            return Err(std::io::Error::other("this process is dead"));
-        }
-        *left -= 1;
-        Ok(self.inner.as_ref())
-    }
-}
-
-impl Bucket for Cut {
-    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
-        self.next()?.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
-        self.next()?.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
-        self.next()?.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> std::io::Result<()> {
-        self.next()?.delete(key)
-    }
-    fn head(&self, key: &str) -> std::io::Result<Option<ObjectMeta>> {
-        self.next()?.head(key)
-    }
-    fn list_meta(
-        &self,
-        dir: &str,
-        after: Option<&str>,
-    ) -> std::io::Result<Vec<(String, ObjectMeta)>> {
-        self.next()?.list_meta(dir, after)
-    }
-    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> std::io::Result<Fetched> {
-        self.next()?.get_if_changed(key, known)
-    }
-    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
-        self.next()?.put_create_etag(key, data)
-    }
-    fn put_etag(&self, key: &str, data: Vec<u8>) -> std::io::Result<ETag> {
-        self.next()?.put_etag(key, data)
-    }
-    fn put_if_match(
-        &self,
-        key: &str,
-        data: Vec<u8>,
-        expected: &ETag,
-    ) -> Result<ETag, ReplaceError> {
-        let inner = self.next().map_err(ReplaceError::Io)?;
-        inner.put_if_match(key, data, expected)
-    }
-}
-
 /// A start that is killed after any number of its requests: the next one still
 /// finds out that the log is whole.
 #[test]
@@ -404,17 +344,14 @@ fn a_start_can_be_killed_at_each_request() {
         first.lease.round();
         let id = log.id();
         drop((log, first));
-        let cut = Arc::new(Cut {
-            inner: store.clone(),
-            left: Mutex::new(left),
-        });
+        let cut = Cut::new(&store, left);
         let killed_store: Arc<dyn Bucket> = cut.clone();
         let dir = dir_on(&disk).map(|dir| dir.on_boot(boot));
         // It gives up after `T`, or serves nothing.
         let killed = start(&killed_store, quick(), dir);
         if let Ok(killed) = &killed {
             until("recovery", || killed.log.current().is_some());
-            until("death", || *cut.left.lock().unwrap() == 0);
+            until("death", || cut.left() == 0);
         }
         drop(killed);
         let dir = dir_on(&disk).map(|dir| dir.on_boot(boot));

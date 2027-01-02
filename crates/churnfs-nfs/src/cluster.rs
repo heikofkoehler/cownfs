@@ -14,6 +14,9 @@
 //!    the owned volume to the node it was moved to. A takeover runs in a
 //!    thread of its own, so the rounds go on while it waits. One that fails
 //!    is tried again after a while, which grows.
+//! 5. Give away what the process before had and nobody has opened, if its session
+//!    goes on here ([`NodeLease::left`]), in another thread: that one never waits
+//!    for a node. Two that wait for a volume of each other would wait for ever.
 //!
 //! A round makes no request for a volume this node does not own. Who
 //! serves such a volume is looked up when a client asks
@@ -24,13 +27,14 @@
 //! process exits and comes back as a fresh node, so no state of the
 //! old volume outlives it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::liveness::Want;
+use churnfs_object::liveness::{Given, Want};
+use churnfs_object::local_log::{LogDir, LogNotify};
 use churnfs_object::namespace::{
     Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
 };
@@ -164,6 +168,26 @@ struct Retry {
     said: String,
 }
 
+/// Volumes of this session that nobody has open and that are not assigned to this
+/// node. There is a thread only while one of them is due.
+#[derive(Default)]
+struct Giving {
+    thread: Option<JoinHandle<()>>,
+    /// The decision and the list ([`NodeLease::left_changes`]) that `todo` is from.
+    seen: Option<(u64, u64)>,
+    todo: BTreeMap<String, Give>,
+}
+
+struct Give {
+    /// None: nobody wants it.
+    to: Option<String>,
+    /// None: there is nothing to do until the decision changes.
+    at: Option<Instant>,
+    wait: Duration,
+    /// The last error, as it was reported.
+    said: String,
+}
+
 /// The longest time between two tries to take a volume over.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
@@ -188,6 +212,11 @@ pub struct ClusterAgent {
     acquiring: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
     /// By volume: those that could not be taken over.
     retry: Mutex<HashMap<String, Retry>>,
+    /// The newest decision.
+    control: Mutex<Option<Arc<Control>>>,
+    giving: Mutex<Giving>,
+    /// The changes of each volume go to the log of this node.
+    logs: bool,
     owned: Mutex<Option<Owned>>,
     done: std::sync::atomic::AtomicBool,
     events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
@@ -276,15 +305,40 @@ impl ClusterAgent {
         shared: &mut Shared,
         events: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
+        Self::start(cfg, None, shared, Arc::new(events))
+    }
+
+    /// The same with the log of this node, which gets the changes of each volume.
+    /// For tests: no client gets an answer from the log yet.
+    #[doc(hidden)]
+    pub fn with_log_for_tests(
+        cfg: ClusterConfig,
+        log: Result<LogDir, String>,
+        notify: Arc<dyn LogNotify>,
+        shared: &mut Shared,
+        events: impl Fn(AgentEvent) + Send + Sync + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start(cfg, Some((log, notify)), shared, Arc::new(events))
+    }
+
+    fn start(
+        cfg: ClusterConfig,
+        log: Option<(Result<LogDir, String>, Arc<dyn LogNotify>)>,
+        shared: &mut Shared,
+        events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    ) -> std::io::Result<Arc<Self>> {
         let ns = Arc::new(NamespaceLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let ctl = Arc::new(ControlLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
-        let lease = NodeLease::start(
-            Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket)),
-            &cfg.root,
-            &cfg.node,
-            cfg.liveness.clone(),
-        )?;
-        let events: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(events);
+        let (root, node, policy) = (&cfg.root, &cfg.node, cfg.liveness.clone());
+        let beats = Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket));
+        let logs = log.is_some();
+        let lease = match log {
+            None => NodeLease::start(beats, root, node, policy)?,
+            Some((log, notify)) => {
+                NodeLease::start_with_log(beats, root, node, policy, log, notify)?.lease
+            }
+        };
+        lease.judge_records(Arc::clone(&cfg.bucket))?;
         let members = Arc::new(MembersTable::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let view = Arc::new(ClusterView::with_owners(
             crate::server::ns_uuid_for(&cfg.root),
@@ -315,6 +369,9 @@ impl ClusterAgent {
             wanted: Mutex::new(None),
             acquiring: Mutex::new(None),
             retry: Mutex::default(),
+            control: Mutex::default(),
+            giving: Mutex::default(),
+            logs,
             owned: Mutex::new(None),
             done: std::sync::atomic::AtomicBool::new(false),
             events,
@@ -436,7 +493,121 @@ impl ClusterAgent {
         )?;
         // Before acting, which may fail every round.
         self.trim_if_due(control.as_ref());
-        self.act(&table, control.as_ref())
+        self.lease.set_names(Arc::clone(&table));
+        let control = control.map(Arc::new);
+        let control = {
+            let mut newest = self.control.lock().unwrap();
+            let gen = |c: &Option<Arc<Control>>| c.as_ref().map(|c| c.generation);
+            if gen(&newest) != gen(&control) {
+                // Records of a volume that another node has now are of no use.
+                self.lease.judge_records_soon();
+            }
+            *newest = control;
+            newest.clone()
+        };
+        if let Some(control) = &control {
+            let is_ours = |vol: &str| control.assignments.get(vol) == Some(&self.cfg.node);
+            self.lease.forget_refused(is_ours);
+            self.give_away(control)?;
+        }
+        self.attach_log_if_ready();
+        self.act(&table, control.as_deref())
+    }
+
+    /// See [`Giving`].
+    fn give_away(&self, control: &Control) -> std::io::Result<()> {
+        let mut giving = self.giving.lock().unwrap();
+        if giving.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return Ok(());
+        }
+        giving.thread = None;
+        let now = Instant::now();
+        let seen = (control.generation, self.lease.left_changes());
+        if giving.seen != Some(seen) {
+            let mut before = std::mem::take(&mut giving.todo);
+            for vol in self.lease.left() {
+                let to = control.assignments.get(&vol).cloned();
+                if to.as_ref() == Some(&self.cfg.node) {
+                    continue;
+                }
+                let give = before.remove(&vol).filter(|g| g.to == to);
+                let give = give.unwrap_or(Give {
+                    to,
+                    at: Some(now),
+                    wait: self.cfg.liveness.interval,
+                    said: String::new(),
+                });
+                giving.todo.insert(vol, give);
+            }
+            giving.seen = Some(seen);
+        }
+        let is_due = |g: &Give| g.at.is_some_and(|at| at <= now);
+        let Some(me) = self.me.upgrade() else {
+            return Ok(());
+        };
+        if giving.todo.values().any(is_due) {
+            let thread = std::thread::Builder::new().name("hand-off".into());
+            giving.thread = Some(thread.spawn(move || while me.give_next() {})?);
+        }
+        Ok(())
+    }
+
+    /// Give away the next volume that is due. False: there is none.
+    fn give_next(&self) -> bool {
+        let next = {
+            let giving = self.giving.lock().unwrap();
+            let now = Instant::now();
+            let mut todo = giving.todo.iter();
+            let due = todo.find(|(_, g)| g.at.is_some_and(|at| at <= now));
+            due.map(|(vol, g)| (vol.clone(), g.to.clone()))
+        };
+        let Some((vol, to)) = next.filter(|_| !self.is_done()) else {
+            return false;
+        };
+        let still = || {
+            let control = self.control.lock().unwrap();
+            let assigned = control.as_ref().map(|c| c.assignments.get(&vol));
+            assigned == Some(to.as_ref())
+        };
+        let given = (self.lease).give_left(&self.cfg.bucket, &vol, to.as_deref(), &still);
+        let note = |m: String| (self.events)(AgentEvent::Note(m));
+        let mut giving = self.giving.lock().unwrap();
+        let Some(give) = giving.todo.get_mut(&vol) else {
+            return true;
+        };
+        match given {
+            Ok(Given::Away) => {
+                let to = to.unwrap_or_default();
+                note(format!(
+                    "volume {vol}: given to {to}, and was not opened here"
+                ));
+                giving.todo.remove(&vol);
+            }
+            Ok(Given::NotOurs | Given::NoMore) => _ = giving.todo.remove(&vol),
+            Ok(Given::Stays) => give.at = None,
+            Ok(Given::NotYet) => give.at = Some(Instant::now() + self.cfg.liveness.interval),
+            Err(e) => {
+                let said = e.to_string();
+                give.at = Some(Instant::now() + give.wait);
+                give.wait = (give.wait * 2).min(MAX_RETRY_WAIT);
+                if give.said != said {
+                    note(format!("volume {vol}: cannot be given away: {said}"));
+                    give.said = said;
+                }
+            }
+        }
+        true
+    }
+
+    /// The log may not have been ready when the volume was opened.
+    fn attach_log_if_ready(&self) {
+        let (slot, sink) = match self.owned.lock().unwrap().as_ref() {
+            Some(o) if self.logs && !o.sink.has_log() => (Arc::clone(&o.slot), o.sink.clone()),
+            _ => return,
+        };
+        if let Some(log) = self.lease.log().ready() {
+            let _ = sink.attach_log(&mut slot.fs.write().unwrap(), log);
+        }
     }
 
     /// If this node is the controller, trim the logs about once an hour.
@@ -592,8 +763,8 @@ impl ClusterAgent {
             |m| (self.events)(AgentEvent::Note(m.to_string())),
             || self.is_unwanted(vol),
         )
-        .map_err(|e| std::io::Error::other(format!("take over {vol}: {e:?}")))?;
-        let Some((fs, sink, why)) = got else {
+        .map_err(|e| std::io::Error::other(format!("take over {vol}: {e}")))?;
+        let Some((mut fs, sink, why)) = got else {
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: no longer waiting for it"
             )));
@@ -601,6 +772,17 @@ impl ClusterAgent {
         };
         if let Some(p) = &self.cfg.gc {
             sink.set_gc_policy(p.clone());
+        }
+        if sink.needs_old_records() {
+            (self.events)(AgentEvent::Note(format!(
+                "volume {vol}: replayed {} changes from the log of this node",
+                sink.replayed()
+            )));
+        }
+        if let Some(log) = self.lease.log().ready().filter(|_| self.logs) {
+            // Nobody has used the volume yet.
+            sink.attach_log(&mut fs, log)
+                .expect("a log for a new volume");
         }
         sink.start_gc_thread();
         // A planned move hands its NFS state over: clients keep their

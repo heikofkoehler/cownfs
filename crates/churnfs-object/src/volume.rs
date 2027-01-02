@@ -355,6 +355,12 @@ pub struct ObjectVolume {
     hook: OnceLock<Arc<VolumeLog>>,
     /// No other lock is taken under it.
     mark: Mutex<MarkState>,
+    /// The log with the records from before the takeover, as long as no stored
+    /// manifest has what was replayed: [`MarkState::needs_old_records`]. The first
+    /// commit drops them, whether the changes go to the log again or not.
+    old: Mutex<Option<Arc<LocalLog>>>,
+    /// How many changes the opening has replayed.
+    replayed: AtomicU64,
     /// The grace period after a loss has ended, and no manifest says so yet.
     end_loss: AtomicBool,
 }
@@ -630,6 +636,8 @@ impl ObjectVolume {
             own: Ownership::default(),
             hook: OnceLock::new(),
             mark: Mutex::default(),
+            old: Mutex::default(),
+            replayed: AtomicU64::new(0),
             end_loss: AtomicBool::new(false),
         }))
     }
@@ -649,10 +657,33 @@ impl ObjectVolume {
         Ok(())
     }
 
+    pub fn has_log(&self) -> bool {
+        self.hook.get().is_some()
+    }
+
     fn set_log(&self, fs: &mut Fs, id: LogId, hook: Arc<dyn ChangeLog>) -> Result<(), FsError> {
         fs.set_change_log(hook)?;
-        *self.mark.lock().unwrap() = MarkState::new(id);
+        self.mark.lock().unwrap().set_log(id);
         Ok(())
+    }
+
+    /// `records` changes were replayed from `log`, which is all that it has: the
+    /// volume may be committed, and the first commit drops them from the log.
+    pub(crate) fn replay_ended(&self, log: Arc<LocalLog>, records: u64) {
+        *self.old.lock().unwrap() = Some(log);
+        self.replayed.store(records, Ordering::SeqCst);
+        self.mark.lock().unwrap().replayed();
+    }
+
+    /// May a crash need the records that the log had of this volume before it was
+    /// opened? Until a commit with all of them is stored.
+    pub fn needs_old_records(&self) -> bool {
+        self.mark.lock().unwrap().needs_old_records()
+    }
+
+    /// How many changes the opening has replayed from the log of this node.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(Ordering::SeqCst)
     }
 
     /// For tests: the commits of `fs` set the mark of a log that does not exist.
@@ -708,7 +739,7 @@ impl ObjectVolume {
     fn log_wants_commit(&self, newest: &Manifest) -> bool {
         let open = newest.loss.as_ref().is_some_and(|l| l.open);
         (open && self.end_loss.load(Ordering::SeqCst))
-            || (newest.log.is_some() && self.mark.lock().unwrap().clears())
+            || (newest.log.is_some() && self.mark.lock().unwrap().wants_commit())
     }
 
     /// The volume's id (its directory under the root).
@@ -1389,6 +1420,9 @@ impl ObjectVolume {
     /// meanwhile, so it is built once per commit. It works on a copy: if it
     /// fails, nothing has changed and nothing was sent.
     fn plan(&self, c: &VolumeCommit) -> io::Result<Pending> {
+        if !self.mark.lock().unwrap().may_commit() {
+            return Err(io::Error::other("the log was not replayed yet"));
+        }
         let policy = self.gc_policy();
         let (now, src) = (gc::now_secs(), self.dev.as_ref());
         let head = self.head();
@@ -1688,7 +1722,7 @@ impl Sink {
             if next.successor.is_some() {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
-            let (gen, epoch) = (next.generation, next.epoch);
+            let (gen, epoch, uuid) = (next.generation, next.epoch, next.uuid);
             let open = next.loss.as_ref().is_some_and(|l| l.open);
             let marked = next.log.is_some();
             *me.last.lock().unwrap() = Head::new(next, Some(etag));
@@ -1698,8 +1732,11 @@ impl Sink {
             if !open {
                 me.end_loss.store(false, Ordering::SeqCst);
             }
-            if let Some(hook) = me.hook.get() {
-                hook.stored(epoch, c.seq.unwrap_or(0));
+            let (old, seq) = (me.old.lock().unwrap().take(), c.seq.unwrap_or(0));
+            match (me.hook.get(), old) {
+                (Some(hook), _) => hook.stored(epoch, seq),
+                (None, Some(log)) => log.committed(uuid, epoch, seq),
+                (None, None) => {}
             }
             *me.gc.last_commit.lock().unwrap() = p.since;
             me.gc.known.lock().unwrap().push((gen, Instant::now()));
@@ -1857,8 +1894,8 @@ pub fn open_volume_at(
 }
 
 /// [`open_volume`], or [`open_volume_at`] with a generation, for the process
-/// `session` of the node ([`crate::NodeLease::session`]). What becomes of the
-/// mark of a log is in [`MarkFate::of`].
+/// `session` of the node ([`crate::NodeLease::session`]). The log of this node is
+/// not asked: a server opens its volumes with [`crate::acquire_volume`].
 pub fn open_volume_as(
     bucket: Arc<dyn Bucket>,
     root: &str,
@@ -1869,7 +1906,7 @@ pub fn open_volume_as(
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     let fate = |head: &Manifest| match session {
         0 => MarkFate::none_of(head),
-        _ => MarkFate::of(head, node_id),
+        _ => MarkFate::without_log(head, node_id),
     };
     open_volume_with(bucket, root, vol_id, (node_id, session), gen, fate)
 }
@@ -1917,6 +1954,7 @@ pub(crate) fn open_volume_with(
             .map_err(io_err)?,
     );
     let state = state_from_manifest(&m).map_err(io_err)?;
+    let needs_replay = m.log.is_some();
     let sink = ObjectVolume::new(
         log,
         Arc::clone(&dev),
@@ -1927,6 +1965,9 @@ pub(crate) fn open_volume_with(
         true,
         since,
     )?;
+    if needs_replay {
+        sink.mark.lock().unwrap().needs_replay();
+    }
     let fs = Fs::open_volume(
         dev,
         Some(Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>),
@@ -2637,7 +2678,7 @@ mod tests {
             change(&mut fs, 0).unwrap();
             if !with_mark {
                 v.wait_gc();
-                let fate = |m: &Manifest| MarkFate::of(m, "m");
+                let fate = |m: &Manifest| MarkFate::without_log(m, "m");
                 (fs, v) = open_volume_with(store.clone(), "r", "v", ("m", 0), None, fate).unwrap();
                 v.set_gc_policy(GcPolicy::eager());
                 assert!(v.loss().unwrap().open);

@@ -816,9 +816,8 @@ fn tools_do_not_lose_what_is_in_a_log() {
     assert_eq!(session_of(&store, &owner).state, SessionState::Broken);
 }
 
-/// An operator has gone back to this build after a crash of a newer one. The
-/// log on this disk has the changes, and would never fit again after a takeover
-/// without them.
+/// The node was started without the log that has its last changes. That log would
+/// never fit again after a takeover without them.
 #[test]
 fn a_node_does_not_take_over_its_own_log() {
     let mem = Arc::new(MemObjectStore::new());
@@ -843,12 +842,15 @@ fn a_node_does_not_take_over_its_own_log() {
     let mut notes = Vec::new();
     let got = acquire_volume(&store, "r", "v", &lease, |n| notes.push(n.to_string()));
     let e = got.err().expect("the log was ignored").to_string();
-    let text = "volume v: the log on this machine has changes up to now that are not in the \
-                bucket, and this build cannot replay them (kept in the bucket: up to 2023-11-14 \
-                22:13:20 UTC). Start the newer build, or let another node take the volume and \
-                lose them";
+    let text = "volume v: this node confirmed changes after 2023-11-14 22:13:20 UTC that are only \
+                in its log 07070707070707070707070707070707, and that log cannot be used: this \
+                process was started without a log. Either\n\
+                - mount or repair the disk and start again: nothing is lost;\n\
+                - stop this node, and another one takes the volumes: those changes are lost.";
     assert!(e.contains(text), "{e}");
-    assert_eq!(notes, Vec::<String>::new(), "it would be tried for ever");
+    // Once: a store in trouble would be tried for ever.
+    let wait = "volume v is owned by 'a': waiting for its session to end";
+    assert_eq!(notes, [wait]);
     assert!(but_ours() == before, "something was written");
 
     let other = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();

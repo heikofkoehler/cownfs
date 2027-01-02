@@ -26,7 +26,7 @@
 //! gone at the next start, the segment behind it names an end that is not there,
 //! and the log counts as damaged: a false alarm, not a silent loss.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -35,7 +35,9 @@ use super::frame::{self, Frame, Ids, ALIGN, UNKNOWN};
 use super::state::{Pin, Span, State, Stop, Volume};
 use super::writer::{renew, Writer};
 use super::{segment_name, segment_of, write_ids, wrong, Core, Disk, DiskFile, LastBeat, LogDir};
-use super::{LogId, LogNotify, LogStatus, OpenError, Place, Sizes, VolumeId, Wrong, ID_NEW, SPARE};
+use super::{
+    LogId, LogNotify, LogStatus, OpenError, Place, ReadError, Sizes, VolumeId, Wrong, ID_NEW, SPARE,
+};
 
 /// What a log holds after a start.
 #[derive(Debug)]
@@ -463,6 +465,7 @@ pub(super) fn recover(
         busy: None,
         found_ids: known,
         had,
+        released: HashSet::new(),
         status: LogStatus::default(),
     };
     let (state, volumes) = take_index(state, index);
@@ -667,6 +670,13 @@ pub(super) fn old_records(st: &State) -> Vec<Found> {
     found
 }
 
+pub(super) fn old_records_of(st: &State, volume: &VolumeId) -> Vec<Found> {
+    let v = st.volumes.get(volume).filter(|v| !v.spans.is_empty());
+    v.map_or(Vec::new(), |v| {
+        found_in(*volume, &v.spans, v.covered, &st.found_ids)
+    })
+}
+
 /// See [`LocalLog::read`](super::LocalLog::read).
 pub(super) fn read(
     core: &Core,
@@ -675,9 +685,16 @@ pub(super) fn read(
     epoch: u64,
     from_seq: u64,
     each: &mut dyn FnMut(u64, &[u8]) -> bool,
-) -> io::Result<Option<u64>> {
+) -> Result<Option<u64>, ReadError> {
     let spans: Vec<Span> = {
         let st = core.state();
+        if st.released.contains(&(volume, epoch)) {
+            return Err(ReadError::Released);
+        }
+        let here = |v: &Volume| v.epoch == epoch && v.recovered.is_none_or(|old| old < epoch);
+        if st.volumes.get(&volume).is_some_and(here) {
+            return Err(ReadError::WrittenHere);
+        }
         let ours = |s: &&Span| s.epoch == epoch && st.found_ids[usize::from(s.log)] == log;
         st.volumes.get(&volume).map_or(Vec::new(), |v| {
             v.spans.iter().filter(ours).copied().collect()
@@ -713,7 +730,7 @@ pub(super) fn read(
                 "segment {} has changed at {} since the start",
                 s.segno, s.at
             );
-            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why).into());
         }
         for (i, record) in frame::records(bytes).enumerate() {
             let seq = s.first_seq + i as u64;

@@ -62,10 +62,10 @@ fn half_applied_hook_survives_the_takeover() {
     n1.stop();
 }
 
-/// The log of this node has changes of the volume, and this build cannot replay
-/// them. The node says so once and leaves the volume to another one.
+/// This node has confirmed changes of the volume that are only in its log, and it
+/// was started without that. It says so once and leaves the volume to another one.
 #[test]
-fn a_node_says_once_that_it_cannot_replay() {
+fn a_node_says_once_that_its_log_is_away() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     drop(create_volume(Arc::clone(&bucket), ROOT, "va", "n1", 4096).unwrap());
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
@@ -94,10 +94,7 @@ fn a_node_says_once_that_it_cannot_replay() {
         }
         std::thread::sleep(policy().interval / 4);
     }
-    assert!(
-        said[0].contains("this build cannot replay them"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("mount or repair the disk"), "{said:?}");
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(log.head(0).unwrap().unwrap(), marked, "taken all the same");
 

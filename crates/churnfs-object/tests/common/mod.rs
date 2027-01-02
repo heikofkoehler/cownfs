@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+pub mod cut;
 pub mod dir_bucket;
 pub mod live_map;
 
