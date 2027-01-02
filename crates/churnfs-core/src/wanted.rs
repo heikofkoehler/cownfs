@@ -10,6 +10,10 @@
 //! A change calls [`settle`] directly before its first step. If anything is
 //! missing, that fails too, and nothing was changed. If not, the run goes on
 //! to its end: a read then takes what was fetched, or waits for the store.
+//!
+//! If the store does not have the object of a block, the fetch does not fail:
+//! the block may have been freed since it was noted, and its object deleted.
+//! It is an error only if the next run asks for the same block again.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::block::BlockDevice;
-use crate::health::{is_patient, patiently, PatientDevice};
+use crate::health::{is_patient, missing, missing_object, patiently};
+use crate::health::{MissingObject, PatientDevice};
 use crate::{Block, BLOCK_SIZE};
 
 /// Reads at the same time for one request.
@@ -45,8 +50,10 @@ pub struct Wanted {
     late: usize,
     /// Nobody else can take them out, so each try gets further.
     have: HashMap<u64, Box<Block>>,
-    /// The device that the two above belong to. Another one, for example of
-    /// a newer generation in a replica, has other blocks.
+    /// Blocks whose object was not there when they were fetched.
+    gone: HashMap<u64, MissingObject>,
+    /// The device that all these belong to. Another one, for example of a
+    /// newer generation in a replica, has other blocks.
     dev: Option<Arc<PatientDevice>>,
 }
 
@@ -126,14 +133,19 @@ impl Wanted {
         self.missing.is_empty()
     }
 
+    /// Blocks asked for so far.
+    fn asked_for(&self) -> usize {
+        self.have.len() + self.gone.len() + self.noted.len()
+    }
+
     /// Will more be fetched than one try can note?
     pub fn is_large(&self) -> bool {
-        self.have.len() + self.noted.len() > MAX_ROUND
+        self.asked_for() > MAX_ROUND
     }
 
     /// Would [`Self::fetch`] get more than one request may have?
     pub fn is_full(&self) -> bool {
-        self.have.len() + self.noted.len() > MAX_BLOCKS
+        self.asked_for() > MAX_BLOCKS
     }
 
     /// Reads that asked the store although the change had begun.
@@ -143,7 +155,8 @@ impl Wanted {
 
     /// Get the blocks that the last try missed. Call this without any lock of
     /// the filesystem. In an outage it waits for a caller inside
-    /// [`patiently`], as every read does.
+    /// [`patiently`], as every read does. A missing object is no error here:
+    /// the next try says whether it still needs the block.
     pub fn fetch(&mut self) -> io::Result<()> {
         let runs = merged(std::mem::take(&mut self.missing));
         self.noted.clear();
@@ -152,19 +165,24 @@ impl Wanted {
         };
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let work = || {
-            let mut got = Vec::new();
+            let (mut got, mut gone) = (Vec::new(), Vec::new());
             while !failed.load(Relaxed) {
                 let Some(run) = runs.get(next.fetch_add(1, Relaxed)) else {
                     break;
                 };
                 let mut data = vec![0; (run.end - run.start) as usize * BLOCK_SIZE];
-                if let Err(e) = dev.read_blocks(run.start, &mut data) {
-                    failed.store(true, Relaxed);
-                    return (got, Err(e));
+                match dev.fetch(run.start, &mut data) {
+                    Ok(()) => got.push((run.start, data)),
+                    Err(e) => match missing_object(&e) {
+                        Some(m) => gone.push((run.clone(), m.clone())),
+                        None => {
+                            failed.store(true, Relaxed);
+                            return (got, gone, Err(e));
+                        }
+                    },
                 }
-                got.push((run.start, data));
             }
-            (got, Ok(()))
+            (got, gone, Ok(()))
         };
         let patient = is_patient();
         let done = std::thread::scope(|s| {
@@ -185,12 +203,15 @@ impl Wanted {
             done
         });
         let mut result = Ok(());
-        for (got, r) in done {
+        for (got, gone, r) in done {
             for (start, data) in got {
                 for (n, block) in (start..).zip(data.chunks_exact(BLOCK_SIZE)) {
                     let block: &Block = block.try_into().expect("a whole block");
                     self.have.insert(n, Box::new(*block));
                 }
+            }
+            for (run, m) in gone {
+                self.gone.extend(run.map(|n| (n, m.clone())));
             }
             result = result.and(r);
         }
@@ -211,7 +232,7 @@ impl Wanted {
         let before = self.missing.len();
         let r = self.read_all(dev, start, buf);
         if self.missing.len() == before {
-            return Some(r);
+            return Some(r.and_then(|gone| gone.map_or(Ok(()), |m| Err(missing(m)))));
         }
         if self.settled {
             self.missing.clear();
@@ -229,28 +250,48 @@ impl Wanted {
             self.noted.extend(new);
         }
         self.dev.get_or_insert_with(|| dev.shared());
+        // Also if an object is missing: a walk over a tree goes on only after
+        // this error, and so names all that is left to fetch.
         Some(r.and(Err(io::Error::other(Noted))))
     }
 
-    fn read_all(&mut self, dev: &PatientDevice, start: u64, buf: &mut [u8]) -> io::Result<()> {
+    /// Returns the first block whose object was not there, if any. Once the
+    /// change has begun, the store is asked for such blocks again: a change
+    /// must not fail half done because of an answer from before.
+    fn read_all(
+        &mut self,
+        dev: &PatientDevice,
+        start: u64,
+        buf: &mut [u8],
+    ) -> io::Result<Option<MissingObject>> {
         assert!(buf.len() % BLOCK_SIZE == 0);
+        if self.settled {
+            self.gone.clear();
+        }
+        let mut lost = None;
         let (mut n, mut rest) = (start, buf);
         while !rest.is_empty() {
             let left = (rest.len() / BLOCK_SIZE) as u64;
-            let here = |n| self.have.contains_key(&n);
-            let blocks = match self.have.get(&n) {
-                Some(_) => 1,
-                None if self.have.is_empty() => left,
-                None => (1..left).find(|i| here(n + i)).unwrap_or(left),
+            let here = |n| self.have.contains_key(&n) || self.gone.contains_key(&n);
+            let blocks = match here(n) {
+                true => 1,
+                false if self.have.is_empty() && self.gone.is_empty() => left,
+                false => (1..left).find(|i| here(n + i)).unwrap_or(left),
             };
             let (part, later) = rest.split_at_mut(blocks as usize * BLOCK_SIZE);
-            match self.have.get(&n) {
-                Some(block) => part.copy_from_slice(&block[..]),
-                None => dev.read_cached(n, part, &mut self.missing)?,
+            match (self.have.get(&n), self.gone.get(&n)) {
+                (Some(block), _) => part.copy_from_slice(&block[..]),
+                (None, Some(m)) => {
+                    lost.get_or_insert_with(|| MissingObject {
+                        block: Some(n),
+                        ..m.clone()
+                    });
+                }
+                (None, None) => dev.read_cached(n, part, &mut self.missing)?,
             }
             (n, rest) = (n + blocks, later);
         }
-        Ok(())
+        Ok(lost)
     }
 }
 
@@ -290,6 +331,8 @@ mod tests {
         blocks: Mutex<HashMap<u64, Block>>,
         memory: Mutex<HashSet<u64>>,
         down: AtomicBool,
+        /// Blocks whose object is missing.
+        lost: Mutex<HashSet<u64>>,
         /// A read takes no time.
         quick: AtomicBool,
         /// Reads that asked the store, and how many did so at the same time.
@@ -329,6 +372,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 self.now.fetch_sub(1, Relaxed);
+                if self.lost.lock().unwrap().contains(&n) {
+                    return Err(missing(MissingObject {
+                        volume: "v".into(),
+                        object: format!("object of {n}").into(),
+                        block: Some(n),
+                    }));
+                }
             }
             *buf = self.blocks.lock().unwrap()[&n];
             Ok(())
@@ -484,6 +534,125 @@ mod tests {
         });
         assert_eq!(health.waits(), 0);
         assert_eq!(w.without_store(|| tags(&dev, 0, 20)).unwrap().len(), 20);
+    }
+
+    fn lose(tiers: &Tiers, blocks: &[u64]) {
+        *tiers.lost.lock().unwrap() = blocks.iter().copied().collect();
+    }
+
+    fn lost_block(e: &io::Error) -> Option<u64> {
+        assert!(!is_wanted(e) && !is_outage(e), "{e}");
+        missing_object(e).expect("the object is missing").block
+    }
+
+    /// The block was freed after it was noted, and its object deleted.
+    #[test]
+    fn a_missing_object_that_nobody_needs_any_more_is_no_error() {
+        let (tiers, dev) = device();
+        (0..3).for_each(|n| tiers.put(n, n as u8, false));
+        lose(&tiers, &[1]);
+        let mut w = Wanted::default();
+        w.without_store(|| (0..3).for_each(|n| drop(tags(&dev, n, 1))));
+        w.fetch().unwrap();
+        let found = w.without_store(|| (tags(&dev, 0, 1), tags(&dev, 2, 1)));
+        assert!(w.is_empty());
+        assert_eq!((found.0.unwrap(), found.1.unwrap()), (vec![0], vec![2]));
+        assert_eq!(dev.health().missing_reads(), 0, "nobody needed it");
+    }
+
+    #[test]
+    fn a_missing_object_that_is_needed_is_an_error() {
+        let (tiers, dev) = device();
+        (0..8).for_each(|n| tiers.put(n, n as u8, false));
+        lose(&tiers, &[2, 5]);
+        let mut w = Wanted::default();
+        w.without_store(|| tags(&dev, 0, 7)).unwrap_err();
+        w.fetch().unwrap();
+        // The others of that round are there.
+        let r = w.without_store(|| tags(&dev, 0, 7));
+        assert!(w.is_empty());
+        assert_eq!(lost_block(&r.unwrap_err()), Some(2));
+        let r = w.without_store(|| (tags(&dev, 0, 2), tags(&dev, 3, 2), tags(&dev, 6, 1)));
+        assert!(r.0.is_ok() && r.1.is_ok() && r.2.is_ok());
+        let asked = tiers.asked();
+        assert_eq!(asked, 7, "each block once");
+
+        // A walk over a tree goes on only after the other error, so what else
+        // is missing comes first.
+        let r = w.without_store(|| tags(&dev, 5, 3));
+        assert!(is_wanted(&r.unwrap_err()));
+        w.fetch().unwrap();
+        assert_eq!(tiers.asked(), asked + 1);
+        let r = w.without_store(|| tags(&dev, 5, 3));
+        assert!(w.is_empty());
+        assert_eq!(lost_block(&r.unwrap_err()), Some(5));
+        assert_eq!(dev.health().missing_reads(), 2);
+
+        // Without a `Wanted` too.
+        let e = tags(&dev, 2, 1).unwrap_err();
+        assert_eq!(lost_block(&e), Some(2));
+        assert_eq!(dev.health().missing_reads(), 3);
+    }
+
+    /// A change that has begun must not fail because of an old answer.
+    #[test]
+    fn after_the_first_step_the_store_is_asked_again() {
+        let (tiers, dev) = device();
+        (0..3).for_each(|n| tiers.put(n, n as u8, false));
+        lose(&tiers, &[1]);
+        let mut w = Wanted::default();
+        w.without_store(|| tags(&dev, 0, 3)).unwrap_err();
+        w.fetch().unwrap();
+        let asked = tiers.asked();
+        let e = w.without_store(|| {
+            settle().unwrap();
+            tags(&dev, 0, 3).unwrap_err()
+        });
+        assert_eq!(lost_block(&e), Some(1));
+        assert!(tiers.asked() > asked);
+        // The same when a request gave up on rounds.
+        w.without_store(|| tags(&dev, 1, 1)).unwrap_err();
+        w.fetch().unwrap();
+        lose(&tiers, &[]);
+        assert_eq!(w.at_hand(|| tags(&dev, 0, 3)).unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn another_device_may_have_the_object() {
+        let ((old, old_dev), (new, new_dev)) = (device(), device());
+        old.put(1, 1, false);
+        new.put(1, 2, false);
+        lose(&old, &[1]);
+        let mut w = Wanted::default();
+        w.without_store(|| tags(&old_dev, 1, 1)).unwrap_err();
+        w.fetch().unwrap();
+        let e = w.without_store(|| tags(&new_dev, 1, 1)).unwrap_err();
+        assert!(is_wanted(&e), "{e}");
+        w.fetch().unwrap();
+        assert_eq!(w.without_store(|| tags(&new_dev, 1, 1)).unwrap(), [2]);
+    }
+
+    /// An outage is still waited for; only then is it known what is missing.
+    #[test]
+    fn a_missing_object_in_an_outage() {
+        let (tiers, dev) = device();
+        (0..2).for_each(|n| tiers.put(n, n as u8, false));
+        lose(&tiers, &[0]);
+        tiers.down.store(true, Relaxed);
+        let health = Arc::new(StoreHealth::default());
+        dev.set_health(health.clone());
+        let mut w = Wanted::default();
+        w.without_store(|| tags(&dev, 0, 2)).unwrap_err();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| patiently(|| w.fetch()));
+            while health.waits() < 2 {
+                std::thread::yield_now();
+            }
+            tiers.down.store(false, Relaxed);
+            waiter.join().unwrap().unwrap();
+        });
+        let e = w.without_store(|| tags(&dev, 0, 2)).unwrap_err();
+        assert_eq!(lost_block(&e), Some(0));
     }
 
     /// A change goes on only if nothing is missing, and then no read fails.

@@ -64,6 +64,8 @@ pub enum Fault {
     After,
     /// Reads only: it succeeds but returns only the first `n` bytes.
     Short(usize),
+    /// Reads only: the store says that there is no such object.
+    Missing,
 }
 
 /// One armed [`FaultBucket::fail_nth`].
@@ -118,12 +120,12 @@ impl FaultBucket {
     pub fn fail_nth(&self, op: BucketOp, key_part: &str, n: usize, fault: Fault) {
         assert!(n > 0, "calls are counted from 1");
         assert!(
-            !matches!(fault, Fault::Short(_))
+            !matches!(fault, Fault::Short(_) | Fault::Missing)
                 || matches!(
                     op,
                     BucketOp::Get | BucketOp::GetRange | BucketOp::SegmentRead
                 ),
-            "{op:?} returns no bytes to cut short"
+            "{op:?} returns no bytes to cut short or leave out"
         );
         self.state.lock().unwrap().rules.push(Rule {
             op,
@@ -209,13 +211,19 @@ fn lose_reply(fault: Option<Fault>) -> io::Result<()> {
 /// What a read returns under `fault`.
 fn cut(fault: Option<Fault>, mut data: Option<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
     lose_reply(fault)?;
-    if let (Some(Fault::Short(n)), Some(d)) = (fault, data.as_mut()) {
-        d.truncate(n);
+    match (fault, data.as_mut()) {
+        (Some(Fault::Short(n)), Some(d)) => d.truncate(n),
+        (Some(Fault::Missing), _) => data = None,
+        _ => {}
     }
     Ok(data)
 }
 
 impl Bucket for FaultBucket {
+    fn name(&self) -> Option<&str> {
+        self.inner.name()
+    }
+
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         let fault = self.begin(BucketOp::PutCreate, key)?;
         self.inner.put_create(key, data)?;
@@ -269,8 +277,10 @@ impl Bucket for FaultBucket {
         let fault = self.begin(BucketOp::Get, key)?;
         let mut got = self.inner.get_if_changed(key, known)?;
         lose_reply(fault)?;
-        if let (Some(Fault::Short(n)), Fetched::Object { data, .. }) = (fault, &mut got) {
-            data.truncate(n);
+        match (fault, &mut got) {
+            (Some(Fault::Short(n)), Fetched::Object { data, .. }) => data.truncate(n),
+            (Some(Fault::Missing), _) => got = Fetched::Missing,
+            _ => {}
         }
         Ok(got)
     }
@@ -521,6 +531,20 @@ mod tests {
         };
         assert_eq!(data, [1, 2]);
         assert_eq!(etag, store.head("a").unwrap().unwrap().etag);
+    }
+
+    #[test]
+    fn a_read_can_say_that_there_is_no_object() {
+        let (store, b) = setup();
+        store.put("a", vec![1, 2, 3]).unwrap();
+        for op in [BucketOp::Get, BucketOp::Get, BucketOp::GetRange] {
+            b.fail_nth(op, "", 1, Fault::Missing);
+        }
+        assert_eq!(b.get("a").unwrap(), None);
+        assert_eq!(b.get_range("a", 0, 1).unwrap(), None);
+        assert_eq!(b.get("a").unwrap(), Some(vec![1, 2, 3]));
+        b.fail_nth(BucketOp::Get, "", 1, Fault::Missing);
+        assert_eq!(b.get_if_changed("a", None).unwrap(), Fetched::Missing);
     }
 
     #[test]

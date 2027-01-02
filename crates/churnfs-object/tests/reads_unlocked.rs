@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::health::StoreHealth;
 use churnfs_core::wanted::Wanted;
 use churnfs_object::{create_volume, open_volume, BucketOp, FaultBucket, GcPolicy, MemObjectStore};
 
@@ -125,6 +126,8 @@ fn stress(cached_segments: usize) {
         ..GcPolicy::eager()
     });
     sink.device().set_cache_segments(cached_segments);
+    let health = Arc::new(StoreHealth::default());
+    fs.set_health(health.clone());
     fs.commit().unwrap();
     let (files, snaps) = (BTreeMap::new(), Vec::new());
     let mut w = World { fs, files, snaps };
@@ -216,6 +219,8 @@ fn stress(cached_segments: usize) {
     let compacted = compacted.into_inner();
     println!("{reads} reads, {retried} with a fetch, {compacted} segments compacted");
     assert!(reads >= 50 && retried >= 20 && compacted > 0);
+    // What was deleted while it was fetched is nobody's loss.
+    assert_eq!(health.missing_reads(), 0);
     let mut w = world.into_inner().unwrap();
     w.fs.commit().unwrap();
     sink.wait_gc();
@@ -252,6 +257,8 @@ fn a_block_that_goes_away_between_two_tries() {
         });
         sink.device().set_cache_segments(0);
         fs.set_node_cache_cap(1);
+        let health = Arc::new(StoreHealth::default());
+        fs.set_health(health.clone());
         let world = RwLock::new(fs);
         let mut version = 1;
         let read = |fs: &Fs| fs.read(ino, 0, BLOCK).unwrap_or_default();
@@ -269,7 +276,7 @@ fn a_block_that_goes_away_between_two_tries() {
             }
             fs.set_node_cache_cap(1);
         });
-        assert_eq!(version, 4);
+        assert_eq!((version, health.missing_reads()), (4, 0));
         assert!(fetches >= 3 && got == content(ino, 0, 4), "{fetches}");
     }
 }

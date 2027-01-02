@@ -120,6 +120,11 @@ pub(crate) fn copy_error(e: &io::Error) -> io::Error {
 /// Keys are `/`-separated paths without a leading or trailing `/` and
 /// without empty components (see [`crate::keys`]).
 pub trait Bucket: Send + Sync {
+    /// The name of the bucket, for messages. None if it has none.
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
     /// Create `key` with `data` only if no object exists there
     /// (`If-None-Match: *`). Of several concurrent creates of one key,
     /// exactly one succeeds.
@@ -191,7 +196,7 @@ pub trait Bucket: Send + Sync {
 }
 
 /// For test doubles around a store: inside `impl Bucket for X`, the methods
-/// named call the same one of the field `$inner`.
+/// named, and [`Bucket::name`], call the same one of the field `$inner`.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! pass_on {
@@ -263,8 +268,20 @@ macro_rules! pass_on {
         }
     };
     ($inner:tt: $($method:ident)+) => {
+        fn name(&self) -> Option<&str> {
+            self.$inner.name()
+        }
         $($crate::pass_on!(@ $method $inner);)+
     };
+}
+
+/// What to call the object `key` in a message: `s3://<bucket>/<key>`, or the
+/// key if the bucket has no name.
+pub(crate) fn object_name(bucket: &dyn Bucket, key: &str) -> String {
+    match bucket.name() {
+        Some(name) => format!("s3://{name}/{key}"),
+        None => key.to_string(),
+    }
 }
 
 /// True if `key` lies under directory `dir` (or `dir` is the root).
