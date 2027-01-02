@@ -234,16 +234,17 @@ fn a_refused_lock_has_a_small_reply() {
         Reply::Open { stateid, .. } => *stateid,
         r => panic!("{r:?}"),
     };
-    let mut lock = |owner: &[u8]| {
+    // A request that cannot be read is no step of the open owner.
+    let mut lock = |seqid: u32, owner: &[u8]| {
         let mut ops = at(&srv, ino);
-        ops.lock_new(id, WRITE_LT, 0, 10, &open, owner);
+        ops.lock_new(seqid, id, WRITE_LT, 0, 10, &open, owner);
         c.call(b"lock", ops).0
     };
     let before = heap::live();
-    assert_eq!(lock(&vec![1; 8 * MB - 1000]), NFS4ERR_BADXDR);
-    assert_eq!(lock(&[1; LONGEST + 1]), NFS4ERR_BADXDR);
-    assert_eq!(lock(&[1; LONGEST]), NFS4_OK);
-    assert_eq!(lock(&[2; LONGEST]), NFS4ERR_DENIED);
+    assert_eq!(lock(2, &vec![1; 8 * MB - 1000]), NFS4ERR_BADXDR);
+    assert_eq!(lock(2, &[1; LONGEST + 1]), NFS4ERR_BADXDR);
+    assert_eq!(lock(2, &[1; LONGEST]), NFS4_OK);
+    assert_eq!(lock(3, &[2; LONGEST]), NFS4ERR_DENIED);
     // The same limit for the other names that the server keeps.
     let long = [3; LONGEST + 1];
     let mut ops = Ops::new();
