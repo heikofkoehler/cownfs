@@ -566,6 +566,9 @@ impl Fs {
     /// Before a change: whatever changed since the last one did so without
     /// [`Fs::run_change`], and nobody can repeat it.
     pub(super) fn log_others(&mut self) {
+        if self.log.is_none() {
+            return; // it costs nothing then, and images have none
+        }
         let mark = self.log_mark();
         if let Some(l) = self.log.as_mut().filter(|l| l.mark != mark) {
             l.seq += 1;
@@ -577,6 +580,9 @@ impl Fs {
     /// After a change that did not fail halfway, and made `ino`. None: it
     /// returned an error, and may have changed something all the same.
     pub(super) fn log_change(&mut self, what: Logged, ino: Option<u64>) {
+        if self.log.is_none() {
+            return;
+        }
         let (mark, time) = (self.log_mark(), self.op_time);
         let Some(l) = self.log.as_mut().filter(|l| l.mark != mark) else {
             return; // also of an operation that only found what is missing
