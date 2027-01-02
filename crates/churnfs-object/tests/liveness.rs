@@ -23,6 +23,7 @@ use churnfs_object::liveness::{
     NodeLease, SessionObject, SessionState,
 };
 use churnfs_object::manifest::LogMark;
+use churnfs_object::namespace::{Control, ControlLog, Controller, MembersTable};
 use churnfs_object::{
     create_volume, force_volume, open_volume, open_volume_at, Bucket, ClusterKeys, FaultBucket,
     Loss, ManifestLog, MemObjectStore, VolumeKeys,
@@ -419,50 +420,114 @@ fn without_a_log_a_session_says_no_more_than_before() {
     }
 }
 
-/// The process dies before its request number `left`.
-struct Dies {
-    inner: Arc<dyn Bucket>,
-    left: AtomicUsize,
+/// Whoever breaks a session keeps what it said of the log. If one of them did
+/// not, a whole log would count as an old copy.
+#[test]
+fn everybody_who_breaks_a_session_keeps_its_words() {
+    type Breaks = fn(&Arc<dyn Bucket>, u64, &NodeLease);
+    /// Rounds of the controller on node b, until session `old` of node a has ended.
+    fn rounds(store: &Arc<dyn Bucket>, old: u64, b: &NodeLease) {
+        let ctl = ControlLog::new(store.clone(), "r").unwrap();
+        let members = MembersTable::new(store.clone(), "r").unwrap();
+        let mut c = Controller::new(store.clone(), "r", (b.node(), b.session()), policy());
+        wait_for("the end of the session", Duration::from_secs(60), || {
+            members.refresh().unwrap();
+            let head = ctl.head().unwrap();
+            c.round(&ctl, &members, head, &Arc::default(), &mut |_| {})
+                .unwrap();
+            !text_of(store, old).contains(" live ")
+        });
+    }
+    let breakers: [(&str, Breaks); 4] = [
+        ("a taker", |store, _, b| {
+            let (_, _, why) = acquire_volume(store, "r", "v", b, |_| {}).unwrap();
+            assert_eq!(why, Free::Broken);
+        }),
+        ("an operator", |store, _, b| {
+            force_volume(store, "r", "v", b, false).unwrap();
+        }),
+        ("the controller", rounds),
+        ("a node whose controller is silent", |store, old, b| {
+            let ctl = ControlLog::new(store.clone(), "r").unwrap();
+            let first = Control {
+                generation: 1,
+                controller: "a".into(),
+                ..Control::default()
+            };
+            assert!(ctl.append(&first).unwrap());
+            rounds(store, old, b);
+            assert_eq!(ctl.head().unwrap().unwrap().controller, "b");
+        }),
+    ];
+    for (who, breaks) in breakers {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        new_volume(&store);
+        // No beat after the first, so that only the object below counts.
+        let quiet = LivenessPolicy {
+            interval: Duration::from_secs(3600),
+            ..policy()
+        };
+        let a = NodeLease::start(store.clone(), "r", "a", quiet).unwrap();
+        drop(acquire_volume(&store, "r", "v", &a, |_| {}).unwrap());
+        let old = a.session();
+        drop(a);
+        let id = format!("cowses1 a {old:016x}");
+        let beat = "beat=00000000000000cd";
+        let (run, lock) = PROOF.split_once(' ').unwrap();
+        let text = format!("{id} 99 live vols=v {run} {beat} {lock} {SYNCED} unclean load=7\n");
+        let key = ClusterKeys::new("r").unwrap().session("a", old);
+        store.put(&key.unwrap(), text.into()).unwrap();
+        let b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
+        breaks(&store, old, &b);
+        let by = format!("by=b:{:016x}", b.session());
+        let want = format!("{id} 0 broken vols= {by} {PROOF} {SYNCED} unclean load=7\n");
+        assert_eq!(text_of(&store, old), want, "broken by {who}");
+    }
 }
 
-impl Dies {
-    fn next(&self) -> &dyn Bucket {
-        let n = self.left.fetch_sub(1, Ordering::SeqCst);
-        assert!(n > 0, "the process dies");
+/// Runs `before` ahead of each request, with the key if that replaces an object.
+struct Hooked<F> {
+    inner: Arc<dyn Bucket>,
+    before: F,
+}
+
+impl<F: Fn(Option<&str>)> Hooked<F> {
+    fn next(&self, replaces: Option<&str>) -> &dyn Bucket {
+        (self.before)(replaces);
         self.inner.as_ref()
     }
 }
 
-impl Bucket for Dies {
+impl<F: Fn(Option<&str>) + Send + Sync> Bucket for Hooked<F> {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.next().get(key)
+        self.next(None).get(key)
     }
     fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.next().get_range(key, start, len)
+        self.next(None).get_range(key, start, len)
     }
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.next().list_after(dir, after)
+        self.next(None).list_after(dir, after)
     }
     fn delete(&self, key: &str) -> io::Result<()> {
-        self.next().delete(key)
+        self.next(None).delete(key)
     }
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
-        self.next().head(key)
+        self.next(None).head(key)
     }
     fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
-        self.next().list_meta(dir, after)
+        self.next(None).list_meta(dir, after)
     }
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
-        self.next().get_if_changed(key, known)
+        self.next(None).get_if_changed(key, known)
     }
     fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
-        self.next().put_create_etag(key, data)
+        self.next(None).put_create_etag(key, data)
     }
     fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
-        self.next().put_etag(key, data)
+        self.next(None).put_etag(key, data)
     }
     fn put_if_match(&self, key: &str, data: Vec<u8>, old: &ETag) -> Result<ETag, ReplaceError> {
-        self.next().put_if_match(key, data, old)
+        self.next(Some(key)).put_if_match(key, data, old)
     }
 }
 
@@ -477,9 +542,14 @@ fn a_death_at_the_start_does_not_forget_the_log() {
         store
     };
     let run = |store: &Arc<dyn Bucket>, left: usize| {
-        let bucket = Arc::new(Dies {
+        let to_go = Arc::new(AtomicUsize::new(left));
+        let count = to_go.clone();
+        let bucket = Arc::new(Hooked {
             inner: store.clone(),
-            left: AtomicUsize::new(left),
+            before: move |_: Option<&str>| {
+                let n = count.fetch_sub(1, Ordering::SeqCst);
+                assert!(n > 0, "the process dies");
+            },
         });
         let quiet = LivenessPolicy {
             interval: Duration::from_secs(3600),
@@ -487,10 +557,7 @@ fn a_death_at_the_start_does_not_forget_the_log() {
         };
         let start = || NodeLease::start(bucket.clone(), "r", "a", quiet).map(drop);
         let done = catch_unwind(AssertUnwindSafe(start));
-        (
-            done.is_ok(),
-            left - bucket.left.load(Ordering::SeqCst).min(left),
-        )
+        (done.is_ok(), left - to_go.load(Ordering::SeqCst).min(left))
     };
     let (done, requests) = run(&setup(), 1000);
     assert!(done && requests == 5, "{requests} requests");
@@ -503,6 +570,28 @@ fn a_death_at_the_start_does_not_forget_the_log() {
         assert!(text_of(&store, session).contains(SYNCED), "after {left}");
     }
     assert!(moved > 0);
+}
+
+/// The old session beats once more, and another node breaks it, just before this
+/// process would. What is stored then counts, and not what was read before.
+#[test]
+fn the_last_word_of_a_session_counts() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    last_session(&store, "live", &format!("{PROOF} {SYNCED}"));
+    let later = SYNCED.replace(":9:", ":10:");
+    let (inner, words) = (store.clone(), format!("{PROOF} {later}"));
+    let old = ClusterKeys::new("r").unwrap().session("a", 7).unwrap();
+    let bucket = Arc::new(Hooked {
+        inner: store.clone(),
+        before: move |replaces: Option<&str>| {
+            if replaces == Some(old.as_str()) {
+                last_session(&inner, "broken", &words);
+            }
+        },
+    });
+    let lease = NodeLease::start(bucket, "r", "a", policy()).unwrap();
+    let text = text_of(&store, lease.session());
+    assert!(text.ends_with(&format!(" {later} unclean\n")), "{text}");
 }
 
 /// A tool wrote the newest manifest. It never serves, and did not ask the
