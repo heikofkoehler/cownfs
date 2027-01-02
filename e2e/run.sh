@@ -493,7 +493,8 @@ if [[ $NS -eq 1 ]]; then
   sleep 5
   MOVED=$SECONDS
   step "ns: move /b $B_OWNER -> $FREE" \
-    "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=b&to=$FREE"
+    "${NDC[@]}" exec "$FREE" curl -fsS -X POST -H "Authorization: Bearer e2e-tests" \
+    "http://127.0.0.1:3049/move?volume=b&to=$FREE"
   step "ns: $FREE serves /b" wait_ns_owner b 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
   # Not by the clock: the old owner commits first, which takes longer on a slow
@@ -509,6 +510,21 @@ if [[ $NS -eq 1 ]]; then
     nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
   B_OWNER=$FREE
 
+  # Snapshots of /b by calls to the node that serves /a, which passes them on.
+  nssnap() {  # nssnap <node> <create|list|delete> <args...>
+    local node=$1 what=$2; shift 2
+    "${NDC[@]}" exec -T "$node" churnfs-snapshot "$what" --admin 127.0.0.1:3049 --token-file /admin.token "$@"
+  }
+  step "ns: snapshot of /b through $A_OWNER, which does not serve it" nssnap "$A_OWNER" create b before
+  step "ns: write /b after the snapshot" nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-a write after-$RUN
+  step "ns: the snapshot has the tree from before" \
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b/.snapshots/before client-b verify rb-$RUN
+  step "ns: and not the one from after" \
+    nsclient "$A_OWNER" --entrypoint bash client-b -c '
+      mkdir -p /m && mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 "$CHURNFS_SERVER:/" /m &&
+      ls /m/b/xclient > /tmp/now && ls /m/b/.snapshots/before/xclient > /tmp/then &&
+      diff /tmp/then /tmp/now; [[ $? -eq 1 ]] && ! grep "^after-" /tmp/then'
+
   # Whole-cluster restart: stop every node, start them in another order;
   # both volumes come back with their data.
   step "ns: stop all nodes" "${NDC[@]}" stop ns-1 ns-2 ns-3
@@ -519,6 +535,14 @@ if [[ $NS -eq 1 ]]; then
   step "ns: /b back" wait_ns_owner b 60
   step "ns: /a intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=a client-a verify ra-$RUN
   step "ns: /b intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
+  nssees() { nssnap "$1" list b | awk -F'\t' '$2 == "before" { f = 1 } END { exit !f }'; }
+  nslacks() { local all; all=$(nssnap "$1" list b) && ! grep before <<<"$all"; }
+  for n in "${NSNODES[@]}"; do
+    step "ns: $n lists the snapshot of /b" nssees "$n"
+  done
+  SNAP=$(nssnap ns-1 list b | awk -F'\t' '$2 == "before" { print $1 }')
+  step "ns: ns-2 deletes it" nssnap ns-2 delete b "$SNAP"
+  step "ns: ns-3 does not list it any more" nslacks ns-3
 
   # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
   # the node that is free, and reached through a referral.

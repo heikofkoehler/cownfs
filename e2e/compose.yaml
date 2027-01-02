@@ -284,8 +284,11 @@ services:
     <<: *server-memory
     image: ${COMPOSE_PROJECT_NAME}-server
     hostname: ns-1
+    # The nodes pass calls on to each other's admin port.
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
-              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
+              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000",
+              "--admin-addr", "0.0.0.0:3049", "--admin-token-file", "/admin.token"]
+    configs: [{ source: admin-token, target: /admin.token }]
     depends_on: { ns-init: { condition: service_completed_successfully } }
     environment: *nsenv
     # A referral names a node by the address its name has on the other nodes,
@@ -323,6 +326,9 @@ configs:
   toxiproxy:
     content: |
       [{"name": "store", "listen": "0.0.0.0:9000", "upstream": "rustfs:9000", "enabled": true}]
+  admin-token:                # of the ns nodes, for these tests only
+    content: |
+      e2e-tests
 
 networks:
   default: {}
