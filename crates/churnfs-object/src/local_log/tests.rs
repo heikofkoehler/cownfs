@@ -1348,7 +1348,8 @@ fn a_new_epoch_ends_the_old_one() {
     );
     assert_eq!(log.write(1, 6, 1, 0, b"newest"), Outcome::SafeTo(1));
     log.log.committed(volume(1), 5, 1);
-    assert_eq!(log.records(1, id, 5, 1), []);
+    let covered = log.log.read(volume(1), id, 5, 1, &mut |_, _| true);
+    assert!(matches!(covered, Err(ReadError::Released)), "{covered:?}");
     assert_eq!(
         log.write(2, 1, 1, 0, b"takes the note along"),
         Outcome::SafeTo(1)
@@ -1790,7 +1791,14 @@ fn the_log_on_a_real_disk() {
         assert_eq!((f.first_seq, f.last_seq), (1, 20));
         let right = &mut |_, r: &[u8]| r == vec![f.volume[0]; 300];
         assert_eq!(log.read(f.volume, f.log, 1, 1, right).unwrap(), Some(20));
-        log.release(f.volume);
+        // Nobody needs them any more, or a commit of the next epoch has them.
+        match f.volume[0] % 2 {
+            0 => log.release(f.volume),
+            _ => log.committed(f.volume, 2, 0),
+        }
+        // Whoever comes too late is told so, and does not take it for an empty log.
+        let late = log.read(f.volume, f.log, 1, 1, &mut |_, _| panic!("a record"));
+        assert!(matches!(late, Err(ReadError::Released)), "{late:?}");
     }
     log.close().unwrap();
     assert_eq!(log.append(volume(1), 9, 1, 0, b"", b""), Err(Why::GivenUp));

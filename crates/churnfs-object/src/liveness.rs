@@ -110,7 +110,7 @@ use crate::local_log::{
 use crate::manifest::{invalid, LogMark, Manifest, ManifestLog, MarkFate};
 use crate::node_log::{Holds, NodeLog, VolumeLock};
 use crate::volume::{
-    once_a_minute, open_volume_read_only, open_volume_with, wrong_format, ObjectVolume, Stamp,
+    once_a_minute, open_volume_read_only, open_volume_with, wrong_format, Base, ObjectVolume, Stamp,
 };
 use crate::Bucket;
 
@@ -1961,9 +1961,12 @@ struct Seen {
     watch: Watch,
 }
 
+/// Which manifest of which volume: a generation and the UUID in it.
+type At = (u64, VolumeId);
+
 enum Look {
-    /// The volume may be taken over from this generation.
-    Free(u64, Free),
+    /// The volume may be taken over from this manifest.
+    Free(At, Free),
     /// Something has just changed.
     Again,
     Wait,
@@ -2158,18 +2161,26 @@ impl<'a> Waiter<'a> {
         }
     }
 
-    /// Take the volume over from generation `gen`, which is free because of `why`,
-    /// and replay what the log of this node has. The lock of the volume is held
-    /// from the decision about its mark on: the caller keeps it until the volume is
-    /// on the list of those that are open, or given away. `still` is asked under
-    /// this lock, right before the takeover manifest is sent.
-    fn open(&mut self, gen: u64, why: Free, still: &dyn Fn() -> bool) -> Result<Opened, Failed> {
-        let (lease, vol) = (self.lease, self.vol);
-        let (mut lock, mut mark, mut sent, mut lost) = (None, None, false, false);
+    /// Take the volume over from the manifest `at`, which is free because of `why`,
+    /// and replay what the log of this node has. The caller keeps the lock of the
+    /// volume until it is on the list of those that are open, or given away. `still`
+    /// is asked under this lock, right before the takeover manifest is sent.
+    ///
+    /// The lock comes before the last look at the newest manifest. Another thread of
+    /// this process may have taken the volume over from `at` and given it away
+    /// while we waited for the lock. Its takeover manifest has the same bytes as ours,
+    /// so the bucket would tell us that ours is stored.
+    fn open(&mut self, at: At, why: Free, still: &dyn Fn() -> bool) -> Result<Opened, Failed> {
+        let (lease, vol, (gen, uuid)) = (self.lease, self.vol, at);
+        let lock = lease.log.lock_volume(uuid);
+        if !still() {
+            return Err(Failed::Because(io_err(no_longer(vol))));
+        }
+        let (mut mark, mut sent, mut lost) = (None, false, false);
         let fate = |head: &Manifest| {
-            lock = Some(lease.log.lock_volume(head.uuid));
-            if !still() {
-                return Err(no_longer(vol));
+            if head.uuid != uuid {
+                let text = format!("volume {vol} was made again");
+                return Err(io::Error::other(text));
             }
             let fate = self.fate(head, why)?;
             lease.intend(vol)?;
@@ -2188,7 +2199,7 @@ impl<'a> Waiter<'a> {
         };
         let me = (lease.node(), lease.session());
         let bucket = Arc::clone(self.bucket);
-        let opened = open_volume_with(bucket, self.root, vol, me, Some(gen), fate);
+        let opened = open_volume_with(bucket, self.root, vol, me, Base::Only(gen), fate);
         let opened = opened.map_err(Failed::Because).and_then(|(mut fs, sink)| {
             if let Some((mark, fate)) = mark {
                 self.replay(&mut fs, &sink, &mark, fate)?;
@@ -2204,7 +2215,7 @@ impl<'a> Waiter<'a> {
                 if asked && !lost {
                     eprintln!("volume {vol}: nothing is lost, so there was nothing to accept");
                 }
-                Ok((fs, sink, lock.expect("taken above")))
+                Ok((fs, sink, lock))
             }
             Err(e) => {
                 if sent && !matches!(e, Failed::Because(FsError::Fenced)) {
@@ -2340,7 +2351,7 @@ impl<'a> Waiter<'a> {
             }
         }
         let lease = self.lease;
-        let free = |why| Ok(Look::Free(gen, why));
+        let free = |why| Ok(Look::Free((gen, head.uuid), why));
         if head.successor.as_deref() == Some(lease.node()) {
             return free(Free::Successor);
         }
@@ -2405,11 +2416,11 @@ impl<'a> Waiter<'a> {
                 Ok(Look::Again) => continue,
                 Ok(Look::Wait) => {}
                 Err(e) => self.trouble(e, &mut note)?,
-                Ok(Look::Free(gen, why)) => match self.can_open(gen) {
+                Ok(Look::Free(at @ (gen, _), why)) => match self.can_open(gen) {
                     // The head has moved on.
                     Ok(false) => continue,
                     Err(e) => self.trouble(e, &mut note)?,
-                    Ok(true) => match self.open(gen, why, &|| true) {
+                    Ok(true) => match self.open(at, why, &|| true) {
                         Ok((fs, sink, lock)) => {
                             lease.add_volume(&sink);
                             drop(lock);
@@ -2424,7 +2435,7 @@ impl<'a> Waiter<'a> {
                         Err(Failed::Because(FsError::Fenced)) => {
                             let taken = gen + 1;
                             note(&format!(
-                                "volume {vol}: another node took generation {taken} first"
+                                "volume {vol}: somebody else took generation {taken} first"
                             ));
                             continue;
                         }
@@ -2555,7 +2566,7 @@ fn force(waiter: &mut Waiter, accept_loss: bool) -> Result<(Fs, Arc<ObjectVolume
             }
         }
         if waiter.can_open(head.generation)? {
-            match waiter.open(head.generation, why, &|| true) {
+            match waiter.open((head.generation, head.uuid), why, &|| true) {
                 Ok((fs, sink, _lock)) => {
                     lease.add_volume(&sink);
                     return Ok((fs, sink));

@@ -165,7 +165,7 @@ pub(super) struct State {
     /// Every ID that this directory had before this start, but for one with which
     /// nothing was written. It does not change.
     pub had: Vec<LogId>,
-    /// Volumes and epochs whose records were found and then released.
+    /// Volumes and epochs whose records were found and then dropped, in part or all.
     pub released: HashSet<(VolumeId, u64)>,
     pub status: LogStatus,
 }
@@ -353,7 +353,14 @@ impl State {
             }
             keep
         });
-        v.spans.retain(|s| s.last() > covered);
+        let released = &mut self.released;
+        v.spans.retain(|s| {
+            let keep = s.last() > covered;
+            if !keep {
+                released.insert((*volume, s.epoch));
+            }
+            keep
+        });
         if epoch > v.epoch {
             self.begin(volume, epoch, up_to.saturating_add(1));
         } else if epoch == v.epoch {

@@ -197,7 +197,7 @@ impl NodeLease {
         if !waiter.can_open(head.generation)? {
             return Ok(Given::NotYet);
         }
-        let opened = waiter.open(head.generation, Free::Ours, still);
+        let opened = waiter.open((head.generation, head.uuid), Free::Ours, still);
         let (mut fs, sink, _lock) = match opened {
             Ok(opened) => opened,
             Err(_) if !still() => return Ok(Given::NoMore),

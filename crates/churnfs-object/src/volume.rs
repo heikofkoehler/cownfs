@@ -1908,7 +1908,18 @@ pub fn open_volume_as(
         0 => MarkFate::none_of(head),
         _ => MarkFate::without_log(head, node_id),
     };
-    open_volume_with(bucket, root, vol_id, (node_id, session), gen, fate)
+    let from = gen.map_or(Base::Newest, Base::OrAgain);
+    open_volume_with(bucket, root, vol_id, (node_id, session), from, fate)
+}
+
+/// From which manifest a volume is taken over.
+pub(crate) enum Base {
+    Newest,
+    /// This generation, if it is the newest.
+    Only(u64),
+    /// The same, or a takeover from it is repeated: if the next generation has the same
+    /// bytes as ours, it counts as ours.
+    OrAgain(u64),
 }
 
 /// [`open_volume_as`] for the process `(owner, session)`. `fate` is asked for
@@ -1918,7 +1929,7 @@ pub(crate) fn open_volume_with(
     root: &str,
     vol_id: &str,
     (owner, session): (&str, u64),
-    gen: Option<u64>,
+    from: Base,
     fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     // Before the look at the head: once this is long ago, the generation
@@ -1927,8 +1938,13 @@ pub(crate) fn open_volume_with(
     let keys = VolumeKeys::new(root, vol_id).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
     let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
-    if gen.is_some_and(|g| head.generation > g + 1) {
-        // `g + 1` was taken, and may be trimmed by now.
+    let (gen, newest) = match from {
+        Base::Newest => (None, u64::MAX),
+        Base::Only(g) => (Some(g), g),
+        // `g + 1` was taken, and may be trimmed by now, if there is a later one.
+        Base::OrAgain(g) => (Some(g), g + 1),
+    };
+    if head.generation > newest {
         return Err(FsError::Fenced);
     }
     // Said clearly, and before the volume is taken from its owner.
@@ -2679,7 +2695,8 @@ mod tests {
             if !with_mark {
                 v.wait_gc();
                 let fate = |m: &Manifest| MarkFate::without_log(m, "m");
-                (fs, v) = open_volume_with(store.clone(), "r", "v", ("m", 0), None, fate).unwrap();
+                (fs, v) = open_volume_with(store.clone(), "r", "v", ("m", 0), Base::Newest, fate)
+                    .unwrap();
                 v.set_gc_policy(GcPolicy::eager());
                 assert!(v.loss().unwrap().open);
                 v.end_loss();
@@ -2702,6 +2719,30 @@ mod tests {
             }
             assert_eq!(requests(), before);
         }
+    }
+
+    /// The takeover has kept the mark of the owner before. A commit that came before
+    /// the replay would take it away, and what only the log has with it.
+    #[test]
+    fn no_commit_before_the_end_of_the_replay() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+        change(&mut fs, 0).unwrap();
+        let mark = v.last_manifest().log.unwrap();
+        v.wait_gc();
+        let keep = |_: &Manifest| Ok(MarkFate::Keep);
+        let (mut fs, v) = open_volume_with(store, "r", "v", ("n", 1), Base::Newest, keep).unwrap();
+        let taken = v.last_manifest();
+        assert_eq!(taken.log, Some(mark));
+        for n in 1..3 {
+            let e = change(&mut fs, n).unwrap_err().to_string();
+            assert!(e.contains("the log was not replayed yet"), "{e}");
+        }
+        assert!(v.needs_old_records() && v.last_manifest() == taken);
+        v.mark.lock().unwrap().replayed();
+        fs.commit().unwrap();
+        assert!(v.last_manifest().log.is_none() && !v.needs_old_records());
     }
 
     /// Such a commit is refused each time, and nothing is lost by it: not

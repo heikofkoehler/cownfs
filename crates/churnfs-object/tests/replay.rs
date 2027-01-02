@@ -10,14 +10,14 @@ use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, Op, Record, ROOT_INO};
 use churnfs_object::liveness::{
     acquire_volume, acquire_volume_unless, break_session, force_volume, read_session, AcceptLoss,
-    Begun, Free, Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
+    Begun, Break, Free, Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
 };
 use churnfs_object::local_log::sim::{Rng, SimDisk};
 use churnfs_object::local_log::{LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId};
@@ -248,9 +248,13 @@ impl Proc {
 /// As another node that finds the session silent.
 fn break_it(store: &Arc<dyn Bucket>, lease: &NodeLease) {
     let (node, session) = (lease.node(), lease.session());
-    let (object, version) = read_session(&**store, "r", node, session).unwrap().unwrap();
-    let watched = (object.as_ref(), &version);
-    break_session(&**store, "r", node, session, watched, ("x", 1)).unwrap();
+    until("end of the session", || {
+        let (object, version) = read_session(&**store, "r", node, session).unwrap().unwrap();
+        let watched = (object.as_ref(), &version);
+        let end = break_session(&**store, "r", node, session, watched, ("x", 1)).unwrap();
+        // It may have beaten just now.
+        end != Break::Changed
+    });
 }
 
 /// As `--accept-log-loss`, for these volumes or for all.
@@ -610,6 +614,42 @@ fn a_record_that_does_not_fit() {
     }
 }
 
+/// A change is missing in the log, and later ones are there. Nobody can say that the
+/// one that is missing was not confirmed, so the volume stays closed.
+#[test]
+fn a_change_that_is_missing_before_others() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    let uuid = volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    p.confirm("v", "f", &mut ledger);
+    let (log, last) = (p.log(), p.open["v"].0.last_seq().unwrap());
+    let epoch = p.sink("v").last_manifest().epoch;
+    // As if the bucket had everything before it.
+    log.append(uuid, epoch, last + 2, last + 1, b"later", &[])
+        .unwrap();
+    until("record", || {
+        log.want(uuid, epoch, last + 2) == Some(Outcome::SafeTo(last + 2))
+    });
+    drop((log, p));
+
+    let mut p = Proc::start(&store, "n", &disk);
+    let said = refused(p.try_open("v"));
+    let what = format!(
+        "change {} is missing in the log of this node, which has later ones",
+        last + 1
+    );
+    assert!(said.contains(&what), "{said}");
+    assert_eq!(p.lease().judge_records_now(), 1);
+    assert!(!p.log().old_records_of(&uuid).is_empty());
+    drop(p);
+    let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), accept(&["v"]));
+    p.try_open("v").unwrap();
+    assert!(p.lacks("v", &ledger).is_empty());
+    assert!(p.sink("v").loss().unwrap().open);
+}
+
 /// The operator gives up a record that nobody can replay: what comes before it is
 /// there, and the loss is said. Also if the volume is then given to another node.
 #[test]
@@ -838,6 +878,8 @@ fn a_takeover_arrives_after_the_end() {
             assert!(!matches!(r, Ok(Some(_))));
         });
         let call = gate.next(LONG).expect("a takeover manifest");
+        // First the end: otherwise the next try may be faster, and succeed.
+        p.lease().stop_clean().unwrap();
         gate.fail(&call);
         gate.open();
         p.lease().stop_clean().unwrap();
@@ -1031,6 +1073,215 @@ fn a_hand_off_leaves_an_open_volume_alone() {
         p.serve("v");
         assert!(p.lacks("v", &ledger).is_empty());
         assert_eq!(p.sink("v").loss(), None);
+    }
+}
+
+fn is_of_a_manifest(op: BucketOp, key: &str) -> bool {
+    matches!(op, BucketOp::Get | BucketOp::PutCreate) && key.contains("/manifest/")
+}
+
+/// The other order: while a volume is being opened it is assigned to another node, or
+/// to nobody, and another thread gives it away or stores it. The opening waits at each
+/// of its requests for a manifest. The takeover manifests of both have the same bytes,
+/// so the later one could take that of the other for its own. Without records there is
+/// no replay that would notice.
+#[test]
+fn a_hand_off_overtakes_an_opening() {
+    for (to, records) in [(Some("m"), 5), (None, 5), (Some("m"), 0)] {
+        let mut overtaken = 0;
+        for held_at in 1.. {
+            let (store, disk) = (mem(), SimDisk::new(1));
+            volume(&store, "v");
+            let mut ledger = Ledger::new();
+            let mut p = Proc::start(&store, "n", &disk);
+            if records > 0 {
+                p.serve_marked("v", &mut ledger);
+            } else {
+                p.try_open("v").unwrap();
+                p.log();
+            }
+            for i in 0..records {
+                p.confirm("v", &format!("f{i}"), &mut ledger);
+            }
+            drop(p);
+            let p = Proc::start(&store, "n", &disk);
+            p.log();
+            let mut m = Proc::start(&store, "m", &SimDisk::new(2));
+            let gate = Gate::new(store.clone());
+            let held: Arc<dyn Bucket> = gate.clone();
+            let calls = AtomicU64::new(0);
+            gate.hold(move |op, key| {
+                is_of_a_manifest(op, key) && calls.fetch_add(1, Ordering::SeqCst) + 1 == held_at
+            });
+            let lease = p.lease().clone();
+            let opens = std::thread::spawn(move || {
+                // Not while another node has it.
+                let (want, stop) = (Want::default(), || to.is_some());
+                acquire_volume_unless(&held, "r", "v", &want, &lease, |_| {}, stop).unwrap()
+            });
+            let mut call = None;
+            until("request or end", || {
+                call = gate.next(Duration::from_millis(1));
+                call.is_some() || opens.is_finished()
+            });
+            let (lease, direct) = (p.lease().clone(), store.clone());
+            let gives = std::thread::spawn(move || lease.give_left(&direct, "v", to, &|| true));
+            // If the opening has the lock of the volume, this one waits for it.
+            let end = Instant::now() + Duration::from_secs(1);
+            while !gives.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let was_first = gives.is_finished() && call.is_some();
+            if call.as_ref().is_some_and(|c| c.op == BucketOp::PutCreate) {
+                assert!(!was_first, "two threads have the lock of one volume");
+            }
+            if was_first && to.is_some() {
+                assert_eq!(m.serve("v"), Free::Successor);
+            }
+            gate.open();
+            let (opened, given) = (opens.join().unwrap(), gives.join().unwrap().unwrap());
+            let case = format!("{to:?}, held at {held_at}: {given:?}");
+            if was_first {
+                overtaken += 1;
+                let right = to.map_or(Given::Stays, |_| Given::Away);
+                assert_eq!(given, right, "{case}");
+            }
+            let newest = newest(&store, "v");
+            match opened {
+                // Another node has it, with everything.
+                None => {
+                    assert_eq!((given, newest.owner.as_str()), (Given::Away, "m"), "{case}");
+                    assert!(m.sink("v").serving() && m.sink("v").loss().is_none());
+                    assert!(m.lacks("v", &ledger).is_empty(), "{case}");
+                }
+                Some((mut fs, sink, _)) => {
+                    assert!(!was_first || to.is_none(), "two nodes serve: {case}");
+                    assert!(lacks(&fs, &ledger).is_empty(), "{case}");
+                    assert_eq!(sink.loss(), None, "{case}");
+                    assert_eq!(sink.last_manifest(), newest, "{case}");
+                    fs.create(ROOT_INO, b"more", 0o644, 1, 2).unwrap();
+                    fs.commit().unwrap();
+                }
+            }
+            if call.is_none() {
+                assert!(held_at > 5, "only {held_at} requests");
+                break;
+            }
+        }
+        assert!(overtaken > 0);
+    }
+}
+
+/// Two threads open one volume, and the second one is ready while the first one has only
+/// looked. That one must not take the takeover manifest of the other for its own: both
+/// would write with one epoch.
+#[test]
+fn two_openings_have_an_epoch_each() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    p.confirm("v", "f", &mut ledger);
+    drop(p);
+    let p = Proc::start(&store, "n", &disk);
+    let gate = Gate::new(store.clone());
+    let held: Arc<dyn Bucket> = gate.clone();
+    gate.hold(is_of_a_manifest);
+    let lease = p.lease().clone();
+    let opens = std::thread::spawn(move || acquire_volume(&held, "r", "v", &lease, |_| {}));
+    let call = gate.next(LONG).unwrap();
+    gate.serve(&call);
+    let (mut fs, sink, _) = acquire_volume(&store, "r", "v", p.lease(), |_| {}).unwrap();
+    gate.open();
+    let (mut later, it, _) = opens.join().unwrap().unwrap();
+    assert!(it.last_manifest().epoch > sink.last_manifest().epoch);
+    for fs in [&mut fs, &mut later] {
+        assert!(lacks(fs, &ledger).is_empty());
+        fs.create(ROOT_INO, b"more", 0o644, 1, 2).unwrap();
+    }
+    assert!(matches!(fs.commit(), Err(FsError::Fenced)));
+    later.commit().unwrap();
+    assert_eq!(it.last_manifest(), newest(&store, "v"));
+}
+
+/// The same without a plan: both begin at about the same time. Whoever comes first, one
+/// node has the volume in the end, with everything.
+#[test]
+fn an_opening_and_a_hand_off_at_any_time() {
+    let seeds = std::env::var("CHURNFS_REPLAY_SEEDS").map_or(50, |n| n.parse().unwrap());
+    for seed in 0..seeds {
+        let mut rng = Rng::new(seed);
+        let (store, disk) = (mem(), SimDisk::new(seed));
+        volume(&store, "v");
+        let mut ledger = Ledger::new();
+        let mut p = Proc::start(&store, "n", &disk);
+        p.serve_marked("v", &mut ledger);
+        p.confirm("v", "f", &mut ledger);
+        drop(p);
+        let p = Proc::start(&store, "n", &disk);
+        if rng.one_in(2) {
+            p.log();
+        }
+        let to = [Some("m"), None][rng.below(2) as usize];
+        let waits = [rng.below(300), rng.below(300)].map(Duration::from_micros);
+        let (opened, given) = std::thread::scope(|s| {
+            let gives = s.spawn(|| {
+                std::thread::sleep(waits[0]);
+                p.lease().give_left(&store, "v", to, &|| true).unwrap()
+            });
+            std::thread::sleep(waits[1]);
+            let opened = acquire_volume(&store, "r", "v", p.lease(), |_| {}).unwrap();
+            (opened, gives.join().unwrap())
+        });
+        // Nobody else was there to take it.
+        let (mut fs, sink, _) = opened;
+        let case = format!("seed {seed}: {to:?} {given:?}");
+        assert!(lacks(&fs, &ledger).is_empty(), "{case}");
+        assert_eq!(sink.loss(), None, "{case}");
+        fs.create(ROOT_INO, b"more", 0o644, 1, 2).unwrap();
+        fs.commit().unwrap();
+        assert_eq!(sink.last_manifest(), newest(&store, "v"), "{case}");
+    }
+}
+
+/// A volume that the process before had belongs to another node by now. Its takeover
+/// manifest may still be on its way, so it stays on the list for four takeover waits.
+#[test]
+fn a_volume_of_another_node_stays_on_the_list_for_a_while() {
+    for stale in [HOUR, Duration::from_millis(100)] {
+        let policy = LivenessPolicy {
+            interval: HOUR,
+            stale_after: stale,
+            margin: Duration::ZERO,
+        };
+        let (store, disk) = (mem(), SimDisk::new(1));
+        volume(&store, "v");
+        let mut m = Proc::start(&store, "m", &SimDisk::new(2));
+        let mut p = Proc::with(&store, "n", dir_on(&disk), policy.clone());
+        p.log(); // no more beats but that of the takeover
+        p.try_open("v").unwrap();
+        let (mut fs, sink) = p.open.remove("v").unwrap();
+        sink.begin_handoff("m").unwrap();
+        fs.commit().unwrap();
+        assert_eq!(m.serve("v"), Free::Successor);
+        // Its last beat was before that.
+        drop((fs, sink, p));
+        let taken = newest(&store, "v");
+        let before = Instant::now();
+        let p = Proc::with(&store, "n", dir_on(&disk), policy.clone());
+        assert_eq!(p.it().how, Begun::Continued);
+        assert_eq!(p.lease().left(), ["v"]);
+        let gives = || p.lease().give_left(&store, "v", Some("m"), &|| true);
+        if stale == HOUR {
+            assert_eq!(gives().unwrap(), Given::NotYet);
+            assert_eq!(p.lease().left(), ["v"]);
+        } else {
+            until("end of the wait", || gives().unwrap() == Given::NotOurs);
+            assert!(before.elapsed() >= policy.takeover_wait() * 4);
+            assert!(p.lease().left().is_empty());
+        }
+        assert_eq!(newest(&store, "v"), taken);
     }
 }
 

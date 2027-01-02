@@ -498,8 +498,6 @@ impl LocalLog {
                 return;
             };
             if let Some(epoch) = v.recovered {
-                let epochs = v.spans.iter().map(|s| (volume, s.epoch));
-                st.released.extend(epochs);
                 st.cover(&volume, epoch, u64::MAX);
             }
         });
@@ -670,7 +668,8 @@ impl Drop for LocalLog {
 /// Why [`LocalLog::read`] cannot say what the log has.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The records were released in this run, so nobody can read them any more.
+    /// The records were released in this run, or a commit has them, so nobody can read
+    /// them any more.
     Released,
     /// This process has written records of this epoch itself. They are not among
     /// those that recovery has found.
