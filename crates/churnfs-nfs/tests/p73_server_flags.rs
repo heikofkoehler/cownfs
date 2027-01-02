@@ -8,6 +8,8 @@
 
 #[path = "common/careless_store.rs"]
 mod careless_store;
+#[path = "common/image.rs"]
+mod image_file;
 #[path = "common/port.rs"]
 mod port;
 
@@ -485,9 +487,9 @@ fn admin(port: u16, path: &str) -> String {
 fn image(name: &str) -> std::path::PathBuf {
     let img = std::env::temp_dir().join(format!("p73-{}-{name}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    churnfs_core::engine::Fs::format(&img, 4096)
-        .and_then(|mut fs| fs.commit())
-        .expect("format");
+    let mut fs = churnfs_core::engine::Fs::format(&img, 4096).expect("format");
+    fs.commit().expect("commit");
+    image_file::close_image(fs, &img);
     img
 }
 

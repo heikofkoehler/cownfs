@@ -1599,6 +1599,21 @@ fn options() -> LogOptions {
     }
 }
 
+/// Lock a directory that was in use before. A test that starts a process can
+/// keep it locked for a moment: until its exec, the process has a copy of every
+/// open file.
+fn lock_again(dir: &Path) -> LogDir {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match LogDir::lock(dir, &options()) {
+            Err(OpenError::Locked) if std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            log => return log.unwrap(),
+        }
+    }
+}
+
 #[test]
 fn the_log_on_a_real_disk() {
     use std::os::unix::fs::PermissionsExt;
@@ -1618,7 +1633,7 @@ fn the_log_on_a_real_disk() {
     });
     drop(log);
 
-    let dir_locked = LogDir::lock(&dir.0, &options()).unwrap();
+    let dir_locked = lock_again(&dir.0);
     assert_eq!(dir_locked.identity().log, last.unwrap().log);
     assert!(
         dir_locked.identity().boot.len() >= 32,
@@ -1725,7 +1740,7 @@ fn only_one_process_has_the_log() {
 fn the_lock_outlives_the_writer() {
     let dir = TempDir::new("drop");
     for _ in 0..5 {
-        let log = LogDir::lock(&dir.0, &options()).unwrap();
+        let log = lock_again(&dir.0);
         let (log, _) = log.recover(None, Arc::new(Heard::default())).unwrap();
         log.append(volume(1), 1, 1, 0, b"x", b"").unwrap();
         let _ = log.want(volume(1), 1, 1);

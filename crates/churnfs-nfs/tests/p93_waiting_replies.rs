@@ -537,8 +537,7 @@ fn a_killed_server_loses_nothing_confirmed() {
         };
         let files: Vec<u64> = (0..4).map(&mut file).collect();
         fs.commit().unwrap();
-        let uuid = fs.uuid();
-        drop(fs);
+        let uuid = common::close_image(fs, &img);
         let addr: SocketAddr = format!("127.0.0.1:{}", common::free_port())
             .parse()
             .unwrap();
@@ -564,6 +563,7 @@ fn a_killed_server_loses_nothing_confirmed() {
             check(&fs, file, &done);
             all += done.len();
         }
+        common::close_image(fs, &img);
     }
     let _ = std::fs::remove_file(&img);
     assert!(all > 200, "only {all} changes");
@@ -600,7 +600,10 @@ fn a_move_with_waiting_replies() {
             }
         };
         send(0, &mut c, &mut opener);
-        until("they wait", || r.waiting() == 25);
+        // An operation counts as run once its commit is there. On a slow machine
+        // the first ones may have theirs by now.
+        let ran = || r.ran("WRITE") + r.ran("CREATE") + r.ran("OPEN");
+        until("they wait", || r.waiting() + ran() >= 25);
         let slot = r.srv.shared.slot();
         let last;
         {
@@ -613,9 +616,18 @@ fn a_move_with_waiting_replies() {
             if gate {
                 slot.close_gate();
             }
-            r.sink.begin_handoff("n2").unwrap();
-            // Without the commit before, one that is under way may be the last
-            // one, and what it does not contain is lost.
+            // Without the commit before, one may be under way. If its manifest
+            // is, the move is refused until that is stored, which needs no lock.
+            // If only its data is, it may be the last one, and what it does not
+            // contain is lost.
+            until("the move begins", || match r.sink.begin_handoff("n2") {
+                Ok(()) => true,
+                Err(e) => {
+                    let why = e.to_string();
+                    assert!(!early && why.contains("is not settled"), "{why}");
+                    false
+                }
+            });
             last = fs.commit();
             let lost = matches!(last, Err(FsError::Fenced));
             assert!(last.is_ok() || (lost && !early), "{last:?}");
