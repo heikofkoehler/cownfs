@@ -812,6 +812,69 @@ fn readahead_grows_over_cold_reads() {
     assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
 }
 
+/// Changes of one request share a ticket. The log has to have the last of them, and
+/// one that it did not get only a commit confirms.
+#[test]
+fn a_joined_ticket_waits_for_the_last_change() {
+    use super::waiting::{Fate, Ticket};
+    use crate::local_log::{Durability, Limits, LocalReplies};
+    let hour = Duration::from_secs(3600);
+    let limits = Limits {
+        unsaved: hour,
+        slow: hour,
+        quiet: hour,
+    };
+    let local = LocalReplies::new(Durability::Local, limits);
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(churnfs_object::NodeLog::of(log), "");
+    let mut shared = Shared::new(placeholder_fs());
+    shared.slots.remove(&shared.slot().uuid());
+    shared.set_txg_interval_ms(PARKED);
+    shared.set_local_replies(local.clone());
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, sink) = create_volume(store, "r", "v", "n1", 1 << 18).unwrap();
+    let slot = shared.make_slot(fs, Some(sink));
+    let mkdir = |name: &[u8]| {
+        let mut fs = slot.fs.write().unwrap();
+        fs.mkdir(ROOT_INO, name, 0o755, 0, 0).unwrap();
+        (fs.mark_txg_dirty(), fs.last_seq())
+    };
+    mkdir(b"mark");
+    slot.fs.write().unwrap().commit().unwrap();
+    assert!(slot.log_confirms());
+    let coord = slot.fs.read().unwrap().txg();
+    let ticket = |id, log| Ticket {
+        slot: Arc::clone(&slot),
+        coord: Arc::clone(&coord),
+        id,
+        log,
+        only: true,
+        names: true,
+        opened: Vec::new(),
+        opnum: 0,
+        at: 0,
+        start: Instant::now(),
+    };
+    // Of the same txg, and of the next one.
+    for (round, later) in [0, 1].into_iter().enumerate() {
+        let (id, first) = mkdir(format!("a{round}").as_bytes());
+        let (_, second) = mkdir(format!("b{round}").as_bytes());
+        assert!(first < second);
+        let mut t = ticket(id, first);
+        t.join(ticket(id + later, second));
+        // All of that was on its way before.
+        t.join(ticket(0, None));
+        let mut beside = ticket(id, first);
+        beside.join(ticket(id + later, None));
+        coord.logged(first.unwrap());
+        assert_eq!(ticket(id, first).fate(), Fate::Logged);
+        assert_eq!((t.fate(), beside.fate()), (Fate::Open, Fate::Open));
+        coord.logged(second.unwrap());
+        assert_eq!((t.fate(), beside.fate()), (Fate::Logged, Fate::Open));
+    }
+    slot.fs.write().unwrap().commit().unwrap();
+}
+
 /// A request writes to X, which the log confirms, and then to Y, which waits for
 /// a commit. That says nothing of X: another node may have it by then.
 #[test]

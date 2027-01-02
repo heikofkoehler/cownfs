@@ -94,6 +94,19 @@ fn node(disk: &LogDisk, limits: Limits) -> Arc<LocalReplies> {
     local
 }
 
+/// What the server would print about its level.
+fn levels(local: &Arc<LocalReplies>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    local.watch(move |level| drop(tx.send(level.to_string())));
+    rx
+}
+
+/// Nothing more is printed, and the thread that would do it has ended.
+fn no_more(levels: &mpsc::Receiver<String>) {
+    let next = levels.recv_timeout(TIMEOUT);
+    assert_eq!(next, Err(mpsc::RecvTimeoutError::Disconnected));
+}
+
 fn no_housekeeping(sink: &ObjectVolume) {
     sink.set_gc_policy(GcPolicy {
         idle_commit_interval: HOUR,
@@ -597,8 +610,30 @@ fn the_log_confirms_only_for_a_time() {
     assert_eq!(r.by_log(), 2);
 }
 
+/// The log confirms a change, and then its client is quiet. Nobody asks for a
+/// commit, the interval is an hour, and still the change gets into the bucket.
+#[test]
+fn a_confirmed_change_does_not_wait_for_the_next_one() {
+    let limits = Limits {
+        unsaved: Duration::from_secs(3),
+        ..patient()
+    };
+    let disk = LogDisk::new();
+    let r = Rig::marked(&disk, limits, ON_DEMAND);
+    let asked = r.ask(r.mkdir("d"));
+    asked.is_ok();
+    until("the bucket has it", || r.has("d"));
+    // That was no commit to clear the mark.
+    assert!(r.newest().log.is_some());
+    // And no more of them while nothing changes.
+    let last = r.newest().generation;
+    std::thread::sleep(limits.unsaved + MS * 1500);
+    assert_eq!(r.newest().generation, last);
+}
+
 /// The server must not go on once a change has failed halfway, and confirms
-/// nothing more, whatever the log has.
+/// nothing more, whatever the log has: here a change that waits only for the node
+/// to know that it has the volume.
 #[test]
 fn nothing_is_confirmed_after_a_change_that_ended_halfway() {
     let disk = LogDisk::new();
@@ -609,9 +644,20 @@ fn nothing_is_confirmed_after_a_change_that_ended_halfway() {
     disk.hold();
     let asked = r.ask(r.mkdir("e"));
     until("it waits for the log", || r.local.waiting() == 1);
-    halfway::fail(&mut slot.fs.write().unwrap(), second);
+    r.sink.set_stale_bound(Some(Duration::ZERO));
     disk.let_go();
-    assert_eq!(asked.status(), Some(NFS4ERR_IO));
+    let coord = slot.fs.read().unwrap().txg();
+    let last = slot.fs.read().unwrap().last_seq();
+    until("the log has it", || Some(coord.logged_to()) == last);
+    asked.is_silent();
+    halfway::fail(&mut slot.fs.write().unwrap(), second);
+    r.sink.set_stale_bound(None);
+    // DELAY if the reply was looked at between the two.
+    let status = asked.status();
+    assert!(
+        matches!(status, Some(NFS4ERR_IO | NFS4ERR_DELAY)),
+        "{status:?}"
+    );
 }
 
 // -- when the log does not answer --------------------------------------------
@@ -685,7 +731,11 @@ fn a_broken_disk_ends_the_level_local() {
     let local = node(&disk, patient());
     let all = [Rig::new(&local, ON_DEMAND), Rig::new(&local, ON_DEMAND)];
     all.iter().for_each(Rig::mark);
-    assert_eq!(local.describe(), "local, log in /the/disk");
+    let levels = levels(&local);
+    assert_eq!(
+        levels.recv_timeout(TIMEOUT).unwrap(),
+        "local, log in /the/disk"
+    );
     disk.break_down();
     let ask = |r: &Rig| [r.ask(r.mkdir("d")), r.ask(r.write(b"data"))];
     for a in all.iter().flat_map(ask) {
@@ -698,6 +748,9 @@ fn a_broken_disk_ends_the_level_local() {
         text.starts_with("s3, because the disk of the log failed: "),
         "{text}"
     );
+    // Once, although all four waited for it.
+    assert_eq!(levels.recv_timeout(TIMEOUT).unwrap(), text);
+    no_more(&levels);
     let (samples, health) = (admin(&all[0], "/metrics"), admin(&all[0], "/healthz"));
     assert!(samples.contains("\nchurnfs_log_in_use 0\n"), "{samples}");
     let given_up = "\nchurnfs_log_refused_total{why=\"given_up\"} ";
@@ -731,7 +784,11 @@ fn a_log_that_comes_late_is_used() {
     let r = Rig::new(&local, ON_DEMAND);
     let not_yet = "s3, because the log is not ready yet: changes wait for the bucket";
     assert_eq!(local.describe(), not_yet);
+    let levels = levels(&local);
     r.ask(r.mkdir("a")).is_ok();
+    // That is not the last word, so nothing is printed.
+    let printed = levels.recv_timeout(MS * 1500);
+    assert_eq!(printed, Err(mpsc::RecvTimeoutError::Timeout));
     assert!(r.newest().log.is_none());
     local.use_log(NodeLog::of(disk.log(local.clone())), "/the/disk");
     // This one finds it. The next one is the first that the log gets, and it
@@ -743,6 +800,34 @@ fn a_log_that_comes_late_is_used() {
     assert_eq!(local.confirmed(), [0, 3]);
     r.ask(r.mkdir("d")).is_ok();
     assert_eq!(local.confirmed(), [1, 3]);
+    let used = levels.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(used, "local, log in /the/disk");
+    // The end of the log at a stop is no news.
+    assert!(local.close(TIMEOUT));
+    no_more(&levels);
+}
+
+/// The level is printed once if there is no log, also if that turns out late.
+#[test]
+fn a_level_without_a_log_is_told_once() {
+    let asked = LocalReplies::new(Durability::S3, patient());
+    let told = levels(&asked);
+    assert_eq!(told.recv_timeout(TIMEOUT).unwrap(), "s3, as asked");
+    no_more(&told);
+    for late in [false, true] {
+        let local = LocalReplies::new(Durability::Local, patient());
+        let no_log = || local.no_log("this test has none", false);
+        if !late {
+            no_log();
+        }
+        let told = levels(&local);
+        if late {
+            no_log();
+        }
+        let want = "s3, because this test has none: changes wait for the bucket";
+        assert_eq!(told.recv_timeout(TIMEOUT).unwrap(), want);
+        no_more(&told);
+    }
 }
 
 /// The bucket has the change, but the commit is not finished here yet. The log
@@ -944,17 +1029,21 @@ fn what_was_confirmed_survives_a_crash() {
             std::thread::spawn(move || {
                 let mut told = Vec::new();
                 for i in 0.. {
-                    let name = format!("d{w}-{i}");
+                    // One to four in a request, with one reply for all.
+                    let names = (0..1 + i % 4).map(|n| format!("d{w}-{i}-{n}"));
+                    let names: Vec<String> = names.collect();
                     let mut ops = Ops::new();
-                    ops.putfh(&uuid, ROOT_INO);
-                    ops.create_dir(name.as_bytes(), 0o755);
+                    for name in &names {
+                        ops.putfh(&uuid, ROOT_INO);
+                        ops.create_dir(name.as_bytes(), 0o755);
+                    }
                     let (status, _) = c.call(b"mkdir", ops);
                     // What comes after the crash is no reply.
                     if dead.load(SeqCst) {
                         break;
                     }
                     assert_eq!(status, NFS4_OK);
-                    told.push(name);
+                    told.extend(names);
                 }
                 told
             })
