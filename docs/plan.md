@@ -223,12 +223,12 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.36b Local log 3 of 5: restart and replay | merged | M3 |
 | 3.37 Local log 4 of 5 | merged | M3 |
 | 3.39a Fault tests: tools | merged | M3 |
-| 3.39b Fault tests of the two levels | – | M3 |
+| 3.39b Fault tests of the two levels | merged | M3 |
 | 3.40 Memory when reading back | merged | M3 |
 | 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | –; merges after 3.39b | M3 |
 | 3.28a M3 measurement: tools | merged | M3 |
-| 3.28b M3 measurement | 3.39b, 4.19 | M3 |
+| 3.28b M3 measurement | 4.19 | M3 |
 | 3.38 Local log 5 of 5 | – | M4 |
 | V2.7 Commit interval | – | M4 |
 | 4.15 Budgets | 4.19 | M4 |
