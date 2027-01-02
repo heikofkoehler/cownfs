@@ -79,19 +79,12 @@ impl StateWal {
 
     /// Take up the WAL when a server starts, before the first request: replay
     /// it, or begin it if it is new. `existing`: [`Self::open`] found a header.
-    ///
-    /// `lost`: the volume may have lost changes that clients were told of, and no
-    /// grace period is complete since. Then an old WAL is emptied. With a lock
-    /// from it a client would go on in a file that went back in time, and it
-    /// would never ask for the lock again, so nobody could refuse it. Without
-    /// the WAL all clients reclaim, and get their opens back but not their locks.
     pub fn begin(
         &mut self,
         state: &StateManager,
         existing: bool,
-        lost: bool,
     ) -> std::io::Result<Option<Replayed>> {
-        if existing && !lost {
+        if existing {
             return self.replay(state).map(Some);
         }
         self.write_header(state.server_id(), state.boot_gen())?;
@@ -441,38 +434,6 @@ mod tests {
         std::fs::write(&path, [9; 60]).unwrap();
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(e, "not a state WAL");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// After a loss nothing of the WAL is used, and it stays away: the start after
-    /// the next one must not bring it back.
-    #[test]
-    fn a_loss_empties_the_wal() {
-        let path = path("loss");
-        let (sm, cid) = server(&path);
-        let old = open(&sm, cid, 1, file(7, 1));
-        drop(sm);
-        let start = |lost| {
-            let (mut wal, existing) = StateWal::open(&path).unwrap();
-            let sm = StateManager::new();
-            let got = wal.begin(&sm, existing.is_some(), lost).unwrap();
-            sm.set_wal(wal);
-            (sm, got.map(|got| got.records))
-        };
-        let (sm, got) = start(false);
-        assert!(got == Some(2) && sm.find_open(&old).is_some());
-        drop(sm);
-        let (sm, got) = start(true);
-        assert!(got.is_none() && sm.find_open(&old).is_none());
-        assert_eq!(sm.client_count(), 0);
-        let (cid, confirm) = sm.setclientid([2; 8], b"c".to_vec(), 0).unwrap();
-        sm.confirm(cid, confirm, 0).unwrap();
-        let new = open(&sm, cid, 1, file(7, 2));
-        drop(sm);
-        let (sm, got) = start(false);
-        assert!(got == Some(2) && sm.find_open(&new).is_some());
-        assert!(sm.find_open(&old).is_none());
-        drop(sm);
         let _ = std::fs::remove_file(&path);
     }
 

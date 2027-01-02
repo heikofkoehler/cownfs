@@ -141,6 +141,21 @@ fn a_node_serves_one_to_a_thousand_volumes() {
     }
 }
 
+/// A node that takes a volume back must not go by the locks it had there before:
+/// others may have got them meanwhile.
+#[test]
+fn locks_in_a_file_are_only_for_an_image() {
+    let wal = ["--state-wal", "/tmp/never-created.wal"];
+    for args in [&[URI][..], &["--force-takeover", URI]] {
+        let (code, err) = server(&[&wal, args].concat());
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        let want = "error: --state-wal: only for an image file: another node may have had";
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    let (code, err) = server(&[&wal[..], &["/nonexistent/cow.img"]].concat());
+    assert_eq!(code, Some(1), "{err}");
+}
+
 /// The hostname may not be a name others can find: the id is given.
 #[test]
 fn cluster_needs_a_node_id() {
