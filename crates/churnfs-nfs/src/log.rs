@@ -4,15 +4,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 static LEVEL: AtomicU8 = AtomicU8::new(1); // 0=error, 1=warn, 2=info, 3=debug
 
-pub fn set_level(level: &str) {
+/// False, and nothing changes, if there is no such level.
+pub fn set_level(level: &str) -> bool {
     let v = match level {
         "error" => 0,
         "warn" => 1,
         "info" => 2,
         "debug" => 3,
-        _ => 1,
+        _ => return false,
     };
     LEVEL.store(v, Ordering::Relaxed);
+    true
 }
 
 fn log(level: &str, lvl_num: u8, msg: &str, fields: &[(&str, &str)]) {

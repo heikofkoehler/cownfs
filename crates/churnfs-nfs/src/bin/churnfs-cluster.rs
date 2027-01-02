@@ -24,6 +24,15 @@ fn usage() -> ! {
     std::process::exit(1);
 }
 
+/// The value of the flag at `i`. A wrong or missing one ends the program.
+fn number<T: std::str::FromStr>(args: &[String], i: usize) -> T {
+    let value = args.get(i + 1).and_then(|v| v.parse().ok());
+    value.unwrap_or_else(|| {
+        eprintln!("{}: needs a number", args[i]);
+        usage()
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     cli::help(&args[1..], USAGE);
@@ -41,11 +50,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--shards" => {
-                shards = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                shards = number(&args, i);
                 i += 2;
             }
             "--replicas" => {
-                replicas = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                replicas = number(&args, i);
                 i += 2;
             }
             "--base-dir" => {
@@ -53,7 +62,7 @@ fn main() {
                 i += 2;
             }
             "--ports" => {
-                port_base = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(2049);
+                port_base = number(&args, i);
                 i += 2;
             }
             a => {
