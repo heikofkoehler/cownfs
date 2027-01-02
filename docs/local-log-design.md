@@ -536,8 +536,9 @@ must fail with a step of 0.
 return of the volume by a planned move, second crash, copy of the log directory, a log
 directory set back to an earlier state, a session that had said `stopped`, and a late
 manifest or beat of the dead process. The model of sessions
-([model.rs](../crates/churnfs-object/src/liveness/model.rs)) gets "continue with proof" and
-"continue after 15 s", and must still show that no two processes serve.
+([model.rs](../crates/churnfs-object/src/liveness/model.rs)) gets "continue with proof"
+and, without the proof, "break after 15 s and begin a new session", and must still show
+that no two processes serve. It must fail if a session is continued without the proof.
 
 **D. Replies.** A node is paused and cut off at each step between a change and its reply. A
 reply is never sent after the lease is over. The acknowledgement check (p75) runs at both
