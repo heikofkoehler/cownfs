@@ -155,6 +155,9 @@ object. What to know when running it:
   ([what it risks](docs/architecture.md#who-owns-a-volume)), but not the wait for
   an earlier process with the same node ID: a node that crashed is not back
   sooner with it.
+  `--accept-log-loss`, or `--accept-log-loss=<volume or uuid>`, opens volumes
+  whose last changes are only in a local log that is gone, and loses those
+  changes ([when it is needed](docs/architecture.md#a-server-without-its-log)).
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
   the old owner exits 0. From another machine this needs a token, as shown

@@ -36,7 +36,7 @@ impl LogNotify for Silent {
 fn options() -> LogOptions {
     LogOptions {
         size: 256 << 20,
-        may_vanish: true,
+        may_vanish: false,
     }
 }
 
@@ -68,7 +68,8 @@ fn start(
     policy: LivenessPolicy,
     log: Result<LogDir, String>,
 ) -> std::io::Result<Started> {
-    NodeLease::start_with_log(store.clone(), "r", "n", policy, log, Arc::new(Silent))
+    let (s, none) = (store.clone(), Default::default());
+    NodeLease::start_with_log(s, "r", "n", policy, log, Arc::new(Silent), None, none)
 }
 
 fn mem() -> Arc<dyn Bucket> {
@@ -470,7 +471,9 @@ fn a_server_of_one_volume_ends_a_session_with_others() {
     }
     let only = |v: &str| {
         let (dir, notify) = (dir_on(&disk), Arc::new(Silent));
-        NodeLease::start_with_log_for(store.clone(), "r", "n", patient(), dir, notify, v).unwrap()
+        let (s, v) = (store.clone(), Some(v));
+        NodeLease::start_with_log(s, "r", "n", patient(), dir, notify, v, Default::default())
+            .unwrap()
     };
     let first = only("v");
     let id = ready(&first).id();

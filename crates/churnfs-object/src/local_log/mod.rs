@@ -171,6 +171,8 @@ pub struct LogStatus {
     /// Files of the log, and how many of them hold something that is needed.
     pub segments: usize,
     pub needed: usize,
+    /// The most files that it may have.
+    pub most: usize,
     pub bytes_on_disk: u64,
     /// Since the start.
     pub frames: u64,
@@ -231,6 +233,7 @@ pub struct LogDir {
     /// The file `id` was made just now, so nobody has used this ID.
     fresh: bool,
     sizes: Sizes,
+    may_vanish: bool,
 }
 
 /// See [`LogDir::held`].
@@ -250,6 +253,7 @@ impl LogDir {
             ids,
             fresh,
             sizes: Sizes::real(options.size),
+            may_vanish: options.may_vanish,
         })
     }
 
@@ -267,7 +271,9 @@ impl LogDir {
             files: (options.size / u64::from(segment)).clamp(4, 1 << 20) as usize,
             ..Sizes::real(options.size)
         };
-        Self::with_sizes(disk, sizes)
+        let mut dir = Self::with_sizes(disk, sizes)?;
+        dir.may_vanish = options.may_vanish;
+        Ok(dir)
     }
 
     #[cfg(any(test, feature = "sparse-mem"))]
@@ -285,6 +291,7 @@ impl LogDir {
             ids,
             fresh,
             sizes,
+            may_vanish: false,
         })
     }
 
@@ -338,6 +345,11 @@ impl LogDir {
         new_dir()?;
         write_ids(disk, &ids)?;
         Ok((ids, true))
+    }
+
+    /// See [`LogOptions::may_vanish`].
+    pub fn may_vanish(&self) -> bool {
+        self.may_vanish
     }
 
     pub fn identity(&self) -> &LockIdentity {
@@ -600,6 +612,7 @@ impl LocalLog {
         let st = self.core.state();
         LogStatus {
             needed: st.need.len(),
+            most: self.core.sizes.files,
             bytes_waiting: st.waiting,
             volumes: st.volumes.len(),
             not_used: st

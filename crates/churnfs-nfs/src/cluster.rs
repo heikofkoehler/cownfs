@@ -33,7 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::liveness::{Given, Want};
+use churnfs_object::liveness::{AcceptLoss, Given, Want};
 use churnfs_object::local_log::{LogDir, LogNotify};
 use churnfs_object::namespace::{
     Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
@@ -305,7 +305,17 @@ impl ClusterAgent {
         shared: &mut Shared,
         events: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
-        Self::start(cfg, None, shared, Arc::new(events))
+        Self::accepting(cfg, AcceptLoss::default(), shared, events)
+    }
+
+    /// The same, with what the operator gives up.
+    pub fn accepting(
+        cfg: ClusterConfig,
+        accept: AcceptLoss,
+        shared: &mut Shared,
+        events: impl Fn(AgentEvent) + Send + Sync + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start(cfg, None, accept, shared, Arc::new(events))
     }
 
     /// The same with the log of this node, which gets the changes of each volume.
@@ -315,15 +325,17 @@ impl ClusterAgent {
         cfg: ClusterConfig,
         log: Result<LogDir, String>,
         notify: Arc<dyn LogNotify>,
+        accept: AcceptLoss,
         shared: &mut Shared,
         events: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
-        Self::start(cfg, Some((log, notify)), shared, Arc::new(events))
+        Self::start(cfg, Some((log, notify)), accept, shared, Arc::new(events))
     }
 
     fn start(
         cfg: ClusterConfig,
         log: Option<(Result<LogDir, String>, Arc<dyn LogNotify>)>,
+        accept: AcceptLoss,
         shared: &mut Shared,
         events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     ) -> std::io::Result<Arc<Self>> {
@@ -333,9 +345,11 @@ impl ClusterAgent {
         let beats = Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket));
         let logs = log.is_some();
         let lease = match log {
-            None => NodeLease::start(beats, root, node, policy)?,
+            None => NodeLease::start_without_log(beats, root, node, policy, None, accept)?,
             Some((log, notify)) => {
-                NodeLease::start_with_log(beats, root, node, policy, log, notify)?.lease
+                let all = None;
+                NodeLease::start_with_log(beats, root, node, policy, log, notify, all, accept)?
+                    .lease
             }
         };
         lease.judge_records(Arc::clone(&cfg.bucket))?;
@@ -351,6 +365,7 @@ impl ClusterAgent {
             cfg.liveness.clone(),
         );
         shared.cluster = Some(Arc::clone(&view));
+        shared.lease = Some(Arc::downgrade(&lease));
         // The placeholder. From now on the node serves what it acquires.
         for slot in shared.slots.all() {
             shared.slots.remove(&slot.uuid());

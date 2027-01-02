@@ -105,7 +105,7 @@ use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::local_log::{
     Found as OldRecords, LastBeat, LockIdentity, LogDir, LogId, LogLock, LogNotify, Place,
-    ReadError, Verdict as LogVerdict,
+    ReadError, Verdict as LogVerdict, VolumeId,
 };
 use crate::manifest::{invalid, LogMark, Manifest, ManifestLog, MarkFate};
 use crate::node_log::{Holds, NodeLog, VolumeLock};
@@ -756,6 +756,29 @@ pub enum Begun {
     Continued,
 }
 
+/// What an operator gives up, for one start: changes that were confirmed from a log
+/// that is gone. Nothing that is there is given up by this.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcceptLoss {
+    /// Of every volume of the node.
+    pub all: bool,
+    /// Of single volumes, each by its name or its UUID in hex.
+    pub volumes: Vec<String>,
+}
+
+impl AcceptLoss {
+    fn names(&self, vol: &str, uuid: &VolumeId) -> bool {
+        self.volumes.iter().any(|v| v == vol) || self.has_uuid(uuid)
+    }
+
+    /// Dashes do not matter.
+    fn has_uuid(&self, uuid: &VolumeId) -> bool {
+        let hex = hex_id(uuid);
+        let same = |v: &String| v.replace('-', "").eq_ignore_ascii_case(&hex);
+        self.volumes.iter().any(same)
+    }
+}
+
 /// What [`NodeLease::start_with_log`] returns.
 pub struct Started {
     pub lease: Arc<NodeLease>,
@@ -800,6 +823,12 @@ pub struct NodeLease {
     old: Arc<OldRecordsOfLog>,
     /// The only volume of this server, if it has no more.
     only: Option<String>,
+    accept: AcceptLoss,
+    /// The directory of the log may be another one after each start.
+    may_vanish: bool,
+    /// Volumes that were taken over with a loss, and changes that were replayed.
+    losses: AtomicU64,
+    replayed: AtomicU64,
     beats: Mutex<Beats>,
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
@@ -847,9 +876,23 @@ impl NodeLease {
         node: &str,
         policy: LivenessPolicy,
     ) -> io::Result<Arc<Self>> {
-        let none = Err("this process was started without a log".to_string());
-        let (lease, ..) = Self::begin_any(bucket, root, node, policy, &none, None)?;
-        Ok(lease.beats_from_now(NodeLog::without("this process was started without a log")))
+        Self::start_without_log(bucket, root, node, policy, None, AcceptLoss::default())
+    }
+
+    /// The same with the last arguments of [`Self::start_with_log`].
+    pub fn start_without_log(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+        only: Option<&str>,
+        accept: AcceptLoss,
+    ) -> io::Result<Arc<Self>> {
+        let why = "this process was started without a log";
+        let none = Err(why.to_string());
+        let (mut lease, ..) = Self::begin_any(bucket, root, node, policy, &none, only)?;
+        lease.accept = accept;
+        Ok(lease.beats_from_now(NodeLog::without(why)))
     }
 
     /// As [`Self::start`], with the log of this node: `log` is its locked
@@ -861,6 +904,9 @@ impl NodeLease {
     /// hold, on a machine that was not started again since.
     ///
     /// The log is read in the background, see [`NodeLog`].
+    /// `only` is the volume of a server that has no more. If the process before had
+    /// another one, its session is ended, so that others can take that volume.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_log(
         bucket: Arc<dyn Bucket>,
         root: &str,
@@ -868,34 +914,24 @@ impl NodeLease {
         policy: LivenessPolicy,
         log: Result<LogDir, String>,
         notify: Arc<dyn LogNotify>,
-    ) -> io::Result<Started> {
-        Self::start_for(bucket, root, node, policy, log, notify, None)
-    }
-
-    /// The same for a server of one volume, `only`. If the process before had
-    /// another one, its session is ended, so that others can take that volume.
-    pub fn start_with_log_for(
-        bucket: Arc<dyn Bucket>,
-        root: &str,
-        node: &str,
-        policy: LivenessPolicy,
-        log: Result<LogDir, String>,
-        notify: Arc<dyn LogNotify>,
-        only: &str,
-    ) -> io::Result<Started> {
-        Self::start_for(bucket, root, node, policy, log, notify, Some(only))
-    }
-
-    fn start_for(
-        bucket: Arc<dyn Bucket>,
-        root: &str,
-        node: &str,
-        policy: LivenessPolicy,
-        log: Result<LogDir, String>,
-        notify: Arc<dyn LogNotify>,
         only: Option<&str>,
+        accept: AcceptLoss,
     ) -> io::Result<Started> {
-        let (lease, how) = Self::begin_any(bucket, root, node, policy, &log, only)?;
+        let (mut lease, how) = Self::begin_any(bucket, root, node, policy, &log, only)?;
+        // Whoever says that the directory may vanish has agreed to this too, if it is
+        // there and is another one. If it cannot be read, a repair may bring it back.
+        lease.may_vanish = log.as_ref().is_ok_and(LogDir::may_vanish);
+        if let (Some(last), Ok(dir)) = (lease.repeat, &log) {
+            if (accept.all || lease.may_vanish) && !dir.has(&last.log).unwrap_or(true) {
+                eprintln!(
+                    "node {node}: the log {} that this node used last is given up, and the \
+                     directory of the log here is used from now on",
+                    hex_id(&last.log)
+                );
+                lease.repeat = None;
+            }
+        }
+        lease.accept = accept;
         let last = lease.repeat;
         // Another log has what this node confirmed. This one is not written, or the
         // next start could not tell any more which one it was.
@@ -970,6 +1006,10 @@ impl NodeLease {
                 refused: Mutex::default(),
                 old: Arc::default(),
                 only: only.map(str::to_string),
+                accept: AcceptLoss::default(),
+                may_vanish: false,
+                losses: AtomicU64::new(0),
+                replayed: AtomicU64::new(0),
                 beats: Mutex::default(),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
@@ -1943,8 +1983,9 @@ struct Waiter<'a> {
     /// Our takeover manifest was sent for the generation after this one, and
     /// nobody knows what became of it.
     sent: Option<u64>,
-    /// Its records were released in this process, so nobody can replay them.
-    gone: Option<LogMark>,
+    /// The records behind this mark are gone from this one on: they were released in
+    /// this process, or the operator gives them up.
+    gone: Option<(LogMark, u64)>,
     /// How long to wait before the next try, after a takeover that was of no use.
     pause: Duration,
     /// When trouble with the store was last reported.
@@ -2103,8 +2144,13 @@ impl<'a> Waiter<'a> {
         };
         match MarkFate::of(head, why, lease.node(), holds) {
             // Some records of a sound log are gone all the same.
-            Some(MarkFate::Keep) if self.gone.as_ref() == Some(mark) => Ok(MarkFate::KeepAndLost),
+            Some(MarkFate::Keep) if self.gone.is_some_and(|(gone, _)| gone == *mark) => {
+                Ok(MarkFate::KeepAndLost)
+            }
             Some(fate) => Ok(fate),
+            None if lease.accepts(self.vol, &head.uuid) => Ok(MarkFate::Lost),
+            // There is a log, and only the one before it has vanished.
+            None if lease.may_vanish && lease.log.why_not().is_none() => Ok(MarkFate::Lost),
             None => {
                 let why = no_log.expect("it was asked");
                 Err(invalid(lease.refuse(head, mark, why)))
@@ -2119,7 +2165,7 @@ impl<'a> Waiter<'a> {
     /// this lock, right before the takeover manifest is sent.
     fn open(&mut self, gen: u64, why: Free, still: &dyn Fn() -> bool) -> Result<Opened, Failed> {
         let (lease, vol) = (self.lease, self.vol);
-        let (mut lock, mut mark, mut sent) = (None, None, false);
+        let (mut lock, mut mark, mut sent, mut lost) = (None, None, false, false);
         let fate = |head: &Manifest| {
             lock = Some(lease.log.lock_volume(head.uuid));
             if !still() {
@@ -2137,6 +2183,7 @@ impl<'a> Waiter<'a> {
                 mark = head.log.map(|mark| (mark, fate));
             }
             sent = true;
+            lost = matches!(fate, MarkFate::Lost | MarkFate::KeepAndLost);
             Ok(fate)
         };
         let me = (lease.node(), lease.session());
@@ -2149,7 +2196,16 @@ impl<'a> Waiter<'a> {
             Ok((fs, sink))
         });
         match opened {
-            Ok((fs, sink)) => Ok((fs, sink, lock.expect("taken above"))),
+            Ok((fs, sink)) => {
+                lease.losses.fetch_add(u64::from(lost), Ordering::SeqCst);
+                lease.replayed.fetch_add(sink.replayed(), Ordering::SeqCst);
+                let asked = lease.accept.names(vol, &sink.last_manifest().uuid)
+                    || (lease.accept.all && lease.only.is_some());
+                if asked && !lost {
+                    eprintln!("volume {vol}: nothing is lost, so there was nothing to accept");
+                }
+                Ok((fs, sink, lock.expect("taken above")))
+            }
             Err(e) => {
                 if sent && !matches!(e, Failed::Because(FsError::Fenced)) {
                     self.sent = Some(gen);
@@ -2171,9 +2227,9 @@ impl<'a> Waiter<'a> {
         fate: MarkFate,
     ) -> Result<(), Failed> {
         let head = sink.last_manifest();
-        let refuse = |why: String| {
-            let said = self.lease.refuse_record(&head, mark, why);
-            Failed::Because(io_err(invalid(said)))
+        let end = match self.gone {
+            Some((gone, from)) if gone == *mark => from,
+            _ => u64::MAX,
         };
         let log = self.lease.log.wait_recovered();
         let log = log.map_err(|e| Failed::Because(io_err(io::Error::other(e))))?;
@@ -2182,48 +2238,82 @@ impl<'a> Waiter<'a> {
             change: mark.change,
         })
         .map_err(Failed::Because)?;
-        let mut failed = None;
-        let mut each = |seq: u64, raw: &[u8]| match fs.replay(seq, raw) {
-            Ok(()) => true,
-            Err(e) => {
-                failed = Some((seq, e));
-                false
+        let (mut failed, mut next, mut bytes) = (None, Vec::new(), 0);
+        let mut repeat = |records: &[(u64, Vec<u8>)]| {
+            fs.read_for_replay(records);
+            failed = records.iter().find_map(|(seq, raw)| {
+                let done = fs.replay(*seq, raw);
+                done.err().map(|e| (*seq, e))
+            });
+            failed.is_none()
+        };
+        let mut goes_on = true;
+        let mut each = |seq: u64, raw: &[u8]| {
+            if seq >= end {
+                return false;
             }
+            bytes += raw.len();
+            next.push((seq, raw.to_vec()));
+            if next.len() < REPLAY_RECORDS && bytes < REPLAY_BYTES {
+                return true;
+            }
+            goes_on = repeat(&next);
+            bytes = 0;
+            next.clear();
+            goes_on
         };
         let read = log.read(head.uuid, mark.log, mark.epoch, mark.seq + 1, &mut each);
+        if goes_on {
+            repeat(&next);
+        }
         let lost = fate == MarkFate::KeepAndLost;
         let last = match (failed, read) {
             (Some((_, e @ FsError::Store(StoreError::Io(_)))), _) => {
                 return Err(Failed::Because(e))
             }
             (Some((seq, e @ FsError::IncompatibleFeature(_))), _) => {
-                return Err(refuse(format!(
-                    "change {seq} in the log of this node is of a newer build, so start that one \
-                     ({e})"
-                )))
+                let what = "in the log of this node is of a newer build, so start that one";
+                return Err(self.cannot_replay(&head, mark, seq, format!("{what} ({e})")));
             }
             (Some((seq, e)), _) => {
                 let what = "in the log of this node does not fit the volume";
-                return Err(refuse(format!("change {seq} {what}: {e}")));
+                return Err(self.cannot_replay(&head, mark, seq, format!("{what}: {e}")));
             }
             (None, Ok(last)) => last.unwrap_or(mark.seq),
             (None, Err(ReadError::Released)) if lost => mark.seq,
             (None, Err(ReadError::Released)) => {
-                self.gone = Some(*mark);
+                self.gone = Some((*mark, mark.seq + 1));
                 return Err(Failed::Again);
             }
-            (None, Err(e)) => return Err(refuse(format!("{e}; a new start reads it again"))),
+            (None, Err(e)) => {
+                let why = format!("{e}; a new start reads it again");
+                let said = self.lease.refuse_record(&head, mark, why);
+                return Err(Failed::Because(io_err(invalid(said))));
+            }
         };
         let its = |f: &OldRecords| (f.log, f.epoch) == (mark.log, mark.epoch) && f.last_seq > last;
         if !lost && log.old_records_of(&head.uuid).iter().any(its) {
-            let missing = last + 1;
-            return Err(refuse(format!(
-                "change {missing} is missing in the log of this node, which has later ones"
-            )));
+            let what = "is missing in the log of this node, which has later ones".to_string();
+            return Err(self.cannot_replay(&head, mark, last + 1, what));
         }
         let records = fs.end_replay().map_err(Failed::Because)?;
         sink.replay_ended(log, records);
         Ok(())
+    }
+
+    /// Nobody can repeat the change `seq` and those after it. Without them the volume
+    /// is opened only if the operator says so, and then with another takeover.
+    fn cannot_replay(&mut self, head: &Manifest, mark: &LogMark, seq: u64, what: String) -> Failed {
+        let (lease, why) = (self.lease, format!("change {seq} {what}"));
+        if lease.accepts(self.vol, &head.uuid) {
+            eprintln!(
+                "volume {}: {why}. It is given up, with all after it",
+                self.vol
+            );
+            self.gone = Some((*mark, seq));
+            return Failed::Again;
+        }
+        Failed::Because(io_err(invalid(lease.refuse_record(head, mark, why))))
     }
 
     /// One look at the volume, and the next step if its owner is silent.
@@ -2454,8 +2544,8 @@ fn force(waiter: &mut Waiter, accept_loss: bool) -> Result<(Fs, Arc<ObjectVolume
         }
         // Before the session of the owner is broken.
         let fate = waiter.fate(&head, why).map_err(io_err)?;
-        if fate == MarkFate::Lost && !accept_loss {
-            MarkFate::none_of(&head).map_err(io_err)?;
+        if fate == MarkFate::Lost && !(accept_loss || lease.accepts(waiter.vol, &head.uuid)) {
+            MarkFate::refuse(&head, "give --accept-log-loss too, and lose them").map_err(io_err)?;
         }
         if let Some((node, session, (object, version))) = lives {
             let (watched, by) = ((object.as_ref(), &version), (ours.0.as_str(), ours.1));
@@ -2477,6 +2567,11 @@ fn force(waiter: &mut Waiter, accept_loss: bool) -> Result<(Fs, Arc<ObjectVolume
     }
     Err(FsError::Fenced)
 }
+
+/// A replay reads from the store for so many records at a time, and for so many bytes of
+/// them.
+const REPLAY_RECORDS: usize = 1024;
+const REPLAY_BYTES: usize = 8 << 20;
 
 /// How often [`force_volume`] tries.
 const FORCE_TRIES: usize = 10;

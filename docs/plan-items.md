@@ -380,7 +380,7 @@ Correctness, at every level. Two files could have the same handle: an owner give
 
 object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2 adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
 
-What is left: nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it names a successor (built), it is a released one (V2.1), or the session of its owner says `stopped` and not `unclean` (3.36b writes the words, V2.1 and 4.21 use them). Today `stopped` alone is no proof, since a server says it also after a last commit that failed. The mark of the local log is none either: a volume at `s3` has none. The condition is `Numbers` in the `TakeOver` that `Manifest::take` gets; until V2.1 everybody passes `Skip`.
+What is left: nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it names a successor (built), it is a released one (V2.1), or the session of its owner says `stopped` and not `unclean` (since 3.36b; 4.21 can use it). Today `stopped` alone is no proof, since a server says it also after a last commit that failed. The mark of the local log is none either: a volume at `s3` has none. The condition is `Numbers` in the `TakeOver` that `Manifest::take` gets; until V2.1 everybody passes `Skip`.
 
 ### 3.34 Local log (1 of 5): the file (M)
 
@@ -388,7 +388,7 @@ What is left: nothing is skipped only if the newest manifest is known to have ev
 
 One log per node that confirms changes of all its volumes with few syncs.
 
-New object/local_log/, with its fuzz target. Nothing uses it yet. [Sections 3](local-log-design.md#3-one-log-per-node) and 4 of the log design: directory and its syncs, ID (3.36a added the list `past` of IDs that it had before), lock (not inherited by child processes), segments, frames, one writer thread, torn end, damage and old copy with a new ID, recovery past the page cache into an index by volume, notes with the epoch, sync per system, limits. Its interface knows volumes, epochs, `seq` and bytes, not what the bytes mean. The thread gets its work from a queue of volumes with a waiter. `append` copies and returns; a callback says "safe up to `seq`" or "the log cannot do it". Disk and clock are behind a trait, so that tests can lose what was not synced (names of files too), tear a write at any sector, fail any call, and show after a failed sync data that the disk does not have.
+New object/local_log/, with its fuzz target. [Sections 3](local-log-design.md#3-one-log-per-node) and 4 of the log design: directory and its syncs, ID (3.36a added the list `past` of IDs that it had before), lock (not inherited by child processes), segments, frames, one writer thread, torn end, damage and old copy with a new ID, recovery past the page cache into an index by volume, notes with the epoch, sync per system, limits. Its interface knows volumes, epochs, `seq` and bytes, not what the bytes mean. The thread gets its work from a queue of volumes with a waiter. `append` copies and returns; a callback says "safe up to `seq`" or "the log cannot do it". Disk and clock are behind a trait, so that tests can lose what was not synced (names of files too), tear a write at any sector, fail any call, and show after a failed sync data that the disk does not have.
 
 A frame carries a version. A log of another version with records in it is an error at the start that says "stop the old build cleanly first". After the freeze (5.19) the old version must be read.
 
@@ -399,9 +399,8 @@ Tests: E of the log design; 2,500 writers need no more syncs per second than 25;
 | Item | Calls |
 |---|---|
 | 3.35 | `append(volume, epoch, seq, stored, head, data)` under the lock of the volume. `stored` is the newest `seq` that is in the bucket. A barrier takes a `seq` and is not given to the log: the gap refuses everything behind it until `stored` or `committed` is past it. A record has at most 4 MiB |
-| 3.36 | `LogDir::lock`, then `identity` for the proof, then the session goes on, and only then `recover(last beat)`. Each `Found` has the log ID, epoch and `seq` to compare with the mark; `read` hands over its records up to the first gap. `synced` in the last beat is a log ID, a place and the checksum of the frame there; 3.36b compares the checksum too. `LocalLog::id` can differ from the ID in the last beat: the session must hear of it before any mark names it. The verdict `New` does not mean that nothing was lost: the log may be a copy from before its first record or from after a clean stop, and then confirmed changes are gone. So compare the mark of each volume with the ID after every start, whatever the verdict. Test it with such a copy and a beat that names a newer ID. `release` for records that may not be replayed: it drops those of every epoch of the volume, so decide per volume and not per `Found`. `committed` after the first commit that holds the replay, never for the takeover manifest itself |
 | 3.37 | `want` for a waiting client: an answer, or `None` and then `LogNotify::logged` from the thread of the log, which must not block. `SafeTo` says only that the disk has it: mark, lease, barrier and the 10 s are for the caller to check. `sync_running` for the limit of 1 s, `synced` for the beat, `status` for metrics, `close` at a clean stop |
-| 3.38 | Nothing yet says which volumes hold the oldest segment, and `read` gives only what recovery has found. Records written in this run have to be read from the segments. Files named `tail-…` are left alone |
+| 3.38 | `held()` says which volumes hold the oldest segment. `read` gives only what recovery has found, and refuses an epoch of which this process has written records (`WrittenHere`). Those have to be read from the segments. Files named `tail-…` are left alone |
 
 ### 3.35 Local log (2 of 5): records and replay in the engine (M)
 
@@ -430,48 +429,41 @@ Tests: random operations with records, then replay onto the state of every earli
 
 ### 3.36 Local log (3 of 5): mark, restart and takeover **F** (M)
 
-object/{manifest,volume,liveness}.rs and liveness/model.rs, nfs/cluster.rs. After 3.34, 3.35 and 5.23. [Section 4](local-log-design.md#4-who-may-replay) of the log design, and the parts of section 5 on loss.
+*Merged*, in two parts.
 
-- **3.36a** *(merged)*: the sections `log` and `loss` of the manifest, the words of the session object, the list `past` in the file `id` of the log, and setting and clearing the mark. 3.37, 4.10 and V2.1 build on it. No server opens a log yet, so no manifest has a mark.
-- **3.36b**: continuing the session, the replay at the start, and the tools. It is built beside 3.37 and merges before it: otherwise a server would confirm changes from a log that no start replays.
+object/{manifest,volume,liveness,node_log}.rs, liveness/left.rs, nfs/cluster.rs. [Section 4](local-log-design.md#4-who-may-replay) of the log design, and the parts of section 5 on loss. No server opens a log before 3.37, so no manifest has a mark.
 
-*What the next items use from 3.36a:*
+- **3.36a**: the sections `log` and `loss` of the manifest, the words of the session object, the list `past` in the file `id` of the log, and setting and clearing the mark.
+- **3.36b**: continuing the session with the lock as proof, the replay at an opening, volumes of the process before that are assigned to another node now, dropping records that nobody can use, and [what an operator does](architecture.md#a-server-without-its-log) if the log is gone.
+
+Two models try every order of the steps. object/liveness/model.rs has the session: it fails if one is continued without the proof, or with only a part of it. object/replay_model.rs has the log, the directories and the marks over several starts, and fails if any one of 27 rules is broken. Both have a larger run that is ignored by default.
+
+*What the next items use:*
 
 | Item | What | It says |
 |---|---|---|
-| 3.37 | `NodeLog::ready()` | The log, once it may confirm. Until then, or for ever, None: serve at `s3`. It is the only way to a log, and only 3.36b gives a server one. So in the wrong order of merging a server runs at `s3` and loses nothing |
+| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server. Call `judge_records(bucket)` after it, also there |
+| 3.37 | `NodeLog::ready()` | The log, once it may confirm. Until then, or for ever, None: serve at `s3`. It can come after a volume was opened: attach the log then, as `attach_log_if_ready` in nfs/cluster.rs does |
 | 3.37 | `ObjectVolume::attach_log(fs, log)` | From now on each change gets a record, and the next commit that has one sets the mark. Also later, under the write lock |
 | 3.37 | `mark_holds()` | Each manifest that may be the newest has our mark. It says nothing about the lease: ask `serving()` too |
 | 3.37 | `unmark(fs)`, `mark_again()` | `unmark` under the write lock: nothing is confirmed from then on, and the first commit that has every change so far clears the mark, also if nothing else has changed |
-| 3.36b, V2.1 | `TakeOver` with `Numbers` and `MarkFate`, `Manifest::take` | How a takeover goes on with the numbers and the mark. `Numbers::Known` and the two `Keep` are not used yet |
+| 3.37, 4.14 | `acquire_volume` | It replays what the log has. `replayed()` of the volume says how many changes |
+| V2.1 | `TakeOver` with `Numbers` and `MarkFate`, `Manifest::take` | How a takeover goes on with the numbers and the mark. Nobody uses `Numbers::Known` yet |
 | 4.10 | `loss()`, `end_loss()` | The loss of the newest manifest, `open` from the takeover manifest on. After `end_loss` one commit closes it. For tests without a log there is `debug_set_mark` |
 
-Without 3.36b a node refuses to take a volume over that has the mark of its own log: it would lose what only it has. Another node takes it and writes `loss`. Tools refuse both.
+What is left for others:
 
-What is left is all 3.36b:
-
-- Session object: it writes the words `lock`, `run`, `beat` and `synced` of its own; the meaning of each is in [section 4](local-log-design.md#4-who-may-replay) of the log design. Today a session only repeats `synced` of the one before it and then says `unclean`. A continued session has `unclean` from its first beat to its end, because the new process does not know what the crashed one had changed; takers then skip numbers also after `stopped`. Test: a file is made at `s3` and looked up, the process is killed before the commit, the next one continues the session, does not open the volume and stops cleanly, another node takes the volume and creates a file: the old handle is STALE. A process continues the session of the one before it only with the proof, and then at once, before it reads the log. Without the proof it waits 15 s, breaks the session and begins a new one, as today: two processes in one session could own the same epoch. A session that says `stopped` or `broken` is never continued (the controller deletes its object later), but its log may be replayed.
-- An opening with replay: manifest, rule, takeover from exactly this generation, replay, then the first commit. The takeover manifest keeps the mark with its old epoch. The first commit sets the new one, and the log confirms nothing before that.
-- A volume that the same session owned under another `run` is taken over like any other, with a grace period, unless it was released. To other nodes such a volume looks owned, because the session lives, although no process has it open. So when it is assigned to another node, or the node drains, this node takes it over first and then hands it off. Until 4.16 it finds such volumes in `vols=` of the session it continues; from then on the node that wants the volume asks the owner named in the manifest. Test: kill, continue the session, move a volume at rest to another node.
-- Records that may not be replayed: until 3.38 keeps them in a file of their own, they are dropped with a line in the log of the server and a metric. They must not hold a segment. Records of a refused replay (rule 6) are not dropped: until 3.38 they hold their segments.
-- `churnfs-fsck` prints the mark and the loss. `--force-takeover` of a volume with the mark of another log says what it loses and needs a second option.
-
-From 3.35, what the engine offers:
-
-- The mark has the change counter of its commit next to `seq`: a replay starts there (`LogPosition`), since the takeover manifest overwrites the counter with a higher one.
-- A start: read the manifest, take the volume over, open it, `begin_replay`, `replay` for each record up to the first gap, `end_replay`, `attach_log`, the first commit, serve. `begin_replay` refuses a volume that was changed since it was opened. Call `set_on_failed` after the replay, since a refused record ends this `Fs`, not the process.
-- A replay reads what it needs block by block from the bucket. Measure the time to open with a cold cache and 10 s of records, and read ahead if it is long.
+- 3.37 has to `unmark` at a clean stop. Otherwise a stop leaves marks in the manifests. That does no harm as long as the object of the session is there, which is an hour; after that the next owner reports a loss that was none.
+- A start needs one segment. So a log that is small, and full, stops to confirm after a few crashes without a commit in between. The volumes are then served at `s3`, and the first commits free it.
+- An opening with 10 s of work in the log (10,000 files written anywhere among 40,000), nothing in the cache and 20 ms for each request took 3.3 s on a Mac that was busy, and 11.7 s before the replay read 8 blocks at a time. The test `time_of_an_opening` prints it. 3.28b measures it with a real store.
 - `seq` and the change values do not show an altered time or name in a record. The checksum of the frame does.
-
-From 3.34: the verdict `New` does not mean that nothing was lost; the table under [3.34](#334-local-log-1-of-5-the-file-m) says what to compare and how to test it. From 3.33: every start of an object volume skips numbers today, also after a clean stop. That stays so in both parts; V2.1 ends it for a released volume.
-
-The list of volumes in the session stays until 4.16. Tests: C of the log design. The model of sessions must fail if the proof is replaced by "the lock is free" without the boot ID.
+- The list of volumes in the session stays until 4.16.
 
 ### 3.37 Local log (4 of 5): replies from the log, `local` is the default (M)
 
 From here on a small file costs syncs of the local disk instead of requests to the bucket.
 
-server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36a; merges after 3.36b, and its tests that start again on the same disk need that part. After 5.16, which makes the image and the example.
+server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36. After 5.16, which makes the image and the example.
 
 - `--durability local|s3` for the process, `local` by default; per volume with 5.20 and V2.9. `--log-dir` (`none` for no log), `--log-size`, `--log-dir-may-vanish`. Without a directory that lasts the server runs at `s3` and says so.
 - A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
@@ -479,7 +471,7 @@ server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/arch
 - The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
 - A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
 - The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
-- **Update every node to a build with 3.36a before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
+- **Update every node to a build with 3.36 before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. So does a controller of an older build, which deletes the object of a crashed node after an hour. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
 - Server image: it starts the server with `--log-dir none`, so at `s3`, unless it is given a directory (decision 24). The example passes `--log-dir` with its named volume. Test both. Two servers must not share a directory: the second finds the lock held and refuses to start.
 - Metrics: age and bytes of what is not in the bucket, time of a sync, changes per sync, replies confirmed by log and by bucket, and why the log was not used.
 - The README says in its first section on durability what a takeover loses, in the words of the log design. The slide of the handoff says for a crash: all kept at `s3`, the last seconds lost at `local`.
@@ -488,7 +480,7 @@ Tests: D of the log design; p75 and the e2e ledger at both levels. All present t
 
 ### 3.38 Local log (5 of 5): many volumes (M)
 
-object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB). `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
+object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB); today `judge_records` in object/liveness/left.rs drops them. Those of a volume without a name go into such a file at once: today they hold their segments for 7 days. `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
 
 Tests: 1,000 volumes of which one never uploads; a restart while records are being moved; a takeover by another node, return of the old one, and its records are listed and not applied; the size of the log stays within its limit for an hour of simulated time.
 
@@ -675,7 +667,7 @@ From 4.5: an owner can have opens in several volumes, and its last step may be i
 
 Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
 
-*Local log*: a half-applied change reopens the volume from the newest manifest and this node's own log, by the rule of 3.36. The half-applied change has no record, since a record is made only at its end, so nothing confirmed is lost. Everything confirmed before it must be on the disk first: write the buffer of the volume, then drop the `Fs`. If the replay differs (rule 6), this volume stays closed and the others go on.
+*Local log*: a half-applied change reopens the volume from the newest manifest and this node's own log, by the rule of 3.36. Records of this run have to be read for that, which `LocalLog::read` refuses today (`WrittenHere`). The half-applied change has no record, since a record is made only at its end, so nothing confirmed is lost. Everything confirmed before it must be on the disk first: write the buffer of the volume, then drop the `Fs`. If the replay differs (rule 6), this volume stays closed and the others go on.
 
 ### 4.15 Process-wide budgets for cache, dirty data, uploads and background work (M)
 
@@ -708,6 +700,8 @@ A request with a filehandle of a free volume is different: it comes from a clien
 Home nodes (decision 18): a host that uses thousands of volumes must not end up with a connection to every node. Each node ranks the nodes of `cluster/members` for a host by a hash of the host and the node ID (rendezvous hashing), and the first three (an option) are its home nodes. So all nodes get the same answer, nothing is stored per host, and a new or lost node changes the set of few hosts. The host is the source address of its connection, or the group that an address range belongs to: for hosts that share many volumes, and for hosts behind one NAT address. Groups are lines in the control log (`cluster/ctl`), written by an admin command; a node that does not know such a line must keep it. The exception is a line that begins with `!`: a node that does not know it serves nothing and says why, so that later rules cannot be passed by on an old node (K3). Today `Control::decode` refuses every line that it does not know. Of the home nodes, those with at most 10% plus 100 open volumes more than the emptiest one are candidates, by the numbers in `cluster/members`, and a hash of the volume's uuid picks one of them. So a burst does not all go to one node while the table is up to 30 s old. Draining nodes are left out. A node is full at --max-volumes, or when unsaved data has been above 80% of its limit for a minute; a full cache does not count, since a cache is always full in the end. The node publishes this in its session. Only when all three are full does the next one in the ranking follow. Never refer to the least loaded node of the whole cluster: that spreads the volumes of each host over all nodes.
 
 A volume with a live owner stays where it is, and the client is referred there, also if that is not a home node. 4.22 brings such volumes back.
+
+A node that comes back after a crash finds the volumes that it had in `vols=`, and gives those away that are assigned to others (`NodeLease::left`, thread `hand-off` in nfs/cluster.rs). Without that list the node that wants a volume has to ask the owner named in the manifest. Each takeover also writes its volume there before the manifest (`intend`): one beat more, shared by all that wait.
 
 Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
 
@@ -814,7 +808,7 @@ nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one proc
 
 The next owner need not wait or look at a session.
 
-object/{manifest,volume,liveness}.rs. Also the start of the grace period in nfs/cluster.rs. After 3.11, and after 3.36a, since the release clears the mark; the test with the old node needs 3.36b. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
+object/{manifest,volume,liveness}.rs. Also the start of the grace period in nfs/cluster.rs. After 3.11, and after 3.36a, since the release clears the mark; the test with the old node needs 3.36b, which is merged. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
 
 A released manifest may name a successor (4.22). That is only a hint: any node may take the volume at once, so that nothing is stuck if the named node dies. A released volume had no open and no lock, and its grace period was over. So the next owner runs no grace period, nor does the first owner of a volume that is still in its first epoch, as mkfs or the creation of a branch wrote it, and whose manifest names no session (V4.11 writes one that does). Today each would get one, and the first OPEN after every idle close would wait for it. `Free::NoSession` alone is not enough: it also comes up when a tool wrote the newest manifest after a planned move that nobody took, or after the older manifests were trimmed. Then a grace period is needed. `owner_of` must stop at a released manifest as it does at one with a successor; otherwise a tool's manifest on top of it makes the next owner wait for a node that is alive. Test it. After `stopped` one is needed until 7.1. Test: an OPEN that creates a file right after the open of a released volume.
 
@@ -1106,7 +1100,7 @@ An operator cannot act on a segment number.
 
 docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marked untested.
 
-*Local log*: the runbook says in plain words what a takeover loses at `local`, how to see that it may have (`loss` in the admin port), what to do then (restart the programs, or go back to a checkpoint), when to choose `s3`, that the disk of the log should have protection against power loss, that a node is best started again on its disk within 15 s, how to read a tail that was kept, that a log of a machine set back to an earlier state loses changes, that a build is replaced and `--log-dir` is changed only after a clean stop, and that a copy of a running machine must never run.
+*Local log*: the runbook says in plain words what a takeover loses at `local`, how to see that it may have (`loss` in the admin port), what to do then (restart the programs, or go back to a checkpoint), when to choose `s3`, that the disk of the log should have protection against power loss, that a node is best started again on its disk within 15 s, how to read a tail that was kept, that a log of a machine set back to an earlier state loses changes, the three ways out if the log is gone ([architecture.md](architecture.md#a-server-without-its-log)), that a build is replaced and `--log-dir` is changed only after a clean stop, and after a crash only after one more start and stop, and that a copy of a running machine must never run.
 
 ### 5.19 Format freeze, upgrade rule and stored test volumes (S)
 

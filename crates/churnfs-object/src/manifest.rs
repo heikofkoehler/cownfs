@@ -254,13 +254,18 @@ impl MarkFate {
     /// For those who must not lose anything by themselves: an error for any
     /// mark.
     pub(crate) fn none_of(head: &Manifest) -> io::Result<MarkFate> {
+        let way = "let the server of another node take the volume and lose them";
+        MarkFate::refuse(head, way)
+    }
+
+    /// The same. `way` is what else an operator can do.
+    pub(crate) fn refuse(head: &Manifest, way: &str) -> io::Result<MarkFate> {
         let Some(mark) = &head.log else {
             return Ok(MarkFate::NoMark);
         };
         Err(invalid(format!(
             "volume {}: the log of node {} may hold changes up to now that are not in the bucket \
-             (kept in the bucket: up to {}). Start the server on {1}, or let the server of another \
-             node take the volume and lose them",
+             (kept in the bucket: up to {}). Start the server on {1}, or {way}",
             head.volume_id,
             head.owner,
             utc(mark.time)
@@ -274,7 +279,7 @@ pub(crate) fn invalid(what: String) -> io::Error {
 }
 
 /// `secs` since 1970, for people.
-pub(crate) fn utc(secs: u64) -> String {
+pub fn utc(secs: u64) -> String {
     let (days, secs) = (secs / 86_400, secs % 86_400);
     // Days in years that begin in March, so that the leap day is the last one
     // (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms").
@@ -524,6 +529,34 @@ impl Manifest {
                 utc(loss.kept)
             )
         })
+    }
+
+    /// For an operator: what a log may still have of this volume, and what was lost.
+    pub fn about_the_log(&self) -> Vec<String> {
+        let log = self.log.as_ref().map(|mark| {
+            format!(
+                "log: the log {} of node {} may hold changes after seq {} of epoch {} (commit of \
+                 {})",
+                crate::liveness::hex_id(&mark.log),
+                self.owner,
+                mark.seq,
+                mark.epoch,
+                utc(mark.time)
+            )
+        });
+        let loss = self.loss.as_ref().map(|loss| {
+            let grace = match loss.open {
+                true => "no grace period has ended since",
+                false => "a grace period has ended since",
+            };
+            format!(
+                "loss: taken over at {}; changes confirmed by {} after {} may be lost; {grace}",
+                utc(loss.at),
+                loss.node,
+                utc(loss.kept)
+            )
+        });
+        log.into_iter().chain(loss).collect()
     }
 
     /// Check the invariants a single manifest must hold.

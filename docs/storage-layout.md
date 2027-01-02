@@ -336,7 +336,7 @@ a restart of the same node. So two owners never write the same key.
 |---|---|---|---|---|
 | `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
 | `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
-| `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
+| `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended, but 30 days after it if the session has the word `synced`, is the one that the claim of its node names, and did not stop cleanly: a node that comes back needs the word to judge its log. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
 | `check/<secs>-<random>` | text: the random number and the number of the step. The name has the Unix time of the start and a random number, both 16 digits, hexadecimal. For the [check of the store](architecture.md#the-check-of-the-store) | each process that is going to write, when it starts | three times within the check | by that process at once. One left by a crash: by the next process that starts more than a day later |
@@ -380,8 +380,9 @@ once it is `stopped` or `broken`. `vols` is only for the controller, which place
 volumes by it. `by` is there if the session is broken, and says who did it.
 
 The other words are about the [local log](#the-local-log) of the node. Each is left out
-if there is nothing to say. No server begins with them yet (3.36b): it only repeats
-`synced` of the session before it, with `unclean`. Whoever breaks a session keeps all but
+if there is nothing to say. Every server writes `run` and `beat`. Only one with a log writes
+`lock` and a `synced` of its own, and no server has one before
+[3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Whoever breaks a session keeps all but
 `beat`. What they are for is in
 [local-log-design.md](local-log-design.md#4-who-may-replay).
 
@@ -460,8 +461,8 @@ number (2), a length (4) and its content.
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 
-No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
-and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
+No server sets a mark (section 19) yet: that comes with
+[3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
 written only when a volume with a mark is taken over, so no volume has one either.
 
 Two bits in the number say what a build does with a section it does not know:
@@ -578,8 +579,7 @@ each level of its tree.
 
 ## The local log
 
-Files in a directory of the node, not in the bucket. No server writes them yet (3.36
-and 3.37). How the log works is in
+Files in a directory of the node, not in the bucket. No server writes them yet (3.37). How the log works is in
 [local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
 little-endian.
 
@@ -711,7 +711,6 @@ stored. These steps change what this document describes:
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log |
 | [V3.4](plan-items.md#v34-create-list-and-delete-snapshots-through-the-cluster-f-m) | A snapshot records who made it, a hash of the call, an expiry and the number of its forks |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |

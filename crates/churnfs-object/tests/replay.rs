@@ -11,13 +11,13 @@ use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, Op, Record, ROOT_INO};
 use churnfs_object::liveness::{
-    acquire_volume, acquire_volume_unless, break_session, force_volume, read_session, Begun, Free,
-    Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
+    acquire_volume, acquire_volume_unless, break_session, force_volume, read_session, AcceptLoss,
+    Begun, Free, Given, LivenessPolicy, NodeLease, SessionState, Started, Want,
 };
 use churnfs_object::local_log::sim::{Rng, SimDisk};
 use churnfs_object::local_log::{LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId};
@@ -74,9 +74,13 @@ fn other_dir(disk: &SimDisk) -> Result<LogDir, String> {
 }
 
 fn dir_on(disk: &SimDisk) -> Result<LogDir, String> {
+    dir_that_may_vanish(disk, false)
+}
+
+fn dir_that_may_vanish(disk: &SimDisk, may_vanish: bool) -> Result<LogDir, String> {
     let options = LogOptions {
         size: 64 << 20,
-        may_vanish: true,
+        may_vanish,
     };
     LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string())
 }
@@ -106,10 +110,10 @@ struct Proc {
 }
 
 /// Threads of a killed process are gone at once. Here they have to be waited for, or
-/// two processes would use one disk.
+/// two processes would use one disk. The beats end first: one without the volumes would
+/// tell the next process that there are none.
 impl Drop for Proc {
     fn drop(&mut self) {
-        self.open.clear();
         let it = self.it.take().unwrap();
         if std::thread::panicking() {
             return;
@@ -120,8 +124,10 @@ impl Drop for Proc {
         let log = it.log.current().map(|log| Arc::downgrade(&log));
         let lease = Arc::downgrade(&it.lease);
         drop(it);
-        until("end of the process", || {
-            lease.strong_count() == 0 && log.as_ref().is_none_or(|l| l.strong_count() == 0)
+        until("end of the beats", || lease.strong_count() == 0);
+        self.open.clear();
+        until("end of the log", || {
+            log.as_ref().is_none_or(|l| l.strong_count() == 0)
         });
     }
 }
@@ -137,8 +143,18 @@ impl Proc {
         dir: Result<LogDir, String>,
         policy: LivenessPolicy,
     ) -> Proc {
-        let notify = Arc::new(Silent);
-        let it = NodeLease::start_with_log(store.clone(), "r", node, policy, dir, notify);
+        Proc::accepting(store, node, dir, policy, AcceptLoss::default())
+    }
+
+    fn accepting(
+        store: &Arc<dyn Bucket>,
+        node: &str,
+        dir: Result<LogDir, String>,
+        policy: LivenessPolicy,
+        accept: AcceptLoss,
+    ) -> Proc {
+        let (notify, s) = (Arc::new(Silent), store.clone());
+        let it = NodeLease::start_with_log(s, "r", node, policy, dir, notify, None, accept);
         Proc {
             store: store.clone(),
             it: Some(it.unwrap()),
@@ -235,6 +251,18 @@ fn break_it(store: &Arc<dyn Bucket>, lease: &NodeLease) {
     let (object, version) = read_session(&**store, "r", node, session).unwrap().unwrap();
     let watched = (object.as_ref(), &version);
     break_session(&**store, "r", node, session, watched, ("x", 1)).unwrap();
+}
+
+/// As `--accept-log-loss`, for these volumes or for all.
+fn accept(volumes: &[&str]) -> AcceptLoss {
+    AcceptLoss {
+        all: volumes.is_empty(),
+        volumes: volumes.iter().map(|v| v.to_string()).collect(),
+    }
+}
+
+fn hex(uuid: &VolumeId) -> String {
+    uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What of `ledger` is not in `fs`.
@@ -357,14 +385,15 @@ fn a_second_crash_before_the_first_commit() {
     assert!(p.log().old_records_of(&uuid).is_empty());
 }
 
-/// A store in which no key may be created twice with different bytes. The first read
-/// of data after a takeover can be made to fail, a number of times.
+/// A store in which no key may be created twice with different bytes. After each of
+/// the next `failures` takeovers it has no data to read, until the next try, which looks
+/// at the manifests first.
 #[derive(Default)]
 struct Strict {
     inner: MemObjectStore,
     tried: Mutex<BTreeMap<String, Vec<u8>>>,
     failures: Mutex<u32>,
-    taken: Mutex<bool>,
+    away: Mutex<bool>,
 }
 
 impl Strict {
@@ -372,17 +401,18 @@ impl Strict {
         let data = ["/seg/", "/pack/", "/cpack/"]
             .iter()
             .any(|d| key.contains(d));
-        let mut failures = self.failures.lock().unwrap();
-        if data && *failures > 0 && std::mem::take(&mut *self.taken.lock().unwrap()) {
-            *failures -= 1;
-            return Err(std::io::Error::other("the store is away"));
+        match data && *self.away.lock().unwrap() {
+            true => Err(std::io::Error::other("the store is away")),
+            false => Ok(()),
         }
-        Ok(())
     }
 }
 
 impl Bucket for Strict {
     fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if key.contains("/manifest/") {
+            *self.away.lock().unwrap() = false;
+        }
         self.read(key)?;
         self.inner.get(key)
     }
@@ -399,7 +429,9 @@ impl Bucket for Strict {
         }
         let made = self.inner.put_create_etag(key, data)?;
         if key.contains("/manifest/") {
-            *self.taken.lock().unwrap() = true;
+            let mut left = self.failures.lock().unwrap();
+            *self.away.lock().unwrap() = *left > 0;
+            *left = left.saturating_sub(1);
         }
         Ok(made)
     }
@@ -482,7 +514,6 @@ fn the_bucket_fails_in_the_replay() {
 
     let before = newest(&store, "v");
     *strict.failures.lock().unwrap() = 5;
-    *strict.taken.lock().unwrap() = false;
     let mut p = Proc::start(&store, "n", &disk);
     p.serve("v");
     assert_eq!(*strict.failures.lock().unwrap(), 0);
@@ -579,6 +610,59 @@ fn a_record_that_does_not_fit() {
     }
 }
 
+/// The operator gives up a record that nobody can replay: what comes before it is
+/// there, and the loss is said. Also if the volume is then given to another node.
+#[test]
+fn a_record_that_is_given_up() {
+    for (by_uuid, given) in [(false, false), (true, false), (false, true)] {
+        let (store, disk) = (mem(), SimDisk::new(1));
+        let uuid = volume(&store, "v");
+        volume(&store, "w");
+        let (mut v, mut w) = (Ledger::new(), Ledger::new());
+        let mut p = Proc::start(&store, "n", &disk);
+        p.serve_marked("v", &mut v);
+        p.serve_marked("w", &mut w);
+        p.confirm("v", "f", &mut v);
+        append_raw(&p, "v", b"nobody can read this");
+        drop(p);
+        let before = newest(&store, "v").epoch;
+
+        let name = match by_uuid {
+            true => hex(&uuid),
+            false => "v".into(),
+        };
+        // Of another volume it says nothing.
+        let other = accept(&["w"]);
+        let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), other);
+        let said = refused(p.try_open("v"));
+        assert!(said.contains("start with --accept-log-loss=v"), "{said}");
+        drop(p);
+        let it = accept(&[&name]);
+        let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), it);
+        if given {
+            let done = p.lease().give_left(&store, "v", Some("m"), &|| true);
+            assert_eq!(done.unwrap(), Given::Away);
+        } else {
+            p.try_open("v").unwrap();
+            assert!(p.lacks("v", &v).is_empty());
+            // One epoch for the try in each start, and one for the loss.
+            assert_eq!(p.sink("v").last_manifest().epoch, before + 3);
+            p.commit("v");
+        }
+        let m = newest(&store, "v");
+        assert!(
+            m.log.is_none() && m.loss.as_ref().is_some_and(|l| l.open),
+            "{m:?}"
+        );
+        assert!(p.log().old_records_of(&uuid).is_empty());
+        assert_eq!(p.lease().losses(), 1);
+        let (fs, _) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+        assert!(lacks(&fs, &v).is_empty());
+        p.serve("w");
+        assert_eq!(p.sink("w").loss(), None);
+    }
+}
+
 /// Damage the newest segment that has records, from the place where the log was at
 /// `from` on.
 fn damage(disk: &SimDisk, from: churnfs_object::local_log::Place) {
@@ -644,20 +728,30 @@ fn an_own_log_that_is_away_is_waited_for() {
     let mut p = Proc::with(&store, "n", dir_on(&disk), quick());
     p.serve_marked("v", &mut v);
     p.serve_marked("w", &mut w);
+    let old = disk.copy();
     p.confirm("v", "f", &mut v);
     p.confirm("w", "f", &mut w);
+    p.lease().round();
     drop(p);
     let before = (newest(&store, "v"), newest(&store, "w"));
     let empty = SimDisk::new(2);
+    // It is found to be old, and has no space for the new ID that it needs.
+    let full = SimDisk::new(3);
+    full.put_back(&old);
+    full.set_full(true);
     for (file, dir) in [
         ("f", other_dir(&empty)),
         ("g", Err("no such disk".to_string())),
+        ("h", other_dir(&full)),
     ] {
         let why = dir.as_ref().err().cloned();
         let mut p = Proc::with(&store, "n", dir, quick());
         assert_eq!(p.it().how, Begun::AfterWait);
         let said = refused(p.try_open("v"));
-        let why = why.unwrap_or("it is not the log that this node used last".into());
+        let why = why.unwrap_or_else(|| match file {
+            "f" => "it is not the log that this node used last".into(),
+            _ => "No space left on device".into(),
+        });
         let time = "this node confirmed changes after 2";
         assert!(said.contains(time) && said.contains(&why), "{said}");
         assert_eq!(refused(p.try_open("v")), said);
@@ -1084,6 +1178,141 @@ fn records_of_a_volume_that_nobody_knows() {
     assert!(log.held().is_empty());
 }
 
+/// The same volume, and the operator gives it up by its UUID. A name is none, and the
+/// form for all volumes does not do it.
+#[test]
+fn records_without_a_name_go_by_uuid() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    let uuid = volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    p.confirm("v", "f", &mut ledger);
+    drop(p);
+    for key in store.list_after("r/vol/v", None).unwrap() {
+        store.delete(&key).unwrap();
+    }
+    let ns = NamespaceLog::new(store.clone(), "r").unwrap();
+    let dashes = format!("{}-{}", &hex(&uuid)[..8], &hex(&uuid)[8..].to_uppercase());
+    for (volumes, left) in [(&[][..], 1), (&["v"], 1), (&[dashes.as_str()], 0)] {
+        let it = accept(volumes);
+        let p = Proc::accepting(&store, "n", dir_on(&disk), steady(), it);
+        let log = p.log();
+        // Without the list of all volumes nobody can say that it has no name.
+        assert_eq!(p.lease().judge_records_now(), 1);
+        p.lease().set_names(ns.table().unwrap());
+        assert_eq!(p.lease().judge_records_now(), left, "{volumes:?}");
+        assert_eq!(log.held().is_empty(), left == 0);
+    }
+}
+
+/// The log of this node is gone for good, and the operator says so, for all volumes
+/// or for one. Only the first makes the node use the directory that is there.
+#[test]
+fn a_log_that_is_given_up() {
+    for (one, may_vanish) in [(false, false), (true, false), (false, true)] {
+        let (store, disk) = (mem(), SimDisk::new(1));
+        volume(&store, "v");
+        volume(&store, "w");
+        let (mut v, mut w) = (Ledger::new(), Ledger::new());
+        let mut p = Proc::start(&store, "n", &disk);
+        p.serve_marked("v", &mut v);
+        p.serve_marked("w", &mut w);
+        p.confirm("v", "f", &mut v);
+        p.lease().round();
+        break_it(&store, p.lease());
+        drop(p);
+
+        let new = SimDisk::new(2);
+        let it = match (one, may_vanish) {
+            (_, true) => AcceptLoss::default(),
+            (true, _) => accept(&["v"]),
+            _ => accept(&[]),
+        };
+        // A directory that cannot be locked may come back.
+        if may_vanish {
+            let none = Err("no such disk".to_string());
+            let mut p = Proc::accepting(&store, "n", none, steady(), it.clone());
+            assert!(refused(p.try_open("v")).contains("no such disk"));
+            break_it(&store, p.lease());
+        }
+        let dir = dir_that_may_vanish(&new, may_vanish);
+        let mut p = Proc::accepting(&store, "n", dir, steady(), it);
+        p.try_open("v").unwrap();
+        assert_eq!(p.lacks("v", &v), ["f"]);
+        assert!(p.sink("v").loss().unwrap().open);
+        assert_eq!(p.lease().losses(), 1);
+        if one {
+            assert!(refused(p.try_open("w")).contains("it is not the log that this node used"));
+            assert!(p.it().log.why_not().is_some());
+            continue;
+        }
+        p.attach("v");
+        v.remove("f");
+        p.create("v", "g", b"g");
+        p.commit("v");
+        v.insert("g".into(), b"g".to_vec());
+        p.confirm("v", "h", &mut v);
+        p.lease().round();
+        drop(p);
+        // For one start. The new directory is the log of this node now.
+        let mut p = Proc::start(&store, "n", &new);
+        assert_eq!(p.it().how, Begun::Continued);
+        p.serve("v");
+        assert!(p.lacks("v", &v).is_empty());
+        assert_eq!(p.lease().losses(), 0);
+        // What was not opened in that start needs the word once more.
+        let said = refused(p.try_open("w"));
+        assert!(said.contains("the log here is another one"), "{said}");
+    }
+}
+
+/// Nothing is given up that is there, whatever the operator says.
+#[test]
+fn a_log_that_is_there_is_used() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    p.confirm("v", "f", &mut ledger);
+    p.lease().round();
+    drop(p);
+    let it = accept(&[]);
+    let mut p = Proc::accepting(&store, "n", dir_on(&disk), steady(), it);
+    p.serve("v");
+    assert!(p.lacks("v", &ledger).is_empty());
+    assert_eq!((p.lease().losses(), p.sink("v").loss()), (0, None));
+}
+
+/// After a clean stop the disk may be a new one. The process is killed before it has
+/// named that in a beat, and the next one uses it all the same.
+#[test]
+fn a_new_disk_after_a_clean_stop() {
+    let (store, disk) = (mem(), SimDisk::new(1));
+    volume(&store, "v");
+    let mut ledger = Ledger::new();
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve_marked("v", &mut ledger);
+    let (fs, sink) = &p.open["v"];
+    sink.unmark(fs);
+    p.commit("v");
+    p.open.clear();
+    p.lease().stop_clean().unwrap();
+    let object = session_of(&store, "r", p.lease());
+    assert!(object.state == SessionState::Stopped && !object.unclean);
+    drop(p);
+    let new = SimDisk::new(2);
+    for _ in 0..2 {
+        // It is killed as soon as the log is read.
+        drop(Proc::with(&store, "n", dir_on(&new), quick()));
+    }
+    let mut p = Proc::with(&store, "n", dir_on(&new), quick());
+    p.serve("v");
+    assert!(p.lacks("v", &ledger).is_empty());
+    assert_eq!(p.sink("v").loss(), None);
+}
+
 /// An operator takes a volume by force, on the node that has its log: nothing is
 /// lost, and nobody has to agree to a loss.
 #[test]
@@ -1100,6 +1329,135 @@ fn force_on_the_node_with_the_log() {
     assert_eq!((sink.replayed(), sink.loss()), (2, None));
     assert!(lacks(&fs, &ledger).is_empty());
     fs.commit().unwrap();
+}
+
+/// Once it is told to, a read of data waits for a second one, for a while: some come
+/// alone in every opening.
+#[derive(Default)]
+struct InPairs {
+    inner: MemObjectStore,
+    wait: AtomicBool,
+    reading: Mutex<u32>,
+    came: Condvar,
+    together: AtomicBool,
+}
+
+impl InPairs {
+    fn read<T>(&self, key: &str, read: impl FnOnce() -> T) -> T {
+        if !key.contains("/seg/") || !self.wait.load(Ordering::SeqCst) {
+            return read();
+        }
+        let mut reading = self.reading.lock().unwrap();
+        *reading += 1;
+        if *reading > 1 {
+            self.together.store(true, Ordering::SeqCst);
+            self.came.notify_all();
+        }
+        let alone = |_: &mut u32| !self.together.load(Ordering::SeqCst);
+        let most = Duration::from_secs(1);
+        let (mut reading, _) = self.came.wait_timeout_while(reading, most, alone).unwrap();
+        *reading -= 1;
+        drop(reading);
+        read()
+    }
+}
+
+impl Bucket for InPairs {
+    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.read(key, || self.inner.get(key))
+    }
+    fn get_range(&self, key: &str, at: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.read(key, || self.inner.get_range(key, at, len))
+    }
+    churnfs_object::pass_on!(
+        inner: put_create_etag list_after head list_meta get_if_changed put_etag put_if_match
+        delete
+    );
+}
+
+/// The replay does not wait for one read after the other.
+#[test]
+fn a_replay_reads_side_by_side() {
+    let pairs = Arc::new(InPairs::default());
+    let (store, disk): (Arc<dyn Bucket>, _) = (pairs.clone(), SimDisk::new(1));
+    volume(&store, "v");
+    let mut p = Proc::start(&store, "n", &disk);
+    p.serve("v");
+    for i in 0..6 {
+        p.create("v", &format!("old{i}"), &vec![i; 9000]);
+        p.commit("v"); // each in a segment of its own
+    }
+    let fs = &mut p.open.get_mut("v").unwrap().0;
+    for i in 0..6 {
+        let name = format!("old{i}");
+        let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap();
+        fs.write(ino, 100, b"new").unwrap();
+    }
+    assert!(p.is_confirmed("v"));
+    drop(p);
+
+    let mut p = Proc::start(&store, "n", &disk);
+    p.log();
+    pairs.wait.store(true, Ordering::SeqCst);
+    p.try_open("v").unwrap();
+    assert_eq!(p.sink("v").replayed(), 6);
+    assert!(pairs.together.load(Ordering::SeqCst));
+}
+
+/// How long an opening takes with 10 s of work in the log, nothing in the cache and
+/// 20 ms for each request. Only printed: it measures the machine.
+#[test]
+#[ignore = "a measurement"]
+fn time_of_an_opening() {
+    for (what, size) in [("whole blocks", 4096), ("parts of blocks", 100)] {
+        let faults = Arc::new(FaultBucket::new(mem()));
+        let (store, disk): (Arc<dyn Bucket>, _) = (faults.clone(), SimDisk::new(1));
+        volume(&store, "v");
+        let mut p = Proc::start(&store, "n", &disk);
+        p.serve("v");
+        let (fs, _) = p.open.get_mut("v").unwrap();
+        let mut files = Vec::new();
+        for d in 0..400 {
+            let dir = format!("d{d}");
+            let dir = fs.mkdir(ROOT_INO, dir.as_bytes(), 0o755, 1, 2).unwrap();
+            for f in 0..100 {
+                let name = format!("f{f}");
+                let ino = fs.create(dir, name.as_bytes(), 0o644, 1, 2).unwrap();
+                fs.write(ino, 0, &[7; 4096]).unwrap();
+                files.push((dir, ino));
+            }
+            fs.commit().unwrap();
+        }
+        // 1,000 files each second, anywhere: one in four is new.
+        let mut rng = Rng::new(1);
+        for n in 0..10_000 {
+            let (dir, ino) = files[rng.below(files.len() as u64) as usize];
+            let ino = match n % 4 {
+                0 => {
+                    let name = format!("new{n}");
+                    fs.create(dir, name.as_bytes(), 0o644, 1, 2).unwrap()
+                }
+                _ => ino,
+            };
+            fs.write(ino, 0, &vec![n as u8; size]).unwrap();
+        }
+        assert!(p.is_confirmed("v"));
+        drop(p);
+        let mut p = Proc::start(&store, "n", &disk);
+        p.log();
+        for op in [BucketOp::Get, BucketOp::GetRange, BucketOp::PutCreate] {
+            faults.set_delay(op, Duration::from_millis(20));
+        }
+        let gets = |f: &FaultBucket| f.calls(BucketOp::Get) + f.calls(BucketOp::GetRange);
+        let (before, start) = (gets(&faults), Instant::now());
+        p.try_open("v").unwrap();
+        println!(
+            "{what}: {} changes in {:?}, with {} reads from the store",
+            p.sink("v").replayed(),
+            start.elapsed(),
+            gets(&faults) - before
+        );
+    }
 }
 
 /// No volume of a node that comes back may cost more than a few requests.
@@ -1166,7 +1524,7 @@ fn process_in(dir: &Path) -> Proc {
     let store: Arc<dyn Bucket> = Arc::new(DirBucket::new(&dir.join("bucket")));
     let options = LogOptions {
         size: 256 << 20,
-        may_vanish: true,
+        may_vanish: false,
     };
     let log = LogDir::lock(&dir.join("log"), &options).map_err(|e| e.to_string());
     Proc::with(&store, "n", log, steady())

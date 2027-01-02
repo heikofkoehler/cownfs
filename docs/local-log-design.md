@@ -4,7 +4,8 @@ Date: 2027-01-01. Status: the owner decided the promise on the same day
 ([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
 **Built, but not used by the server yet:** the file (3.34: section 3 without the `tail-…`
-files), and records and replay in the engine (3.35: section 2).
+files), records and replay in the engine (3.35: section 2), and the mark, the restart and the
+takeover (3.36: sections 4 and 5 without the locks).
 Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
 [plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
 day. Figures marked *est.* are estimates.
@@ -25,10 +26,17 @@ confirmed. Unsynced writes are never promised, as with any NFS server.
 | The process crashes, or the machine loses power, and it is back on its disk before another node has opened the volume | Nothing is lost | Nothing is lost |
 | Another node takes the volume over after a crash | **The last moments are lost**: usually a second or two of work, never more than 10 seconds of it | Nothing is lost |
 | The node is paused or cut off, and another one takes over | The same loss | Nothing is lost |
-| The disk of the server is lost, or the log on it is damaged or an old copy | As for a takeover | Nothing is lost |
+| The disk of the server is lost, and another node takes the volume over | The same loss | Nothing is lost |
+| The server starts again without the log that it had: the disk is gone, not mounted or read-only | The volumes that changed last stay closed until the disk is back, another node takes them, or the operator starts the server with `--accept-log-loss`. In the last two cases the same loss | Nothing is lost |
+| The log is damaged or an old copy | What it has is used. What it lacks is lost, and the server says so | Nothing is lost |
 | Clean stop (if the bucket takes the last changes within 30 s), planned move, idle close | Nothing is lost | Nothing is lost |
 | The bucket does not answer | Clients wait after about 10 s (section 5) | Clients wait |
 | The bucket is lost | The volume is lost. The log holds only the last moments | The volume is lost |
+
+A server never gives up its own changes by itself, since it cannot tell a lost disk from one
+that is not mounted yet. It does not use a new directory in its place either, and serves at
+`s3` until then. So a server whose disk is really gone needs the option once. What the option
+covers is in [architecture.md](architecture.md#a-server-without-its-log).
 
 In a cluster other nodes may take over after 15 s. A process is back sooner, a machine that
 reboots usually is not. So count a reboot without a clean stop as a takeover.
@@ -178,7 +186,8 @@ leave a log whose newest frame calls for a segment that is already overwritten. 
 commit a note "volume, epoch, up to `seq`" goes along with the next frame, without a sync
 of its own. It covers that epoch up to `seq` and all earlier epochs. A takeover manifest
 gets no note, because the replay is not in it. A volume commits about once a second, so
-segments are free after seconds.
+segments are free after seconds. The segment that the last stored beat names (section 4) is
+not used again before a later beat is stored.
 
 **A slow volume does not pin the log.** If the records of one volume are what keeps the
 oldest segment and the log is half full, they are copied into a file of its own, `tail-…`.
@@ -208,8 +217,9 @@ each volume reads only its own. Volumes without such records cost nothing.
 - *Damage:* any other invalid frame, a missing segment, one with another length, a part that
   cannot be read, or a file `id` that is missing or damaged. Behind an invalid frame every
   4 KiB are searched for a valid one. The chain of ends finds the rest.
-- *Old copy:* the log ends before the place up to which it was synced at the last beat of
-  the session (section 4). The machine was set back, or the disk lost synced data. If that
+- *Old copy:* the log does not have the frame that the last beat of the session names
+  (section 4), at that place and with that checksum. The machine was set back, the disk lost
+  synced data, or this is a copy of the directory that went another way. If that
   beat is gone or names another log, this is assumed, unless the log is empty or was closed
   cleanly.
 - *New:* it is empty or was closed cleanly, and that beat is gone or names another log. It
@@ -266,7 +276,9 @@ Linux was measured.
 **No disk that lasts.** The default directory is `/var/lib/churnfs/<node id>`. The server
 refuses a directory for the log on tmpfs, on a network filesystem (`flock` and sync are not
 reliable there) and on the overlay of a container (gone with the container), unless
-`--log-dir-may-vanish` is given. Without a usable directory it starts all the same, and
+`--log-dir-may-vanish` is given. Whoever gives it has agreed that a start finds another
+directory: it then counts as `--accept-log-loss` for all volumes, unless the directory cannot be
+locked or read. Without a usable directory it starts all the same, and
 serves every volume as `s3`. It says so at the start, in a metric and on the admin port.
 
 The check cannot see every directory that vanishes: an anonymous volume of Docker and an
@@ -293,8 +305,15 @@ a restart of the container; a deleted pod counts as a lost disk.
 
 **The one rule for replay:** a record is replayed if the newest manifest has the mark with
 the ID of this log and the epoch of this record, and its `seq` is the next one. Every other
-record is not. The only exception is the run that found its log damaged or old: it replays
-by the old ID.
+record is not. The only exception: as long as the file `id` keeps earlier IDs, records are
+replayed by these too. Each volume with the mark of an earlier ID gets a section `loss`,
+whatever is found.
+
+Records are dropped for a whole volume at once, and only if the mark of its newest manifest
+names no ID that this log has or had. After a second crash the log can have records of two
+epochs, and the newer ones say nothing about the older ones. If the volume is open here, its
+records from before the takeover are dropped once a commit has the replay, or at once if the
+takeover manifest has no mark.
 
 - *Another owner:* its takeover manifest has no mark, or its own. The old log never fits
   again, also if the volume comes back later: the mark then has a newer epoch.
@@ -339,17 +358,17 @@ proof, and the process waits.
 take the volumes meanwhile. That makes no request per volume. A process that finds another
 `run` in its session has lost it.
 
-Without the proof it waits 15 s, breaks the session and begins a new one, as today. It must
-not continue it: two processes in one session could both own the same epoch, if the first
-one was only paused. Nor does it ever continue a session that has ended by then, `stopped`
-or `broken`. Nothing is lost by that: the mark names the log and not the session, so the log
-is replayed all the same, unless another node was faster.
+Without the proof it waits 15 s, breaks the session and begins a new one. It must not
+continue it: two processes in one session could both own the same epoch, if the first one
+was only paused. Nor does it ever continue a session that has ended by then, `stopped` or
+`broken`. Nothing is lost by that. The mark names the log and not the session, so the log is
+replayed all the same, unless another node was faster.
 
 A continued session says `unclean` from its first beat on and never takes that back. The
 process before it crashed, and the new one does not know all volumes which that one had
-changed. So a later `stopped` frees the volumes at once, but takers skip numbers (section
-5) and search for orphans as after a crash. The next start after a clean stop has a new
-session without the word.
+changed. So a later `stopped` frees the volumes at once, but takers treat them as after a
+crash: a mark counts as a loss. The next start after a clean stop has a new session without
+the word.
 
 Late requests of the dead process do no harm: a beat names a version that is gone, a
 manifest loses or wins its place as in any takeover, and segments have the old epoch.
@@ -360,8 +379,18 @@ first, all at once within the limit of openings, without waiting for a client. A
 open when they are used. Served again after about 1 to 3 s (est.), and then the grace
 period, as after any start.
 
+If the bucket fails during a replay, the volume is taken over again, so with a new epoch: the
+keys of segments have the epoch, and a second replay may cut them differently. The first
+commit after a replay is made also if there was no record, since it drops the old mark.
+
+A volume that the process before had may be assigned to another node by now. To that one the
+session is alive, so it would wait for ever. So this node takes the volume over, replays and
+stores what the log has, and names the other one as successor. It serves it to nobody
+meanwhile.
+
 **If the records may not be replayed**, because another node had the volume, they go to
-`tail-…`, and a line in the log and a metric say so. Such files stay for 7 days, up to
+`tail-…`, and a line in the log and a metric say so. Until 3.38 makes these files, the records
+are dropped. Such files stay for 7 days, up to
 1 GiB in all. A tool lists the operations in them. Nothing applies them by itself.
 
 Never run a copy of a machine beside the original: both have the same identity. The
@@ -448,7 +477,7 @@ was more.
 | Rollback | **Yes**, one commit; the gate is closed until it is stored |
 | Planned move, a volume that follows its host | **Yes**: the last commit, without the mark |
 | Idle close ("released") | **Yes**, without the mark |
-| Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if no confirmed change is in the log alone. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. A mark that could not be cleared does not prevent `stopped`; the next owner then reports a loss that was none |
+| Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if the log has no record that a volume may still need. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. Volumes that were not opened since a crash do not prevent `stopped`, but the session then says `unclean`. A mark that could not be cleared does not prevent it either. After `stopped` without `unclean` it means nothing any more, if the session has set it itself |
 | Giving up the memory of a volume at rest (V2.8) | Only without the mark, so nothing is in the log alone |
 | Change of the level, and of the limits of a tree | **Yes**, for the level see below |
 | Backup, read-only replicas, `churnfs-fsck` | They read the bucket, and so may lack the last second. For a backup with everything that was confirmed, make a snapshot first. fsck says if the mark is set |

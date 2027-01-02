@@ -239,6 +239,9 @@ pub struct Shared {
     /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
     /// reassigns a volume. None: the endpoint answers 404.
     pub admin_move: Option<MoveFn>,
+    /// The session of this node, for the admin port. None: it serves an image, or
+    /// only reads.
+    pub lease: Option<std::sync::Weak<churnfs_object::NodeLease>>,
     /// Called when the server begins to stop. Cluster mode: the node takes
     /// no volume any more.
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -338,6 +341,7 @@ impl Shared {
             admin_handoff: None,
             cluster: None,
             admin_move: None,
+            lease: None,
             on_stop: None,
             admin_token: None,
             exports: Arc::default(),

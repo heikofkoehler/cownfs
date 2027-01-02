@@ -71,7 +71,7 @@ pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
 pub use liveness::{
-    acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
+    acquire_volume, acquire_volume_unless, force_volume, AcceptLoss, LivenessPolicy, NodeLease,
 };
 pub use manifest::{CommitError, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};

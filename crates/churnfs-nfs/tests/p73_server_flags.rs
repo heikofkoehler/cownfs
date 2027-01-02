@@ -262,6 +262,23 @@ fn a_store_that_ignores_conditional_writes_is_refused() {
     }
 }
 
+/// Nobody loses changes by a word that was forgotten. With it both kinds of server
+/// go on, here to the missing credentials.
+#[test]
+fn the_volumes_to_give_up_are_named() {
+    for cluster in [&[][..], &["--cluster", "--node-id", "localhost"]] {
+        let with = |flag: &str| server(&[cluster, &[flag, URI, "127.0.0.1:0"]].concat());
+        let (code, err) = with("--accept-log-loss=");
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("--accept-log-loss=: needs a value"), "{err}");
+        for flag in ["--accept-log-loss", "--accept-log-loss=v"] {
+            let (code, err) = with(flag);
+            assert_eq!(code, Some(1), "{flag}: {err}");
+            assert!(err.contains("AWS_ACCESS_KEY_ID"), "{flag}: {err}");
+        }
+    }
+}
+
 /// Nobody shall believe by a typo that changes are stored, or that they are not.
 #[test]
 fn metadata_sync_is_on_or_off() {

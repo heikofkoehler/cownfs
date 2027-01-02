@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_object::{open_volume, Bucket, S3Bucket, VolumeKeys};
+use churnfs_object::{
+    acquire_volume, open_volume, Bucket, LivenessPolicy, NodeLease, S3Bucket, VolumeKeys,
+};
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
 const FILE_SYNC4: u32 = 2;
@@ -386,6 +388,83 @@ fn read_replica_server_follows_the_owner() {
         std::thread::sleep(Duration::from_millis(200));
     };
     assert_eq!(cr.read_all(&uuid, ino, two.len() as u64), two);
+}
+
+/// The last changes of a volume are only in the log of a node. Nobody takes it by
+/// force, and the node itself does not open it without that log, unless the operator
+/// gives them up.
+#[test]
+fn a_log_is_given_up_only_if_told() {
+    let vol = format!("log-{}", std::process::id());
+    let uri = format!("s3://{}/p70/{vol}", bucket());
+    if !store_available(&uri) {
+        return;
+    }
+    let (at, key) = (endpoint(), "minioadmin");
+    let store = S3Bucket::connect(&at, &bucket(), "us-east-1", key, key).unwrap();
+    let store: Arc<dyn Bucket> = Arc::new(store);
+    let keys = VolumeKeys::new("p70", &vol).unwrap();
+    let log = churnfs_object::ManifestLog::in_bucket(store.clone(), &keys);
+    let newest = || log.head(0).unwrap().unwrap();
+    // No server writes a log yet: this is what one would leave.
+    let owner = |node: &str| {
+        let policy = LivenessPolicy {
+            interval: Duration::from_millis(200),
+            stale_after: Duration::from_millis(1500),
+            margin: Duration::from_millis(500),
+        };
+        let lease = NodeLease::start(store.clone(), "p70", node, policy).unwrap();
+        let (mut fs, sink, _) = acquire_volume(&store, "p70", &vol, &lease, |_| {}).unwrap();
+        sink.debug_set_mark(&mut fs, [7; 16]).unwrap();
+        fs.create(ROOT_INO, node.as_bytes(), 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        lease
+    };
+    let refused = |node: &str, extra: &[&str], why: &str| {
+        let args = [&["--node-id", node], extra, &[&uri, "127.0.0.1:0"]].concat();
+        let out = run("churnfs-server", &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {err}");
+        assert!(err.contains(why), "{extra:?}: {err}");
+    };
+    let fsck = |what: &str| {
+        let out = run("churnfs-fsck", &[&uri]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains(what), "{text}");
+    };
+
+    let (a, before) = (owner("node-a"), newest());
+    assert!(before.log.is_some());
+    let force = "--force-takeover";
+    let other = "--accept-log-loss=other";
+    // Nobody has used their node IDs before, so they need not wait.
+    for (node, extra) in [("node-x", &[force][..]), ("node-y", &[force, other])] {
+        refused(node, extra, "give --accept-log-loss too, and lose them");
+    }
+    // Nothing has happened to the owner.
+    a.round();
+    assert!(!a.is_stopped() && newest() == before);
+    fsck("\nlog: the log 07070707070707070707070707070707 of node node-a may hold changes after");
+    let one = format!("--accept-log-loss={vol}");
+    let b = Server::start_with(&uri, "node-b", &[force, &one]);
+    fsck("\nloss: taken over at ");
+    drop((a, b));
+
+    drop(owner("node-c"));
+    let before = newest();
+    for extra in [&[][..], &[other]] {
+        let extra = [FAST, extra].concat();
+        let why = "start with --accept-log-loss: those changes";
+        refused("node-c", &extra, why);
+    }
+    assert!(newest() == before);
+    let uuid: String = before.uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let one = format!("--accept-log-loss={uuid}");
+    let extra = [FAST, &[&one]].concat();
+    let _c = Server::start_with(&uri, "node-c", &extra);
+    let m = newest();
+    assert_eq!((m.owner.as_str(), m.log), ("node-c", None));
+    assert!(m.loss.is_some_and(|l| l.open && l.node == "node-c"));
 }
 
 /// Fast liveness for tests: T = 1.5 s, margin 0.5 s.

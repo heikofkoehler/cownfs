@@ -846,6 +846,7 @@ fn a_node_does_not_take_over_its_own_log() {
                 in its log 07070707070707070707070707070707, and that log cannot be used: this \
                 process was started without a log. Either\n\
                 - mount or repair the disk and start again: nothing is lost;\n\
+                - start with --accept-log-loss: those changes are lost;\n\
                 - stop this node, and another one takes the volumes: those changes are lost.";
     assert!(e.contains(text), "{e}");
     // Once: a store in trouble would be tried for ever.

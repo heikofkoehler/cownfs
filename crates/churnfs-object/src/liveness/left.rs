@@ -91,6 +91,9 @@ struct Names {
     unknown: HashMap<VolumeId, Instant>,
 }
 
+/// An operator looks at the first few.
+const MAX_HOLDERS: usize = 16;
+
 /// What became of a volume that the process before had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Given {
@@ -160,6 +163,21 @@ impl NodeLease {
         }
         let want = Want::default();
         let mut waiter = Waiter::new(bucket, &self.root, vol, &want, self)?;
+        let given = self.give(&mut waiter, to, &still);
+        match given {
+            // The records are gone, or given up: once more without them.
+            Ok(Given::NotYet) if waiter.gone.is_some() => self.give(&mut waiter, to, &still),
+            given => given,
+        }
+    }
+
+    fn give(
+        &self,
+        waiter: &mut Waiter,
+        to: Option<&str>,
+        still: &dyn Fn() -> bool,
+    ) -> Result<Given, FsError> {
+        let vol = waiter.vol;
         let head = match waiter.head() {
             Ok(head) => head,
             // It was deleted.
@@ -179,7 +197,7 @@ impl NodeLease {
         if !waiter.can_open(head.generation)? {
             return Ok(Given::NotYet);
         }
-        let opened = waiter.open(head.generation, Free::Ours, &still);
+        let opened = waiter.open(head.generation, Free::Ours, still);
         let (mut fs, sink, _lock) = match opened {
             Ok(opened) => opened,
             Err(_) if !still() => return Ok(Given::NoMore),
@@ -228,6 +246,7 @@ impl NodeLease {
                 "volume {vol}: this node confirmed changes after {} that are only in its log {}, \
                  and that log cannot be used: {why}. Either\n\
                  - mount or repair the disk and start again: nothing is lost;\n\
+                 - start with --accept-log-loss: those changes are lost;\n\
                  - stop this node, and another one takes the volumes: those changes are lost.",
                 utc(mark.time),
                 hex_id(&mark.log),
@@ -251,7 +270,8 @@ impl NodeLease {
         let vol = head.volume_id.as_str();
         let said = format!(
             "volume {vol}: {why}. The volume stays closed on this node, and its changes after {} \
-             stay in the log",
+             stay in the log. To lose that change and those after it, start with \
+             --accept-log-loss={vol}",
             utc(mark.time)
         );
         let refusal = Refusal {
@@ -266,6 +286,21 @@ impl NodeLease {
 
     fn is_ours(&self, head: &Manifest) -> bool {
         (head.owner.as_str(), head.session) == (self.node(), self.session())
+    }
+
+    /// Has the operator agreed to lose changes of this volume?
+    pub(super) fn accepts(&self, vol: &str, uuid: &VolumeId) -> bool {
+        self.accept.all || self.accept.names(vol, uuid)
+    }
+
+    /// How many volumes were taken over with a loss.
+    pub fn losses(&self) -> u64 {
+        self.losses.load(SeqCst)
+    }
+
+    /// How many changes were replayed, of all volumes.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(SeqCst)
     }
 
     /// The volumes that this process does not open, and why.
@@ -429,20 +464,29 @@ impl NodeLease {
         let since = {
             let mut names = self.old.names.lock().unwrap();
             *names.unknown.entry(volume).or_insert_with(|| {
+                let id = hex_id(&volume);
+                let hint = match self.accept.all {
+                    true => format!(
+                        ". --accept-log-loss={id} would drop them, the form without a name does \
+                         not"
+                    ),
+                    false => String::new(),
+                };
                 eprintln!(
-                    "node {}: its log has changes of volume {}, and nobody knows its name",
+                    "node {}: its log has changes of volume {id}, and nobody knows its name{hint}",
                     self.node,
-                    hex_id(&volume)
                 );
                 Instant::now()
             })
         };
         let is_listed = self.old.table.lock().unwrap().is_some();
         let long_ago = |time: u64| time.saturating_add(UNKNOWN_AGE_SECS) < now;
-        if is_listed
+        let over = is_listed
             && since.elapsed() + passed >= UNKNOWN_FOR
-            && time_of_last(log, records).is_some_and(long_ago)
-        {
+            && time_of_last(log, records).is_some_and(long_ago);
+        // Without the table it may be a volume that is only not known yet.
+        let given_up = (is_listed || self.only.is_some()) && self.accept.has_uuid(&volume);
+        if over || given_up {
             return Judged::Over(format!("volume {}, which nobody knows", hex_id(&volume)));
         }
         Judged::Unknown
@@ -508,6 +552,29 @@ impl NodeLease {
             }
         }
         Ok(None)
+    }
+
+    /// If more than half of the log is in use: the first volumes among those that keep
+    /// its oldest segment, by name.
+    pub fn holders(&self) -> Vec<String> {
+        let Some(log) = self.log.current() else {
+            return Vec::new();
+        };
+        let status = log.status();
+        if status.needed * 2 <= status.most {
+            return Vec::new();
+        }
+        let mut held = log.held();
+        let oldest = held.first().map(|h| h.1);
+        held.retain(|h| Some(h.1) == oldest);
+        held.truncate(MAX_HOLDERS);
+        self.named(&held)
+    }
+
+    /// Why the log of this node is not used, or not now.
+    pub fn log_not_used(&self) -> Option<String> {
+        let log = self.log.current();
+        (self.log.why_not()).or_else(|| log.and_then(|log| log.status().not_used))
     }
 
     /// For an operator: each volume of `held` by its name, if it has one.

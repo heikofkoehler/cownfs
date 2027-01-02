@@ -103,9 +103,33 @@ away. Image files and read replicas have none.
 | `churnfs_compactions_waiting` | gauge | | volumes that have work for the [compaction](garbage-collection.md#compaction) and wait for their turn. High for long: the node makes garbage and small objects faster than it puts them together, and the number of objects grows |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
+### The local log
+
+What a log of this node could not save, and what it did. Sums of all volumes. A server on an
+image file, and one that only reads, has none of these.
+
+| Name | Type | For |
+|---|---|---|
+| `churnfs_volume_losses_total` | counter | volumes that this node took over although changes that the owner before had confirmed [may be lost](local-log-design.md#5-failover). Alert: programs that wrote to them have to be restarted |
+| `churnfs_log_replays_refused_total` | counter | volumes that this node did not open, because [their last changes are in a log that it cannot use](architecture.md#a-server-without-its-log). Alert: a person has to decide |
+| `churnfs_log_replayed_records_total` | counter | changes that were repeated from the log |
+| `churnfs_log_records_dropped_total` | counter | changes dropped from the log because nobody can use them: another node has the volume, or it is gone. The log of the server has a line for each volume |
+| `churnfs_log_volumes_unknown` | gauge | volumes with changes in the log whose name nobody knows. They hold space there for a week, or until `--accept-log-loss=<uuid>` |
+
 Labels never hold a key, a client, a node or the text of an error, so the number
 of series is bounded: at most 648 for `churnfs_s3_calls_total` (about 40 in
 practice), 234 for the histogram and 21 per volume.
+
+## Status
+
+`GET /status` has lines for people. Besides the numbers of a single volume:
+
+| Line | When |
+|---|---|
+| `loss <volume>: at "<time>", kept "<time>", node <node>, open <0 or 1>` | for each open volume whose manifest says so: when it was taken over, before when everything is kept by the clock of the node that had confirmed it, and 1 until a grace period has ended |
+| `refused <volume>: <why>` | for each volume that is not opened because of a log |
+| `log_not_used <why>` | the log confirms nothing at the moment, or there is none |
+| `log_oldest_segment <volume> ...` | more than half of the log is in use: up to 16 of the volumes that keep its oldest part |
 
 ## Formulas
 
@@ -147,11 +171,12 @@ creates a file, and snapshots made by the scheduler are not in it:
 2. `churnfs_store_waiting` is above 0, or `churnfs_volume_commit_errors_total`
    keeps rising, for a minute: clients wait for the confirmation of their writes.
 3. More than 5% of `churnfs_s3_calls_total` have `result="error"` for 5 minutes.
-4. `churnfs_volume_dead_segments` or `churnfs_volume_deletes_pending` grows for
+4. `churnfs_volume_losses_total` or `churnfs_log_replays_refused_total` rises.
+5. `churnfs_volume_dead_segments` or `churnfs_volume_deletes_pending` grows for
    an hour while `churnfs_gc_errors_total` rises: space does not come back.
-5. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
+6. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
    limit is too low, or a client does too much. For `limit="uncommitted"` look
    at the store.
-6. `churnfs_missing_object_reads_total` rises at all: an object of a volume is
+7. `churnfs_missing_object_reads_total` rises at all: an object of a volume is
    lost. `churnfs-fsck` lists all that are missing, but only the first one if that is a
    page of the segment table.
