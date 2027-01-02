@@ -143,6 +143,42 @@ fn a_start_without_a_volume_is_a_wrong_call() {
     }
 }
 
+/// Exit 2 before the volume is opened. Later, each start of a supervisor would
+/// take it over first. There is no image, and no key for the bucket: whoever
+/// gets to the volume exits with 1.
+#[test]
+fn a_wrong_value_is_found_before_the_volume_is_opened() {
+    let dir = std::env::temp_dir();
+    let bad = dir.join(format!("p73-{}.referrals", std::process::id()));
+    std::fs::write(&bad, "2 other:2049\n").unwrap();
+    let at = "127.0.0.1:0";
+    #[rustfmt::skip]
+    let cases: [(&[&str], &str, &str); 8] = [
+        (&["--snapshot-policy", "hourly=24"], at, "error: --snapshot-policy: "),
+        (&["--snapshot-policy", ""], at, "error: --snapshot-policy: "),
+        (&["--read-only", "--snapshot-policy", "x"], at, "error: --snapshot-policy: "),
+        (&["--referrals", "/nonexistent/r.conf"], at, "error: --referrals: /nonexistent/r.conf: "),
+        (&["--referrals", bad.to_str().unwrap()], at, "line 1"),
+        (&[], "127.0.0.1", "error: cannot listen on '127.0.0.1'"),
+        (&[], "0.0.0.0:99999", "error: cannot listen on '0.0.0.0:99999'"),
+        (&["--cluster", "--node-id", "n1"], "0.0.0.0:nfs", "error: cannot listen on "),
+    ];
+    for volume in ["/nonexistent/cow.img", URI] {
+        for (flags, addr, want) in cases {
+            let (code, err) = server(&[flags, &[volume, addr]].concat());
+            assert_eq!(code, Some(2), "{volume} {flags:?} {addr}: {err}");
+            assert!(err.contains(want), "{volume} {flags:?} {addr}: {err}");
+            assert!(!err.contains("panicked"), "{volume} {flags:?}: {err}");
+        }
+        // A name may resolve later: not a wrong call, but found as early.
+        let (code, err) = server(&[volume, "n1.invalid:2049"]);
+        assert_eq!(code, Some(1), "{volume}: {err}");
+        let want = "error: cannot listen on 'n1.invalid:2049'";
+        assert!(err.contains(want), "{volume}: {err}");
+    }
+    let _ = std::fs::remove_file(&bad);
+}
+
 #[test]
 fn a_node_id_that_does_not_resolve_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
