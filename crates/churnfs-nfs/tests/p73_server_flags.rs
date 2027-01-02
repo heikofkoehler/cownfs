@@ -313,7 +313,6 @@ fn a_wrong_or_missing_value_is_never_ignored() {
     let addresses = [
         "--admin-addr",
         "--ds-addr",
-        "--overflow-addr",
         "--state-log-addr",
         "--tail-state",
     ];
@@ -331,7 +330,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         (&["--log-level"][..], "verbose"),
         (&["--quota"][..], "1000"),
         (&["--quota"][..], "1000:10G"),
-        (&["--node-id"][..], ""),
+        (&["--node-id", "--overflow-addr"][..], ""),
         // Numbers that would stop the server later, or keep it busy for nothing.
         (
             &[
@@ -356,6 +355,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         "--admin-token-file",
         "--export",
         "--node-id",
+        "--overflow-addr",
         "--referrals",
         "--snapshot-policy",
         "--state-wal",
@@ -366,9 +366,18 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         refused(&[flag, "--read-only", image], &want);
     }
     refused(
-        &["--stale-ms", "2000", image],
-        "error: --heartbeat-ms: must be less than --stale-ms\n",
+        &["--stale-ms", "3999", image],
+        "error: --heartbeat-ms (2000) must be at most half of --stale-ms (3999)\n",
     );
+    // Good values: only the image is missing.
+    for (flag, value) in [
+        ("--stale-ms", "4000"),
+        ("--overflow-addr", "10.0.0.2"),
+        ("--admin-addr", "[::1]:0"),
+    ] {
+        let (code, err) = server(&[flag, value, image]);
+        assert_eq!(code, Some(1), "{flag}: {err}");
+    }
     for args in [
         ["--stale-ms", "x", "--stale-ms", "4000", image],
         ["--stale-ms", "4000", image, "--stale-ms", "4000"],

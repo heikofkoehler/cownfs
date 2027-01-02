@@ -61,7 +61,13 @@ impl ReferralTable {
             })?;
             let (server, port) = match parts[1].rsplit_once(':') {
                 Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                    (h.to_string(), p.parse().unwrap_or(2049))
+                    let port = p.parse().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("line {}: bad port", lineno + 1),
+                        )
+                    })?;
+                    (h.to_string(), port)
                 }
                 _ => (parts[1].to_string(), 2049),
             };
@@ -110,6 +116,10 @@ mod tests {
         assert_eq!(r1[0].port, 12049);
 
         assert!(t.lookup(999).is_none());
+
+        std::fs::write(&p, "100 a /data\n101 b:99999 /data\n").unwrap();
+        let e = ReferralTable::load(&p).err().expect("a wrong port");
+        assert_eq!(e.to_string(), "line 2: bad port");
         std::fs::remove_file(&p).ok();
     }
 }
