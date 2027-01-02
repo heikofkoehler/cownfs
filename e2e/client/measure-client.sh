@@ -15,7 +15,8 @@ WORK=/work                         # not on the mount
 LOG=/disk/churnfs-measure.tmp
 MTIME=1700000000
 # Soft: the kernel is shared with other containers, and a hard mount without a
-# server cannot be removed. A request without an answer fails after about 60 s.
+# server cannot be removed. A request fails about 60 s after the connection is
+# gone. While the server keeps it, a request waits for ever, as on a hard mount.
 OPTS=vers=4.0,proto=tcp,soft,timeo=100,retrans=2
 
 die() { echo "$*" >&2; exit 1; }
@@ -125,7 +126,8 @@ prepare)
     || die "could not make the archive"
   rm -rf "$part"
   for ((u = 0; u < $2; u++)); do
-    mkdir "$MNT/u$u" && chown "$(uid "$u"):$(uid "$u")" "$MNT/u$u" || die "could not make directory u$u"
+    timeout -s KILL 300 mkdir "$MNT/u$u" && timeout -s KILL 300 chown "$(uid "$u"):$(uid "$u")" "$MNT/u$u" \
+      || die "could not make directory u$u in 300 s"
   done ;;
 
 unpack)

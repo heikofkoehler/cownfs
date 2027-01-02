@@ -174,7 +174,8 @@ has the other options, and the workflow that runs it on GitHub.
 
 **The disk.** Each size is written over and over into a file that is already full, with one
 `fdatasync` per write, as the [local log](local-log-design.md) does. `MEASURE_DISK=/a/directory`
-measures another disk than the one of Docker. In the VM of Colima 4 KiB take about 0.1 ms. No
+measures another disk than the one of Docker. It must be a directory that Docker shares with its
+containers, or the run fails. In the VM of Colima 4 KiB take about 0.1 ms. No
 disk is that fast, so the VM probably does not pass the sync on, and a target for a disk that
 syncs in 1 ms cannot be shown there.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests that ../measure.sh fails when it should, says why, and leaves nothing
-# behind: no container, volume, network or mount. About 2 minutes after the
-# build. Like ../measure.sh it runs with bash 3.2.
+# behind: no container, volume, network or mount. About 5 to 8 minutes
+# after the build. Like ../measure.sh it runs with bash 3.2.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-churnfs-measure}-test"
@@ -26,11 +26,13 @@ trap 'exit 130' INT TERM
 within() {
   local end=$((SECONDS + $1)) what=$2; shift 2
   until "$@"; do
+    [[ "$1" == ended ]] || ! ended || { fail "the run ended before $what"; exit 1; }
     [[ $SECONDS -lt $end ]] || { fail "waited too long until $what"; exit 1; }
     sleep 1
   done
 }
-server() { docker ps -q "${OURS[@]}" --filter label=com.docker.compose.service=server --filter label=com.docker.compose.oneoff=False; }
+container() { docker ps -q "${OURS[@]}" --filter "label=com.docker.compose.service=$1" --filter label=com.docker.compose.oneoff=False; }
+server() { container server; }
 commits() { docker exec "$(server)" curl -fsS http://127.0.0.1:3049/metrics 2>/dev/null | awk '/^churnfs_volume_commits_total/ {print $2}'; }
 unpacking() { grep -q '^  unpacking' "$LOG" && [[ -n "$(commits)" ]]; }
 more_commits() { local n; n=$(commits); [[ -n "$n" && $n -gt $((FIRST + 20)) ]]; }
@@ -72,12 +74,26 @@ check() {  # check <name> <wanted status> <wanted line>
 
 ../measure.sh --unpack 3:100:0 > "$LOG" 2>&1; STATUS=$?
 check "files that cannot be divided" 2 'cannot be divided'
+MEASURE_DISK=/nonexistent/disk ../measure.sh --disk --quick > "$LOG" 2>&1; STATUS=$?
+check "a disk that does not exist" 2 'not a directory'
 
 begin --unpack 4:800:80
 [[ -n "$(mounts "$ADDR")" ]] || fail "this test does not see the mount, so it cannot say that none is left"
 docker kill "$(server)" > /dev/null
 finish
 check "the server dies" 1 '^FAIL: server .*status 137'
+
+# No SIGCONT: the client would reclaim its files while it unmounts.
+begin --stall 30 --unpack 4:800:80
+docker kill -s STOP "$(server)" > /dev/null
+finish
+check "the server hangs" 1 '^FAIL: the server did not answer for 30 s'
+
+begin --stall 30 --unpack 4:800:80
+docker exec "$(container toxiproxy)" /toxiproxy-cli toxic add -t timeout -n silent -a timeout=0 store > /dev/null \
+  || fail "could not silence the store"
+finish
+check "the store hangs" 1 '^FAIL: no commit for 30 s'
 
 begin --unpack 4:800:80
 before=$(docker ps -q --no-trunc "${OURS[@]}" | sort)

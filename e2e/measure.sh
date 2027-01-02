@@ -9,23 +9,26 @@
 #                                  unpack N files in all, and the store answers
 #                                  MS milliseconds late
 #                  --limit SECS    for one unpack (default 7200)
+#                  --stall SECS    an unpack fails after this time without a
+#                                  commit (default 120)
 #   e2e/measure.sh --down          remove what a killed run left
 #
 # The tables go to stdout, all else to stderr. Exit 0: all passed; 1: something
 # failed, see the lines with FAIL; 2: wrong arguments.
-# MEASURE_DISK is a directory on another disk to measure.
+# MEASURE_DISK is a directory on another disk to measure. Docker must share it.
 # ../docs/benchmark.md says what the columns mean.
 #
 # Needs Docker with privileged containers and an NFS-capable kernel. Written for
 # bash 3.2, which macOS has.
 set -uo pipefail
+export LC_ALL=C                    # awk may write a decimal comma otherwise
 
 # The only level there is; 3.28b makes it an option.
 LEVEL=s3
 
 usage() { echo "$*" >&2; exit 2; }
 
-QUICK=0; DISK=0; RUNS=""; LIMIT=7200; DOWN=0
+QUICK=0; DISK=0; RUNS=""; LIMIT=7200; STALL=120; DOWN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --quick) QUICK=1 ;;
@@ -39,6 +42,9 @@ while [[ $# -gt 0 ]]; do
     --limit)
       [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || usage "--limit needs a number of seconds"
       LIMIT=$2; shift ;;
+    --stall)
+      [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || usage "--stall needs a number of seconds"
+      STALL=$2; shift ;;
     *) usage "unknown argument: $1" ;;
   esac
   shift
@@ -50,6 +56,14 @@ if [[ $DISK -eq 0 && -z "$RUNS" ]]; then
 fi
 if [[ $QUICK -eq 1 ]]; then WRITES="1000 1000 50"; else WRITES="10000 10000 500"; fi
 
+# Absolute, since Compose would take it relative to compose.yaml.
+DISK_DIR=""
+if [[ -n "${MEASURE_DISK:-}" && $DOWN -eq 0 ]]; then
+  [[ -d "$MEASURE_DISK" ]] || usage "MEASURE_DISK is not a directory: $MEASURE_DISK"
+  DISK_DIR=$(CDPATH='' cd -- "$MEASURE_DISK" && pwd -P) || usage "MEASURE_DISK cannot be used: $MEASURE_DISK"
+  export MEASURE_DISK=$DISK_DIR
+fi
+
 cd "$(dirname "$0")/measure" || exit 1
 export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-churnfs-measure}
 export CHURNFS_RUN=0
@@ -57,9 +71,10 @@ export MEASURE_HOLD=$((LIMIT + 1800))
 PROJECT=$COMPOSE_PROJECT_NAME
 LOCK=$PROJECT-lock
 DC=(docker compose --progress quiet -f compose.yaml)
+[[ -z "$DISK_DIR" ]] || DC+=(-f disk.yaml)
 OURS=(--filter "label=com.docker.compose.project=$PROJECT")
 TMP=$(mktemp -d) || exit 1
-FAILED=0; BAD=0; LOCKED=0; PID=""; DISK_TABLE=""; UNPACK_TABLE=""
+FAILED=0; BAD=0; LOCKED=0; PID=""; PROBE=""; DISK_TABLE=""; UNPACK_TABLE=""
 
 say() { echo "$*" >&2; }
 problem() { say "FAIL: $*"; FAILED=1; BAD=1; }
@@ -86,7 +101,8 @@ down() {
   # shellcheck disable=SC2086 # one word for each container
   [[ -z "$left" ]] || docker rm -f $left > /dev/null
   "${DC[@]}" down -v --remove-orphans > "$TMP/down" 2>&1
-  left=$(docker ps -aq "${OURS[@]}"; docker volume ls -q "${OURS[@]}"; docker network ls -q "${OURS[@]}")
+  left=$(docker ps -aq "${OURS[@]}" && docker volume ls -q "${OURS[@]}" && docker network ls -q "${OURS[@]}") \
+    || { problem "could not check what is left: e2e/measure.sh --down removes it"; return; }
   [[ -z "$left" ]] || { cat "$TMP/down" >&2; problem "could not remove: $(echo $left)"; }
 }
 
@@ -101,6 +117,7 @@ cleanup() {
     down
     docker rm -f "$LOCK" > /dev/null
   fi
+  [[ -z "$PROBE" ]] || rm -f "$PROBE"
   rm -rf "$TMP"
   [[ $status -ne 0 ]] || status=$FAILED
   exit "$status"
@@ -115,16 +132,29 @@ if [[ $DOWN -eq 1 ]]; then
 fi
 
 # state <file>: a line for each container. It changes if one of them ended, was
-# started again, or had a process killed for memory.
+# started again, or had a process killed for memory. Fails only if Docker does not
+# answer several times.
 state() {
-  docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}}' \
-    $("${DC[@]}" ps -aq server rustfs toxiproxy client) > "$1" 2>&1
+  local i ids
+  for i in 1 2 3 4 5; do
+    if ids=$("${DC[@]}" ps -aq server rustfs toxiproxy client 2> "$TMP/docker"); then
+      : > "$1"
+      # shellcheck disable=SC2086 # one word for each container
+      [[ -z "$ids" ]] || inspect $ids > "$1" 2> "$TMP/docker" && return 0
+    fi
+    sleep 2 & wait $!
+  done
+  problem "Docker does not answer: $(cat "$TMP/docker")"
+  return 1
+}
+inspect() {
+  docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}}' "$@"
 }
 
 # unchanged <file>: the containers ran all the time since then.
 unchanged() {
   local before=$1 name status code oom rest bad=0
-  state "$TMP/now"
+  state "$TMP/now" || return 1
   cmp -s "$before" "$TMP/now" && ! grep -q 'oom=true' "$TMP/now" && return 0
   while read -r name status code oom rest; do
     grep -qxF "$name $status $code $oom $rest" "$before" && [[ $oom != oom=true ]] && continue
@@ -137,23 +167,40 @@ unchanged() {
 }
 
 # watched <output> <client mode...>: runs it in the client, and ends it when a
-# container ends. Fails then, and if the client reports a failure.
+# container ends or nothing goes on. Fails then, and if the client reports a
+# failure. The mount does not notice a store or a server that is silent: a
+# request waits for ever as long as the connection is there.
 watched() {
-  local out=$1 rc minute=$SECONDS; shift
-  state "$TMP/state"
+  local out=$1 rc count last="" asked=$SECONDS told=$SECONDS moved=$SECONDS; shift
+  state "$TMP/state" || return 1
   client "$@" < /dev/null > "$out" 2> "$TMP/err" & PID=$!
   while kill -0 "$PID" 2>/dev/null; do
     sleep 2 & wait $!
-    if ! unchanged "$TMP/state"; then
+    rc=0
+    unchanged "$TMP/state" || rc=1
+    if [[ $rc -eq 0 && $((SECONDS - asked)) -ge 10 ]]; then
+      asked=$SECONDS; count=""
+      metrics "$TMP/count" 2>/dev/null \
+        && count=$(awk '/^churnfs_volume_commits_total/ {n += $2} END {print n + 0}' "$TMP/count")
+      # Only an unpack commits all the time.
+      if [[ -n "$count" && ( "$1" != unpack || "$count" != "$last" ) ]]; then
+        last=$count; moved=$SECONDS
+      fi
+      if [[ $((SECONDS - told)) -ge 60 ]]; then
+        told=$SECONDS
+        say "  $(date +%T) ${count:-unknown} commits"
+      fi
+      if [[ $((SECONDS - moved)) -ge $STALL ]]; then
+        rc=1
+        if [[ -n "$count" ]]; then problem "no commit for $STALL s: does the store answer?"
+        else problem "the server did not answer for $STALL s"; fi
+      fi
+    fi
+    if [[ $rc -ne 0 ]]; then
       client leave < /dev/null >&2
       kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
       PID=""
       return 1
-    fi
-    if [[ $((SECONDS - minute)) -ge 60 ]]; then
-      minute=$SECONDS
-      say "  $(date +%T) $("${DC[@]}" exec -T server curl -fsS http://127.0.0.1:3049/metrics < /dev/null 2>/dev/null \
-        | awk '/^churnfs_volume_commits_total/ {n += $2} END {print n + 0}') commits"
     fi
   done
   wait "$PID"; rc=$?
@@ -162,9 +209,9 @@ watched() {
   [[ $rc -eq 0 ]] || { problem "$1: $(cat "$TMP/err")"; return 1; }
 }
 
-metrics() {  # metrics <file>
-  "${DC[@]}" exec -T server curl -fsS http://127.0.0.1:3049/metrics < /dev/null > "$1" \
-    || { problem "no metrics"; return 1; }
+metrics() {  # metrics <file>. In the background for the traps, as in bg
+  "${DC[@]}" exec -T server curl -fsS -m 10 http://127.0.0.1:3049/metrics < /dev/null > "$1" &
+  wait $!
 }
 delta() {  # delta <regex>: the sum of these metrics now, less that before the unpack
   awk -v re="$1" '$1 ~ re {if (FILENAME ~ /before$/) n -= $2; else n += $2} END {printf "%.6f", n}' \
@@ -177,7 +224,7 @@ field() { sed -n "s/^$1:.* $2=\([0-9.]*\).*/\1/p" "$TMP/fsck"; }   # field <line
 
 loads() {  # of the host and of the kernel that runs the containers
   local host vm
-  host=$(LC_ALL=C uptime | sed -e 's/.*averages*: *//' -e 's/[, ].*//')
+  host=$(uptime | sed -e 's/.*averages*: *//' -e 's/[, ].*//')
   vm=$("${DC[@]}" exec -T client cut -d ' ' -f 1 /proc/loadavg < /dev/null)
   echo "${host:--} ${vm:--}"
 }
@@ -197,12 +244,12 @@ unpack() {  # unpack <unpackers> <files> <delay>
       || { problem "could not set the delay"; return; }
   fi
 
-  metrics "$TMP/before" || return
+  metrics "$TMP/before" || { problem "no metrics"; return; }
   load0=$(loads)
   say "  unpacking"
   watched "$TMP/out" unpack "$u" "$LIMIT" || { docker logs --tail 20 "$id" >&2; return; }
   secs=$(sed -n 's/^seconds=//p' "$TMP/out")
-  metrics "$TMP/after" || return
+  metrics "$TMP/after" || { problem "no metrics"; return; }
   load1=$(loads)
   peak=$("${DC[@]}" exec -T server cat /sys/fs/cgroup/memory.peak < /dev/null 2>/dev/null)
   say "  $secs s"
@@ -218,7 +265,7 @@ unpack() {  # unpack <unpackers> <files> <delay>
   [[ "$code" == 0 ]] || problem "the server ended with status $code when it was told to stop"
   say "  fsck"
   fsck > "$TMP/fsck" 2>&1 & PID=$!
-  wait "$PID" || { cat "$TMP/fsck" >&2; problem "fsck"; }
+  wait "$PID" || { cat "$TMP/fsck" >&2; problem "fsck did not pass"; }
   PID=""
 
   say "  reading it back"
@@ -292,7 +339,7 @@ unpack() {  # unpack <unpackers> <files> <delay>
   UNPACK_TABLE="$UNPACK_TABLE$code"$'\n'
 }
 fsck() {
-  exec "${DC[@]}" run --rm --no-deps -T --entrypoint bash server -c 'churnfs-fsck "$CHURNFS_IMAGE"' < /dev/null
+  exec "${DC[@]}" run --rm --no-deps -T --entrypoint bash server -c 'timeout -s KILL 1800 churnfs-fsck "$CHURNFS_IMAGE"' < /dev/null
 }
 
 disk() {
@@ -308,7 +355,7 @@ disk() {
 machine() {
   local cpu commit
   if [[ $(uname) == Darwin ]]; then cpu=$(sysctl -n machdep.cpu.brand_string)
-  else cpu=$(LC_ALL=C lscpu | sed -n 's/^Model name: *//p' | head -n 1); fi
+  else cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -n 1); fi
   commit=$(git rev-parse --short HEAD)
   [[ -z "$(git status --porcelain --untracked-files=no)" ]] || commit="$commit+changes"
   docker info -f '{{.NCPU}} {{.MemTotal}} {{.KernelVersion}} {{.Architecture}}' | {
@@ -332,6 +379,14 @@ bg docker compose -f compose.yaml build server client || { problem "the build"; 
 docker create --name "$LOCK" --label com.docker.compose.project= --entrypoint true \
   "$PROJECT-client" > /dev/null || refuse
 LOCKED=1
+
+# In a VM the same path may be another directory, on another disk.
+if [[ -n "$DISK_DIR" ]]; then
+  PROBE=$(mktemp "$DISK_DIR/churnfs-measure.XXXXXX") || { problem "cannot write to $DISK_DIR"; exit 1; }
+  bg "${DC[@]}" run --rm --no-deps -T --entrypoint test client -e "/disk/${PROBE##*/}" \
+    || { problem "Docker does not share this directory with its containers: $DISK_DIR"; exit 1; }
+  rm -f "$PROBE"; PROBE=""
+fi
 
 MACHINE=$(machine)
 [[ $DISK -eq 0 ]] || { say; say "=== disk ==="; disk; }

@@ -363,12 +363,15 @@ e2e/measure/test.sh                # does it fail when it should, and clean up?
 The tables go to stdout, everything else to stderr. It fails, with the reason in a
 line that begins with `FAIL:`, if a container ends or is killed for memory, if a
 file is not as it was, if `churnfs-fsck` finds something, if an unpack takes
-longer than `--limit` (7,200 s), or if a number it needs is missing. Only one run
-at a time: a second one is refused.
+longer than `--limit` (7,200 s), if nothing is committed for `--stall` (120 s) during
+an unpack, if the server or Docker does not answer, or if a number it needs is missing.
+Only one run at a time: a second one is refused.
 
 The client mounts with `soft`, because the kernel is shared with other containers
-and a hard mount without a server cannot be removed. A request without an answer
-fails after about 60 s, and then the run fails. More than 64 unpackers measure the
+and a hard mount without a server cannot be removed. A request fails about 60 s after
+the connection is gone. While the server keeps the connection, a request waits for ever,
+also when the store is silent, so `measure.sh` watches the commits itself. To clean up
+after that takes about two minutes. More than 64 unpackers measure the
 limit of 64 waiting replies per connection, not the store.
 
 The Measurements workflow (`.github/workflows/measure.yml`) runs `--quick` and the

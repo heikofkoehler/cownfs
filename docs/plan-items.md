@@ -330,10 +330,10 @@ Write down the number of live segments and of objects after the unpack too (`chu
 As built (3.28a): `e2e/measure.sh`, described in [benchmark.md](benchmark.md#volumes-in-a-bucket). No real figures yet; the full run needs a quiet machine. How 3.28b plugs in:
 
 - *Level*: the constant `LEVEL` in measure.sh becomes an option. At `local` the server gets the options of 3.37 and a log directory on the volume `disk`, the one that was measured, and the table a column for the syncs of the log.
-- *Outage*: a second toxic on the same proxy while `unpack` runs. Two minutes are more than the 60 s after which the soft mount gives up, so this run needs a hard mount, and its cleanup must bring the store back before the client unmounts.
+- *Outage*: a second toxic on the same proxy while `unpack` runs. Use the soft mount that is there. It gives up 60 s after the connection is gone, but waits as long as the server lives: with a store that was silent for 150 s (toxic `timeout`, 4 unpackers, Linux 6.8.0-117, 2027-01-01) no tar reported an error, and the run went on and passed. Give `--stall` more than the outage, since without a commit for 120 s the tool ends the run. Bring the store back before the client unmounts.
 - *Write-once audit*: RustFS 1.0.7 has versioning (tried on 2027-01-01). Two PUTs of one key show as two versions in `GET ?versions`, a PUT refused by `If-None-Match` as none, and a delete leaves the version and adds a marker. So switch it on in `rustfs-init`, and at the end no key of a segment, page, pack or manifest may have two `Version` entries. The request log is not needed.
 - *Objects after the unpack*: the tool counts when the server has stopped, and the GC delay is not over then. 'Under 1,000 objects' needs a second count after the delay.
-- *Final run*: `e2e/measure.sh` as it is, then with the new options.
+- *Final run*: `e2e/measure.sh` as it is, then with the new options. Before it, repair the server that is [killed for memory](#415-process-wide-budgets-for-cache-dirty-data-uploads-and-background-work-m) on this load, as a small item of its own, and read the files back once without the restart too: with it the run cannot show that fault.
 
 ### 3.29 Test store for very large volumes (M)
 

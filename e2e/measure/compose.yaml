@@ -83,7 +83,7 @@ services:
     # It unmounts by itself after this time if the runner is gone.
     command: ["hold", "${MEASURE_HOLD:-9000}"]
     volumes:
-      - ${MEASURE_DISK:-disk}:/disk    # the disk to measure
+      - disk:/disk    # the disk to measure; disk.yaml puts a directory there
     healthcheck:
       test: ["CMD", "test", "-e", "/run/mounted"]
       interval: 1s
