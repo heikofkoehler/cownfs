@@ -34,7 +34,7 @@ use crate::nfs4::{
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
 use crate::slot::{FileKey, Slots, VolumeSlot};
-use crate::state::{Ended, StateManager};
+use crate::state::{Ended, InUse, StateManager};
 use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
@@ -611,6 +611,9 @@ struct Session {
     /// The client that last registered, renewed its lease or opened a file on
     /// this connection.
     client: Option<u64>,
+    /// The clients that this compound has named. Their leases do not end before
+    /// its reply may be sent.
+    in_use: Vec<InUse>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
     /// Bytes that READ, READDIR and READLINK may still put into the reply to
@@ -680,6 +683,7 @@ impl Session {
             kept_out: false,
             used: Vec::new(),
             client: None,
+            in_use: Vec::new(),
             claim: None,
             room: Cell::new(usize::MAX),
         }

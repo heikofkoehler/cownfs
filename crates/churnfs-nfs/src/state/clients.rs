@@ -31,23 +31,58 @@ pub struct ClientRecord {
 /// makes up at each of its starts, and if one of them came by a move: two that
 /// registered here stay two.
 #[derive(Debug)]
-pub(super) struct Lease(Mutex<Instant>);
+pub(super) struct Lease(Mutex<Term>);
+
+#[derive(Debug)]
+struct Term {
+    end: Instant,
+    /// How many requests of the client run, or wait with their reply.
+    uses: u32,
+}
 
 impl Lease {
     pub(super) fn new(length: Duration) -> Arc<Lease> {
-        Arc::new(Lease(Mutex::new(Instant::now() + length)))
+        let end = Instant::now() + length;
+        Arc::new(Lease(Mutex::new(Term { end, uses: 0 })))
     }
 
     /// A whole lease from now on.
     pub(super) fn renew(&self, length: Duration) {
-        let mut end = self.0.lock().unwrap();
-        *end = Instant::now() + length;
+        let mut term = self.0.lock().unwrap();
+        term.end = Instant::now() + length;
     }
 
-    /// When it ended, if it is over.
+    /// When it ended, if it is over and no request of the client runs.
     fn over(&self, now: Instant) -> Option<Instant> {
-        let end = *self.0.lock().unwrap();
-        (end < now).then_some(end)
+        let term = self.0.lock().unwrap();
+        (term.uses == 0 && term.end < now).then_some(term.end)
+    }
+
+    fn begin(self: &Arc<Self>, length: Duration) -> InUse {
+        let mut term = self.0.lock().unwrap();
+        term.end = Instant::now() + length;
+        term.uses += 1;
+        InUse {
+            lease: Arc::clone(self),
+            length,
+        }
+    }
+}
+
+/// A request of a client, until its reply may be sent. The lease does not end
+/// meanwhile, and a whole one follows.
+#[derive(Debug)]
+pub struct InUse {
+    lease: Arc<Lease>,
+    length: Duration,
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        // In one step, so that nobody sees the old end without this use.
+        let mut term = self.lease.0.lock().unwrap();
+        term.end = Instant::now() + self.length;
+        term.uses -= 1;
     }
 }
 
@@ -800,11 +835,39 @@ impl StateManager {
         }
     }
 
+    /// The client that this state ID belongs to sent a request (RFC 7530 §9.5):
+    /// its lease is renewed now and when the result is dropped, and does not end
+    /// between. None for a special state ID, and for one that nobody here has.
+    /// Unlike RENEW it removes nobody: that looks at other clients too.
+    pub fn use_state(&self, stateid: &StateId) -> Option<InUse> {
+        if is_special(stateid) {
+            return None;
+        }
+        let other = &stateid.other;
+        let of_lock = || self.locks.client_of(other);
+        self.use_client(self.opens.client_of(other).or_else(of_lock)?)
+    }
+
+    /// The same for a client ID.
+    pub fn use_client(&self, clientid: u64) -> Option<InUse> {
+        let b = self.bucket(clientid);
+        Some(b.clients.get(&clientid)?.lease.begin(self.lease()))
+    }
+
+    /// For tests: how many requests of this client run or wait.
+    #[doc(hidden)]
+    pub fn uses_of(&self, clientid: u64) -> u32 {
+        let b = self.bucket(clientid);
+        let uses = |c: &ClientRecord| c.lease.0.lock().unwrap().uses;
+        b.clients.get(&clientid).map_or(0, uses)
+    }
+
     /// For tests: the lease of this client is over now.
     #[doc(hidden)]
     pub fn end_lease(&self, clientid: u64) {
         let b = self.bucket(clientid);
-        *b.clients[&clientid].lease.0.lock().unwrap() = Instant::now() - Duration::from_secs(1);
+        let mut term = b.clients[&clientid].lease.0.lock().unwrap();
+        term.end = Instant::now() - Duration::from_secs(1);
     }
 
     /// Check if a client has any state (for testing).

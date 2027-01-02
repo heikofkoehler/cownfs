@@ -437,6 +437,7 @@ pub enum Op {
         mask: AttrMask,
     },
     Read {
+        stateid: StateId,
         offset: u64,
         count: u32,
     },
@@ -481,9 +482,11 @@ pub enum Op {
     SaveFh,
     RestoreFh,
     SetAttr {
+        stateid: StateId,
         attrs: Vec<(u32, Vec<u8>)>,
     },
     Write {
+        stateid: StateId,
         offset: u64,
         stable: u32,
         data: Vec<u8>,
@@ -814,14 +817,11 @@ impl Op {
                 maxcount: r.u32()?,
                 mask: AttrMask::decode(r)?,
             },
-            OP_READ => {
-                let _seqid = r.u32()?;
-                let _other = r.opaque_fixed(12)?;
-                Op::Read {
-                    offset: r.u64()?,
-                    count: r.u32()?,
-                }
-            }
+            OP_READ => Op::Read {
+                stateid: StateId::decode(r)?,
+                offset: r.u64()?,
+                count: r.u32()?,
+            },
             OP_READLINK => Op::ReadLink,
             OP_ACCESS => Op::Access { access: r.u32()? },
             OP_OPEN => {
@@ -917,16 +917,17 @@ impl Op {
             OP_SAVEFH => Op::SaveFh,
             OP_RESTOREFH => Op::RestoreFh,
             OP_SETATTR => {
-                let _stateid = StateId::decode(r)?;
+                let stateid = StateId::decode(r)?;
                 let attrs = parse_fattr(r)?;
-                Op::SetAttr { attrs }
+                Op::SetAttr { stateid, attrs }
             }
             OP_WRITE => {
-                let _stateid = StateId::decode(r)?;
+                let stateid = StateId::decode(r)?;
                 let offset = r.u64()?;
                 let stable = r.u32()?;
                 let data = r.opaque()?.to_vec();
                 Op::Write {
+                    stateid,
                     offset,
                     stable,
                     data,
@@ -1664,6 +1665,63 @@ mod tests {
             _ => panic!("wrong op: {op:?}"),
         }
         assert!(r.is_empty(), "leftover bytes after OPEN decode");
+    }
+
+    /// What the state ID names gets a new lease, see `Session::keep_client`.
+    #[test]
+    fn reads_and_writes_keep_their_state_id() {
+        let sent = StateId {
+            seqid: 7,
+            other: *b"twelve bytes",
+        };
+        let decoded = |opnum, rest: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            w.u32(opnum);
+            sent.encode(&mut w);
+            rest(&mut w);
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            let op = Op::decode(&mut r).unwrap();
+            assert!(r.is_empty(), "{op:?}");
+            op
+        };
+        let read = decoded(OP_READ, &|w| {
+            w.u64(5);
+            w.u32(6);
+        });
+        let Op::Read {
+            stateid,
+            offset: 5,
+            count: 6,
+        } = read
+        else {
+            panic!("{read:?}")
+        };
+        assert_eq!(stateid, sent);
+        let write = decoded(OP_WRITE, &|w| {
+            w.u64(5);
+            w.u32(FILE_SYNC4);
+            w.opaque(b"data");
+        });
+        let Op::Write {
+            stateid,
+            offset: 5,
+            stable: FILE_SYNC4,
+            data,
+        } = write
+        else {
+            panic!("{write:?}")
+        };
+        assert_eq!((stateid, &data[..]), (sent.clone(), &b"data"[..]));
+        let setattr = decoded(OP_SETATTR, &|w| {
+            w.u32(1);
+            w.u32(1 << FATTR4_SIZE);
+            w.opaque(&9u64.to_be_bytes());
+        });
+        let Op::SetAttr { stateid, attrs } = setattr else {
+            panic!("{setattr:?}")
+        };
+        assert_eq!((stateid, attrs.len()), (sent.clone(), 1));
     }
 
     #[test]

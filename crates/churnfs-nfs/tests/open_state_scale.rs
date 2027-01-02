@@ -50,10 +50,10 @@ fn client(sm: &StateManager, n: u64) -> u64 {
     id
 }
 
-/// The middle time of an OPEN, a look at the open, and its CLOSE, in
-/// nanoseconds, by a client that nobody else is, in volumes that have opens.
-fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
-    let mut times: [Vec<u128>; 3] = Default::default();
+/// The middle time of an OPEN, a look at the open, what a READ with its state ID
+/// does for the lease, and its CLOSE, in nanoseconds, by a client that nobody else is, in volumes that have opens.
+fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 4] {
+    let mut times: [Vec<u128>; 4] = Default::default();
     for i in 0..20_000u64 {
         let file = FileKey::live(volume(i % 1000), 1_000_000 + i);
         let seqid = 2 * i as u32;
@@ -65,8 +65,11 @@ fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
         assert!(sm.find_open(&id).is_some());
         times[1].push(t.elapsed().as_nanos());
         let t = Instant::now();
-        sm.close(&id, seqid + 1).unwrap();
+        drop(sm.use_state(&id).unwrap());
         times[2].push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        sm.close(&id, seqid + 1).unwrap();
+        times[3].push(t.elapsed().as_nanos());
     }
     times.map(|mut t| {
         t.sort();
@@ -112,7 +115,7 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
     println!(
         "{opens} opens in {volumes} volumes by {clients} clients: {each} bytes each, made in \
          {filled:?}; the opens of one volume {:?}; \
-         OPEN, find_open, CLOSE in ns: empty {empty:?}, full {full:?}",
+         OPEN, find_open, use_state, CLOSE in ns: empty {empty:?}, full {full:?}",
         times[500]
     );
     assert!(each <= 500, "{each} bytes for an open");
@@ -292,8 +295,8 @@ fn large_clients_and_busy_files() {
     assert!(!sm.has_opens(&volume(3)));
 }
 
-/// SETCLIENTID looks at the lease of every client, and RENEW at those of one
-/// part of the table.
+/// SETCLIENTID looks at the lease of every client, and RENEW, OPEN and LOCK at
+/// those of one part of the table.
 #[test]
 #[ignore = "prints numbers"]
 fn many_clients() {
@@ -319,9 +322,34 @@ fn many_clients() {
         sm.renew(*id).unwrap();
         t.elapsed()
     };
+    let (mut opens, mut locks) = (Vec::new(), Vec::new());
+    for (ino, &cid) in ids.iter().enumerate() {
+        let file = FileKey::live(volume(0), ino as u64);
+        let t = Instant::now();
+        let o = sm.open(1, cid, b"o".to_vec(), file, 3, 0, false);
+        opens.push(t.elapsed());
+        let args = LockArgs {
+            locker: Locker::New {
+                open: &o.unwrap().stateid,
+                client: Some(cid),
+                owner: b"l",
+                seqid: 1,
+            },
+            file,
+            locktype: 2,
+            offset: 0,
+            length: 1,
+            reclaim: false,
+        };
+        let t = Instant::now();
+        sm.lock_step(2, args).unwrap();
+        locks.push(t.elapsed());
+    }
     println!(
-        "{clients} clients: {each} bytes each, SETCLIENTID {:?}, RENEW {:?}",
+        "{clients} clients: {each} bytes each, SETCLIENTID {:?}, RENEW {:?}, OPEN {:?}, LOCK {:?}",
         middle((0..1000).map(register).collect()),
-        middle(ids.iter().map(renew).collect())
+        middle(ids.iter().map(renew).collect()),
+        middle(opens),
+        middle(locks)
     );
 }

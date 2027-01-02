@@ -602,7 +602,9 @@ another client asks for them, but not before one lease after the end of the
 outage. A commit that is only slow does not count, but
 one that takes longer than 10 s does, before any request has failed. While
 commits take longer than that one after another, the locks of dead clients are
-not freed.
+not freed. A client whose own request waits keeps its lease in any case, also in a
+slow commit, and for one lease after the reply
+([which requests count](v40-state-partitioning.md#46-lease-renewals)).
 
 **Ownership** goes first. An owner that cannot confirm that it still has the
 volume stops answering in time, outage or not (see
