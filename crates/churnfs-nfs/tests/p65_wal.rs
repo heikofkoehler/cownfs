@@ -264,7 +264,7 @@ fn wal_of_another_version_stops_the_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = format!(
-        "error: state WAL {}: open state of version 1, this build reads 5: \
+        "error: state WAL {}: open state of version 1, this build reads 6: \
          delete the file or start the build that wrote it",
         wal.display()
     );

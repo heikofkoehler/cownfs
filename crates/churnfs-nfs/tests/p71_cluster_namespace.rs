@@ -520,7 +520,8 @@ fn clients_reclaim_after_a_takeover() {
     });
     assert!(!n2.noted("no grace period"));
     let mut c = NfsClient::connect(&n2.addr);
-    assert_ne!(establish_client(&mut c, b"d"), old);
+    let here = establish_client(&mut c, b"d");
+    assert_ne!(here, old);
     let status = |c: &mut NfsClient, op: &dyn Fn(&mut Ops)| {
         let mut ops = Ops::new();
         ops.putfh(&ua, ino);
@@ -531,7 +532,25 @@ fn clients_reclaim_after_a_takeover() {
         status(&mut c, &|o| o.renew(old)),
         nfs4::NFS4ERR_STALE_CLIENTID
     );
-    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023); // STALE_STATEID
+    // STALE_STATEID says that the server started again. Node n2 did not, for a
+    // client that is known there: EXPIRED, and its other files go on.
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10011);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ino);
+    ops.open_reclaim(here, b"o", 1);
+    let Reply::Open { stateid: of_here } = c.check_ok(b"open", ops)[1] else {
+        panic!("no open");
+    };
+    // Who registered on another connection is not known on this one, until it
+    // names something it has here.
+    drop(c);
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023);
+    assert_eq!(status(&mut c, &|o| o.read_as(&of_here, 0, 1)), 0);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10011);
+    drop(c);
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023);
     let new = establish_client(&mut c, b"c");
     assert_eq!(
         status(&mut c, &|o| o.open_reclaim(new, b"o", 3)),
@@ -578,14 +597,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x05"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x06"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
         n3.agent.owned_volume() == Some(test_id("va"))
     });
-    assert!(n3.noted("open state of version 1, this build reads 5); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 6); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");

@@ -1065,13 +1065,19 @@ pub fn serve(addr: &str, shared: Shared) -> Result<(), ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfs4::StateId;
     use std::io::Error;
 
     #[test]
     fn what_changes_something_is_cached() {
         let fh = || Op::PutRootFh;
         let compound = |ops| Compound { tag: b"", ops };
+        let stateid = || StateId {
+            seqid: 0,
+            other: [0; 12],
+        };
         let read = Op::Read {
+            stateid: stateid(),
             offset: 0,
             count: 1,
         };
@@ -1083,6 +1089,7 @@ mod tests {
             count: 0,
         };
         let write = Op::Write {
+            stateid: stateid(),
             offset: 0,
             stable: 0,
             data: Vec::new(),

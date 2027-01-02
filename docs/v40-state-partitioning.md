@@ -64,7 +64,8 @@ Consequences, all acceptable:
 Built. Each table is split into 64 parts with a lock each:
 
 - **Clients, by client ID.** With a client are its open owners, its lock owners, and the
-  lists of its opens and locks, so that they go when its lease ends.
+  lists of its opens and locks, so that they go when its lease ends. The lease is an
+  object of its own, which records of one client can share (§4.6).
 - **Opens, by volume, then by file.** OPEN compares share modes with the other opens of
   the same file, also with those of other owners of the same client. All opens of a
   volume are found without a look at others, and a volume or file without opens has
@@ -85,7 +86,15 @@ Mac, release build, without the network and the filesystem). Opens of one file a
 looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
 0.2 ms with 100,000. A LOCK takes 1.1 µs with its step and looks only at the locks of its
 file, a LOCKU 0.8 µs, and the CLOSE of a file with a lock 1.6 µs. An owner with a lock in
-one file takes about 600 bytes.
+one file takes about 600 bytes. A READ or WRITE takes 0.1 µs to renew the lease, with a
+million opens as with few. A client takes 900 bytes.
+
+Many clients make some requests slower, since these look for expired leases.
+SETCLIENTID looks at all clients: 0.25 ms with 20,000 of them. RENEW, OPEN and LOCK look
+at the 64th part that their client is in, which is locked meanwhile, also for a READ or
+WRITE: with 20,000 clients that makes an OPEN 4 µs and a LOCK or RENEW 3 µs. It grows with
+the number of clients; [item 6.5](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m)
+has the numbers for more and the remedy.
 
 Expired leases are removed as requests come in: an operation cleans the part of
 its client, SETCLIENTID cleans all of them, and an OPEN or LOCK that an expired client is
@@ -167,7 +176,9 @@ shards — the same answer as the data path.
   starts at a random number too. The server id comes from `--server-id`, else from a
   hash of `--node-id`, else it is random, as always with `--cluster`.
 - A process that gets state from another one (the log of §4.3, the WAL of §4.4, a
-  planned move) keeps the IDs in it and issues new ones of its own.
+  planned move) keeps the IDs in it and issues new ones of its own. After a move it
+  keeps the generations of state IDs **per volume**, the newest 16 of them: those of an
+  older one get `STALE_STATEID` or, from a client it knows, `EXPIRED`.
 
 An ID from a dead primary fails clean with `STALE_CLIENTID` or `STALE_STATEID`
 instead of aliasing a new holder's state. What a client sees is in
@@ -187,7 +198,7 @@ derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
-Both sides name the version of the records first (5 today). If they differ, each says
+Both sides name the version of the records first (6 today). If they differ, each says
 so once, and the standby stops to follow and is not promoted: it has no state
 that clients could rely on. Update the standby before the primary, and start it
 again after the primary. A standby of version 1 sees only a primary with nothing
@@ -233,7 +244,11 @@ exists). Make it survivable:
 - **Bounded grace window** (RFC 7530 §8.4, built): after a start the server
   accepts reclaims of OPEN and LOCK for `--grace-period-secs` (default 90). New
   opens and locks get `NFS4ERR_GRACE` until then, and a reclaim after it gets
-  `NFS4ERR_NO_GRACE`.
+  `NFS4ERR_NO_GRACE`. Each volume has a period of its own, and only while it runs
+  ([state/grace.rs](../crates/churnfs-nfs/src/state/grace.rs)). The period is looked at
+  again under the lock of the file, so no reclaim can come after a new lock. What
+  follows from a move is in
+  [architecture.md](architecture.md#when-a-volume-changes-its-owner).
 - **Server-side shedding, not collapsing** (not built): when the reclaim queue
   exceeds a threshold, return `DELAY` rather than melting. Clients already back
   off on `DELAY`.
@@ -245,7 +260,10 @@ exists). Make it survivable:
   together; a request is answered when its record is stored. After a crash, a torn end
   of the file is cut off. If a write fails, the server says so once, empties the file
   and goes on without it, so that clients reclaim after the next start. A file of
-  another version stops the start with a message. The file is never compacted:
+  another version stops the start with a message. If the volume [may have lost
+  changes](architecture.md#when-a-volume-changes-its-owner), the server empties the file
+  instead of replaying it: a client would go on with its old lock and never ask for it
+  again. The file is never compacted:
   delete it while the server is stopped if it gets too large, and clients reclaim.
 
 ### 4.5 Lock manager
@@ -257,9 +275,36 @@ payoff of partition-by-shard. Lock records ride the same change log as
 opens (§4.3), so failover preserves them: a replay does the same with a range as the
 server did.
 
-### 4.6 Lease renewals at fleet scale
+### 4.6 Lease renewals
 
-90s lease × 100M clients ≈ 1.1M renewals/sec fleet-wide at perfect pacing
+**Which requests renew.** RENEW, and as RFC 7530 §9.5 says every operation that names an
+open or a lock by its state ID (READ, WRITE, SETATTR, CLOSE, OPEN_DOWNGRADE, LOCK, LOCKU),
+and OPEN by its client ID. Also if the operation then fails: the client is alive. So a
+client that only reads or writes needs no RENEW.
+
+- The lease is renewed when the operation begins, and again when the reply of the request
+  may be sent. **Between the two it does not end**, however long the request waits for
+  the store or for a commit ([state/clients.rs](../crates/churnfs-nfs/src/state/clients.rs),
+  `InUse`). If the client closes its connection meanwhile, that holds until the commit ends.
+- After a move, a host can have two IDs at the new owner: the one that came along with the
+  volume, and its own. If both have the same verifier, they share one lease: a renewal or
+  a request with either ID keeps what the host has under both. IDs of which neither came
+  by a move are never put together.
+- A late one counts like a late RENEW: as long as the client is known, nobody else got
+  its locks.
+- The special state IDs (all bits 0 or 1) name no client and renew nothing. Nor does an ID
+  that is not known here: of another start, of an expired client, or made up.
+- READ, WRITE and SETATTR look at the state ID for the lease only. They refuse none, and
+  do not compare its number, its file or the mode of its open ([item
+  6.4](plan-items.md#64-refuse-io-with-an-expired-state-id-m)).
+- GETATTR, LOOKUP, COMMIT and others without a state ID or client ID renew nothing, nor
+  does a request that was refused before it began.
+
+A renewal by state ID takes the small table with this ID, the part of the table with this
+client, and the lease itself. Unlike RENEW it looks at no other client.
+
+**At fleet scale.** 90s lease × 100M clients ≈ 1.1M renewals/sec fleet-wide at perfect
+pacing
 — but renewals are per shard server, so per-server it's
 (clients-per-server)/90. At a 200K client cap that's ~2.2K/s of tiny RPCs:
 noise. Keep 90s (RFC's suggestion); consider 5 min later to halve it.
@@ -305,12 +350,13 @@ promotion of §4.3, and the drain in the third is not built.
 | IDs that name the server process (§4.2) | Built | `p94_stale_clients`, `p63_failover` |
 | Tables (§4.1) | Built. The order of locks is at the top of [state/mod.rs](../crates/churnfs-nfs/src/state/mod.rs) | `p97_open_state`, `open_state_scale` |
 | Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
+| Leases (§4.6) | Built | `p11_state`, `p88_outage`, `p99_use_renews` |
 | Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
 | Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.8 to 4.10).
+[plan](plan.md) (item 4.8).
 
 ## 8. Open questions
 

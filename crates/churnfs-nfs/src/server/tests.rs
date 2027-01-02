@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use crate::nfs4::{
-    Compound, FileHandle, Op, StateId, FATTR4_SIZE, FATTR4_TYPE, NFS4ERR_BADSESSION,
-    NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE,
-    OP_PUTFH, UNCHECKED4, UNSTABLE4,
+    Compound, FileHandle, Op, SnapFileHandle, StateId, FATTR4_SIZE, FATTR4_TYPE,
+    NFS4ERR_BADSESSION, NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK,
+    OPEN4_CREATE, OP_PUTFH, UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
 use churnfs_object::keys::test_id;
@@ -216,6 +216,10 @@ fn ops_use_the_volume_of_the_handle() {
     let mut s = session(&shared);
     ok(&mut s, &[put(y.uuid(), ino)]);
     let write = Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
         offset: 0,
         stable: UNSTABLE4,
         data: b"NEW!".to_vec(),
@@ -255,6 +259,51 @@ fn ops_use_the_volume_of_the_handle() {
     assert_eq!(open(x.uuid(), 1), NFS4_OK);
     assert_eq!(open(y.uuid(), 2), NFS4_OK);
     assert_eq!(open(x.uuid(), 3), NFS4ERR_SHARE_DENIED);
+}
+
+/// The number of a live file may be one that a file in a snapshot had in the
+/// open state, where the snapshot was once in the high half of it.
+#[test]
+fn a_file_in_a_snapshot_is_no_live_one() {
+    let (shared, x, _, ino) = two_volumes();
+    let (snap, live) = {
+        let mut fs = x.fs.write().unwrap();
+        let snap = fs.snapshot_create(b"s").unwrap();
+        let free = (snap << 32 | ino) - fs.debug_use_numbers(0).unwrap().start;
+        fs.debug_use_numbers(free).unwrap();
+        (snap, fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap())
+    };
+    assert_eq!(live, snap << 32 | ino);
+    let mut s = session(&shared);
+    let mut open = |from: Op, n: u8, name: &[u8]| {
+        let clientid = client(&shared, [n; 8], vec![n]);
+        ok(&mut s, &[from]);
+        let r = s.exec(&Op::Open {
+            seqid: 1,
+            clientid,
+            owner: b"o".to_vec(),
+            share_access: 1,
+            share_deny: 3,
+            opentype: 0,
+            createmode: 0,
+            createattrs: Vec::new(),
+            createverf: [0; 8],
+            claim_type: 0,
+            filename: name.to_vec(),
+        });
+        r.status
+    };
+    let in_snapshot = || {
+        Op::PutFh(AnyFileHandle::Snap(SnapFileHandle {
+            fs_uuid: x.uuid(),
+            snap_id: snap as u32,
+            inode: ROOT_INO,
+        }))
+    };
+    assert_eq!(open(in_snapshot(), 1, b"f"), NFS4_OK);
+    assert_eq!(open(put(x.uuid(), ROOT_INO), 2, b"g"), NFS4_OK);
+    assert_eq!(open(in_snapshot(), 3, b"f"), NFS4ERR_SHARE_DENIED);
+    assert_eq!(shared.state.opens_of(&x.uuid()).len(), 2);
 }
 
 /// A client that is registered and confirmed.
@@ -808,4 +857,54 @@ fn readahead_grows_over_cold_reads() {
     let slot = shared.slot();
     let fs = slot.fs.read().unwrap();
     assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
+}
+
+/// A READ or WRITE that waits for the volume keeps its client, and the reply
+/// begins a whole lease.
+#[test]
+fn a_waiting_request_keeps_its_client() {
+    let (shared, x, _, ino) = two_volumes();
+    let state = &shared.state;
+    let (client, confirm) = state.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+    state.confirm(client, confirm, 0).unwrap();
+    let file = FileKey::live(x.uuid(), ino);
+    let open = state.open(1, client, b"o".to_vec(), file, 3, 0, false);
+    let stateid = open.unwrap().stateid;
+    let read = Op::Read {
+        stateid: stateid.clone(),
+        offset: 0,
+        count: 4,
+    };
+    let write = Op::Write {
+        stateid,
+        offset: 0,
+        stable: UNSTABLE4,
+        data: b"data".to_vec(),
+    };
+    for op in [read, write] {
+        let mut s = session(&shared);
+        ok(&mut s, &[put(x.uuid(), ino)]);
+        let lock = x.fs.write().unwrap();
+        let ops = [op.clone()];
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            s.run_each(&ops, &mut out);
+            (out[0].status, s)
+        });
+        let begin = Instant::now();
+        while state.uses_of(client) == 0 {
+            assert!(begin.elapsed() < LIMIT, "{op:?} is no use");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.end_lease(client);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+        drop(lock);
+        let (status, s) = t.join().unwrap();
+        assert_eq!(status, NFS4_OK, "{op:?}");
+        drop(s);
+        assert_eq!(state.uses_of(client), 0);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+    }
 }
