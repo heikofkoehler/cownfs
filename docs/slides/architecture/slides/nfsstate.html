@@ -3,7 +3,7 @@
 <h2>The server tracks opens and locks, under a lease</h2>
 <div class="stage">
 <svg class="draw" width="1000" height="600" viewBox="0 0 1000 600" aria-label="A client has open owners and lock owners, which refer to a file"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M480 130V180M220 180H740M220 180V230M740 180V230M220 390V450M740 390V450"/></g></svg>
-<div class="bx ink" style="left:160px;top:0;width:640px;height:130px"><h3>Client ID</h3><p>Confirmed in two steps, kept alive by every request that names it or its state</p></div>
+<div class="bx ink" style="left:160px;top:0;width:640px;height:130px"><h3>Client ID</h3><p>Confirmed in two steps, renewed by each use</p></div>
 <div class="bx blue" style="left:0;top:230px;width:450px;height:160px"><h3>Open owner</h3><p>Access and deny modes, a state ID, a sequence number</p></div>
 <div class="bx blue" style="left:510px;top:230px;width:450px;height:160px"><h3>Lock owner</h3><p>Read or write lock on a byte range, with its own state ID</p></div>
 <div class="bx" style="left:0;top:450px;width:960px;height:110px;padding:18px 28px"><h3>File</h3><p style="margin-top:2px">Conflicts are checked here, across all clients</p></div>
