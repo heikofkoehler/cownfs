@@ -796,7 +796,12 @@ impl Session {
         }
     }
 
-    fn ns_absent_getattr(&self, cl: &ClusterView, uuid: &[u8; 16], mask: &AttrMask) -> OpResult {
+    fn ns_absent_getattr(
+        &mut self,
+        cl: &ClusterView,
+        uuid: &[u8; 16],
+        mask: &AttrMask,
+    ) -> OpResult {
         // As knfsd does: a request that names fs_locations or
         // rdattr_error gets just the attributes an absent filesystem has
         // (Linux asks its whole set plus fs_locations when it follows a
@@ -817,6 +822,7 @@ impl Session {
             // Nobody serves it right now (a takeover is under way).
             return OpResult::err(OP_GETATTR, NFS4ERR_DELAY);
         }
+        self.located = mask.wants(FATTR4_FS_LOCATIONS);
         let mut w = Writer::new();
         absent_entry_attrs(mask, &attrs, &mut w);
         OpResult::ok(OP_GETATTR, w.into_bytes())

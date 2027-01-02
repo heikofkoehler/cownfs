@@ -546,6 +546,10 @@ struct Session {
     /// volume this node does not serve (then `cfh` is None).
     ns_cfh: Option<ns_exec::NsFh>,
     ns_saved: Option<ns_exec::NsFh>,
+    /// This compound got the place of a volume that is served elsewhere. Its
+    /// RENEW says that the client knows now (RFC 7530 §8), and renews nothing
+    /// here.
+    located: bool,
     /// Saved filehandle (SAVEFH/RESTOREFH).
     saved_fh: Option<Fh>,
     /// The volume `saved_fh` is in.
@@ -636,6 +640,7 @@ impl Session {
             saved_slot: None,
             ns_cfh: None,
             ns_saved: None,
+            located: false,
             session41: None,
             client_addr: addr,
             client_ip: ip,
@@ -685,6 +690,7 @@ impl Session {
         self.saved_slot = None;
         self.ns_cfh = None;
         self.ns_saved = None;
+        self.located = false;
         self.used.clear();
     }
 

@@ -887,6 +887,9 @@ impl Session {
     fn op_renew(&mut self, clientid: u64) -> OpResult {
         match self.shared.state.renew(clientid) {
             Ok(()) => OpResult::ok(OP_RENEW, Vec::new()),
+            // Linux takes an error here for the end of the move, and every
+            // later MOVED of this mount for an I/O error.
+            Err(_) if self.located => OpResult::ok(OP_RENEW, Vec::new()),
             Err(status) => OpResult::err(OP_RENEW, status),
         }
     }
