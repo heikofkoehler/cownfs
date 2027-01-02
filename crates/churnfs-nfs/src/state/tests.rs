@@ -2382,54 +2382,6 @@ fn a_new_start_ends_what_still_runs() {
     assert!(!lives(&sm, first));
 }
 
-/// Opens that came by a move live by the use of the volume: the client renews
-/// only the ID that it has here.
-#[test]
-fn moved_state_lives_by_its_use() {
-    let from = StateManager::new();
-    let moved = client(&from, [1; 8], b"x".to_vec());
-    let open = open_of(&from, moved, key(1)).unwrap();
-    let to = StateManager::new();
-    let known = client(&to, [1; 8], b"x".to_vec());
-    to.import_records(&from.export_records());
-    to.end_lease(moved);
-    to.end_lease(known);
-    drop(to.use_state(&open).unwrap());
-    assert!(lives(&to, moved));
-    assert!(to.renew(known).is_err(), "the other ID was not used");
-}
-
-/// What item 4.10 does with two IDs of one client: one lease for both.
-#[test]
-fn records_can_share_a_lease() {
-    let sm = StateManager::new();
-    let known = client(&sm, [1; 8], b"x".to_vec());
-    let moved = client(&sm, [1; 8], b"y".to_vec());
-    let opens = [(known, 1), (moved, 2)].map(|(cid, ino)| open_of(&sm, cid, key(ino)).unwrap());
-    let lease = Arc::clone(&sm.bucket(known).clients[&known].lease);
-    let client = |b: &mut Bucket| b.clients.get_mut(&moved).unwrap().lease = lease;
-    client(&mut sm.bucket(moved));
-    let both = |live: bool| {
-        sm.reap_expired();
-        let have = [known, moved].map(|cid| sm.client_has_state(cid));
-        assert_eq!(have, [live; 2]);
-    };
-    for cid in [known, moved] {
-        sm.end_lease(known);
-        sm.renew(cid).unwrap();
-        both(true);
-    }
-    for open in &opens {
-        let runs = sm.use_state(open).unwrap();
-        sm.end_lease(known);
-        both(true);
-        drop(runs);
-        both(true);
-    }
-    sm.end_lease(moved);
-    both(false);
-}
-
 /// A READ must not wait for a lock that all clients share.
 #[test]
 fn a_use_takes_no_shared_lock() {

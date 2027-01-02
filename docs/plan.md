@@ -187,7 +187,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 4.5 Open state 2 of 2 | merged | M3 |
 | 4.6 Lock range table | merged | M3 |
-| 4.7 Lock operations | – | M3 |
+| 4.7 Lock operations | merged | M3 |
 | 4.9 Lease renewal | merged | M3 |
 | 4.10 Grace period per volume | merged | M3 |
 | 4.8 LOCKT, RELEASE_LOCKOWNER | – | M4 |

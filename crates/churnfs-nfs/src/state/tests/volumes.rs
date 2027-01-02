@@ -570,6 +570,45 @@ fn two_ids_of_a_client_live_together() {
     }
 }
 
+/// A host that only reads or writes, in the volume that moved or in another
+/// one, keeps what it has under both of its IDs.
+#[test]
+fn a_use_of_either_id_keeps_both() {
+    for moved_first in [false, true] {
+        let from = StateManager::new();
+        let old = client(&from, [1; 8], b"at the first".to_vec());
+        let moved = open(&from, old, b"o", key(1)).unwrap();
+        lock(&from, &moved, key(1), false).unwrap();
+        let sm = StateManager::new();
+        if moved_first {
+            hand_over(&from, &sm, &VOL);
+        }
+        let new = client(&sm, [1; 8], b"at the second".to_vec());
+        let there = FileKey::live(OTHER, 2);
+        let own_lock = lock_at(&sm, new, b"l", there, WRITE_LT, 0, 9).unwrap();
+        let own = open_of(&sm, new, there).unwrap();
+        if !moved_first {
+            hand_over(&from, &sm, &VOL);
+        }
+        let both = |live: bool| {
+            sm.reap_expired();
+            let have = [old, new].map(|cid| sm.client_has_state(cid));
+            assert_eq!(have, [live; 2], "{moved_first}");
+        };
+        for id in [&moved, &own, &own_lock] {
+            sm.end_lease(old);
+            let runs = sm.use_state(id).unwrap();
+            sm.end_lease(new);
+            both(true);
+            drop(runs);
+            both(true);
+        }
+        sm.end_lease(new);
+        both(false);
+        assert!(!sm.has_locks(&VOL));
+    }
+}
+
 /// Two clients that registered at one server are two, whatever they call
 /// themselves, also after its log was read.
 #[test]

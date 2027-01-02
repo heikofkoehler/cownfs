@@ -58,11 +58,12 @@ impl Lease {
         (term.uses == 0 && term.end < now).then_some(term.end)
     }
 
-    fn begin(self: &Arc<Self>, length: Duration) -> InUse {
+    fn begin(self: &Arc<Self>, client: u64, length: Duration) -> InUse {
         let mut term = self.0.lock().unwrap();
         term.end = Instant::now() + length;
         term.uses += 1;
         InUse {
+            client,
             lease: Arc::clone(self),
             length,
         }
@@ -73,6 +74,8 @@ impl Lease {
 /// meanwhile, and a whole one follows.
 #[derive(Debug)]
 pub struct InUse {
+    /// The ID that the request named, or that its state ID belongs to.
+    pub client: u64,
     lease: Arc<Lease>,
     length: Duration,
 }
@@ -851,7 +854,12 @@ impl StateManager {
     /// The same for a client ID.
     pub fn use_client(&self, clientid: u64) -> Option<InUse> {
         let b = self.bucket(clientid);
-        Some(b.clients.get(&clientid)?.lease.begin(self.lease()))
+        Some(
+            b.clients
+                .get(&clientid)?
+                .lease
+                .begin(clientid, self.lease()),
+        )
     }
 
     /// For tests: how many requests of this client run or wait.

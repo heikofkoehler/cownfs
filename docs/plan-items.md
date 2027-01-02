@@ -627,7 +627,7 @@ From 4.9: both name a client ID, so they renew its lease (RFC 7530 §9.5): add t
 
 A client that only streams could lose its locks.
 
-nfs/nfs4.rs, state/clients.rs, server/{exec,waiting}.rs. PS-13. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals). `Session::keep_client` is the one place that decides which client a request keeps, and `InUse` keeps it. What READ, WRITE and SETATTR do not check is in 6.4; what is left after a move is in 4.10.
+nfs/nfs4.rs, state/clients.rs, server/{exec,waiting}.rs. PS-13. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals). `Session::keep_client` is the one place that decides which client a request keeps, and `InUse` keeps it. What READ, WRITE and SETATTR do not check is in 6.4. After a move the two IDs of a host share a lease (4.10).
 
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
@@ -645,7 +645,7 @@ nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layout
 
 Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
-From 4.9: at the target, every operation with a state ID that came by the move renews the client with the old ID (`StateManager::use_state`), so a volume that is read or written needs nothing more. A file that is only open or locked does: the target gets RENEW for the new ID only. For that two records can share one lease: after the import, and before the volume is served, give the moved one that of the known one (`moved.lease = Arc::clone(&known.lease)`; take it under the bucket of the known client and release that first, since nobody holds two). From then on a RENEW or a use of either ID renews both, and a request that runs keeps both; the test `records_can_share_a_lease` does it. If the known client starts again, it gets a new lease, and the moved record ends after one more. Set no lease in another way than by `renew` or `Lease::new`. At the source, requests that name the moved state renew the client until that state is dropped, and nothing after that. A request that runs holds a lease and no open, so it holds up no export and no drop.
+Two records share a lease from the moment the second one is known: `apply` does it for a record that came by a move, `confirm` for a client that registers later. Set no lease in another way than by `renew` or `Lease::new`, and never replace that of a known record: requests that run count on it.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -735,6 +735,8 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
 
 The same happens to more clients once the process goes on after a move: node A hands a volume to B, B crashes, and A takes it back. Every state ID that A itself has issued for the volume then gets `EXPIRED` in the grace period, also on a new connection, and RENEW is answered with OK while the lease at A lives. So nobody reclaims, and all locks of the volume are lost although nobody else can have them. That is safe, but with two or three nodes it is the usual way back. A possible repair: while a volume is in a grace period that began with a crash, answer `STALE_STATEID` for state IDs of its earlier time here (`missing_state`), unless the client is known on this connection.
+
+A record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. One that holds nothing any more could go with the volume (`drop_volume`).
 
 A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
 
