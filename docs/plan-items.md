@@ -332,7 +332,7 @@ As built (3.28a): `e2e/measure.sh`, described in [benchmark.md](benchmark.md#vol
 - *Outage*: a second toxic on the same proxy while `unpack` runs. Use the soft mount that is there. It gives up 60 s after the connection is gone, but waits as long as the server lives: with a store that was silent for 150 s (toxic `timeout`, 4 unpackers, Linux 6.8.0-117, 2027-01-01) no tar reported an error, and the run went on and passed. Give `--stall` more than the outage, since without a commit for 120 s the tool ends the run. Bring the store back before the client unmounts.
 - *Write-once audit*: RustFS 1.0.7 has versioning (tried on 2027-01-01). Two PUTs of one key show as two versions in `GET ?versions`, a PUT refused by `If-None-Match` as none, and a delete leaves the version and adds a marker. So switch it on in `rustfs-init`, and at the end no key of a segment, page, pack or manifest may have two `Version` entries. The request log is not needed.
 - *Objects after the unpack*: the tool counts when the server has stopped, and the GC delay is not over then. 'Under 1,000 objects' needs a second count after the delay.
-- *Final run*: `e2e/measure.sh` as it is, then with the new options. Before it, repair the server that is [killed for memory](#415-process-wide-budgets-for-cache-dirty-data-uploads-and-background-work-m) on this load, as a small item of its own, and read the files back once without the restart too: with it the run cannot show that fault.
+- *Final run*: `e2e/measure.sh` as it is, then with the new options. Use `--warm` too, which shows whether [3.40](#340-memory-of-a-server-that-reads-back-what-it-stored-s) holds.
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -495,6 +495,14 @@ core, object and nfs tests, nightly.yml, e2e. Merges before 3.28b and 4.19, whic
 Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-find-a-wrong-design) over the whole server in one process, with a simulated disk, store and clock. Seeds can be repeated. A short run in the PR checks, a long one each night. Each rule is switched off once, and the test must find it: the mark, the epoch, the barrier, the new ID after damage, the check of the lease, the skip of the numbers, the 10 s. In e2e: `kill -9` and start on the same disk under load, 20 times, nothing lost and no takeover; the same with the disk removed; a pause of 20 s.
 
 ## M4. Client state is right, and a volume is open only while it is used
+
+### 3.40 Memory of a server that reads back what it stored (S)
+
+A server with 1.5 GiB was killed for memory, although its segment cache is limited to 512 MiB. Found by 3.28a.
+
+64 users read back 80,000 files of 4 KiB right after they wrote them. In all three tries, one of them on a491065, memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the cache stayed at 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments, which have 0.3 MB on average here, between those that are still in use. Since 4.20 the server sets that threshold to 4 MiB itself (`limit_heaps`) and has fewer heaps. It then survived one run, with at most 1.53 of its 1.61 GB, 0.73 GB before it read: not repaired.
+
+object/segcache.rs, nfs/server/conn.rs (`limit_heaps`). First find out what the memory is, then choose between a lower threshold, buffers of a few fixed sizes, and a cache that maps its own memory. Large requests must not get slower: 4.20 has the measurement. `e2e/measure.sh --unpack 64:80000:0 --warm` repeats the fault. Test: memory outside the page cache stays below the limits that are set plus 30%, also after the cache was replaced ten times by segments of other sizes.
 
 ### 4.1 Correct errors for unknown operations (S)
 
@@ -674,7 +682,7 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
-Known limit, from 3.28a: **a server with 1.5 GiB is killed for memory** when 64 users read back 80,000 files of 4 KiB right after they wrote them. It happened in all three tries, one of them on a491065. Memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the segment cache stayed at its 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments. One `mallopt(M_MMAP_THRESHOLD, …)` at the start of churnfs-server may be enough, and need not wait for this item. `e2e/measure.sh` starts the server again before it reads the files back, so it does not show this; take `unpack` and `verify` without the stop between them to repeat it.
+From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 

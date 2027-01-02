@@ -167,6 +167,7 @@ the bucket and compared. **No figures are recorded yet**: they need a quiet mach
 caffeinate -i e2e/measure.sh 2>&1 | tee measure.log   # all of it, about 45 minutes (calculated)
 e2e/measure.sh --quick                                # small sizes, about 1.5 minutes
 e2e/measure.sh --unpack 1:80000:0                     # one client, all files: half an hour to an hour
+e2e/measure.sh --unpack 64:80000:0 --warm             # also read back from the running server
 ```
 
 It ends with two tables to paste in here. The [e2e README](../e2e/README.md#measurements)

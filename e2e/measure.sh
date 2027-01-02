@@ -11,6 +11,8 @@
 #                  --limit SECS    for one unpack (default 7200)
 #                  --stall SECS    an unpack fails after this time without a
 #                                  commit (default 120)
+#                  --warm          read the files back once more before the
+#                                  server stops, as a user would
 #   e2e/measure.sh --down          remove what a killed run left
 #
 # The tables go to stdout, all else to stderr. Exit 0: all passed; 1: something
@@ -28,12 +30,13 @@ LEVEL=s3
 
 usage() { echo "$*" >&2; exit 2; }
 
-QUICK=0; DISK=0; RUNS=""; LIMIT=7200; STALL=120; DOWN=0
+QUICK=0; DISK=0; RUNS=""; LIMIT=7200; STALL=120; DOWN=0; WARM=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --quick) QUICK=1 ;;
     --disk) DISK=1 ;;
     --down) DOWN=1 ;;
+    --warm) WARM=1 ;;
     --unpack)
       [[ "${2:-}" =~ ^[1-9][0-9]*:[1-9][0-9]*:(0|[1-9][0-9]*)$ ]] || usage "--unpack needs UNPACKERS:FILES:MILLISECONDS"
       IFS=: read -r u n ms <<< "$2"
@@ -256,6 +259,14 @@ unpack() {  # unpack <unpackers> <files> <delay>
   say "  $secs s"
   if [[ $ms -gt 0 ]]; then
     bg "${DC[@]}" exec -T toxiproxy /toxiproxy-cli toxic remove -n slow store || problem "could not remove the delay"
+  fi
+
+  # The caches of the server are full of what it just stored.
+  if [[ $WARM -eq 1 ]]; then
+    say "  reading it back from the running server"
+    watched "$TMP/out" verify "$u" "$each" $((LIMIT > 1500 ? LIMIT : 1500)) \
+      || { docker logs --tail 20 "$id" >&2; return; }
+    say "  the server took at most $("${DC[@]}" exec -T server cat /sys/fs/cgroup/memory.peak < /dev/null 2>/dev/null) bytes"
   fi
 
   # Counted after a clean stop, when nothing is deleted any more.
