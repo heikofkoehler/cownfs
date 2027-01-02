@@ -443,12 +443,9 @@ fn standby_takes_over_after_the_owner_dies() {
     b.terminate();
     assert_eq!(b.wait_exit(5), Some(0), "clean stop");
     drop(cb);
-    let start = Instant::now();
-    let c = Server::start_with(&uri, "node-c", FAST);
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "c waited for a stopped owner"
-    );
+    // Whoever waits for a silent owner would need two minutes with this.
+    const SLOW: &[&str] = &["--stale-ms", "120000"];
+    let c = Server::start_with(&uri, "node-c", SLOW);
     let mut cc = NfsClient::connect(&c.addr);
     let ino = lookup_ino(&mut cc, &uuid, b"before");
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);

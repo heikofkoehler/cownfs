@@ -2576,24 +2576,28 @@ mod tests {
         v.wait_gc();
         let sums = v.last_manifest().table.segment_sums();
         assert!(sums.sparsest.is_some_and(|s| s <= 500), "{sums:?}");
+        assert!(v.gc.compact.queue.lock().unwrap().is_empty());
         let gets = || store.calls(BucketOp::Get) + store.calls(BucketOp::GetRange);
         let before = gets();
         for _ in 0..50 {
             fs.commit().unwrap();
             v.compact_if_due();
+            assert!(v.gc.compact.at_rest(), "it looks again");
             v.housekeep();
             v.wait_gc();
         }
         assert_eq!(gets(), before);
         assert_eq!(v.compact().unwrap(), 0);
 
-        v.gc.compact.set_credit(1 << 20);
-        for i in 0..4 {
+        let packs = || v.last_manifest().table.pack_sums().entries;
+        for i in 0..50 {
             change(&mut fs, i).unwrap();
             v.wait_gc();
+            if packs() > 0 {
+                break;
+            }
         }
-        let table = v.last_manifest().table;
-        assert!(table.pack_sums().entries > 0, "nothing was compacted");
+        assert!(packs() > 0, "nothing was compacted");
         fs.check().unwrap();
     }
 

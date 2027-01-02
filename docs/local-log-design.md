@@ -390,10 +390,12 @@ The step for inodes is the same after a restart on the same node. Replay uses th
 in the records; new files start above the skip.
 
 **Locks.** Whoever holds a lock believes that what it wrote is there. After a takeover that
-may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`;
-[decision 23](plan.md#owner-decisions)). So does every owner after it, until one of
-them has completed a grace period. Linux then fails reads and writes under such a lock with an error (from memory, to be tested in
-4.11). Opens are given back, because refusing them does not stop a client: it opens the
+may have lost changes, the new owner refuses to give locks back
+([decision 23](plan.md#owner-decisions)). So does every owner after it, until one of
+them has completed a grace period. Linux then fails reads and writes under such a lock with
+an error, until the program closes the file. The code should be `NFS4ERR_RECLAIM_BAD`: after
+`NFS4ERR_NO_GRACE` all other files of the host wait for the end of the grace period
+([L2](plan-items.md#answers-of-411a); a proposal for 4.10). Opens are given back, because refusing them does not stop a client: it opens the
 file again by name.
 
 **How much can be lost?** What was confirmed and is not in the bucket:

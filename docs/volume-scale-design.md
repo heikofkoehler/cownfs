@@ -195,10 +195,10 @@ and generation, and none of these change.
 **Listing must not open anything.** `ls` on a directory of a million volumes may
 not open a million volumes. READDIR answers a junction from the junction alone,
 with the volume's `fsid` and `NFS4ERR_MOVED` as `rdattr_error`, as it already
-does for volumes of other nodes (`ns_exec.rs:470`). From memory, Linux does not
-follow a junction for a plain `stat`, only when a path goes through it. A test
-with the kernel client has to confirm this (step V2.5). `find /` does open every
-volume it walks into; the limit and the idle close keep that bounded.
+does for volumes of other nodes (`ns_exec.rs:470`). Linux does not follow a
+junction for a plain `stat` or `ls -l`, only when a path goes through it
+([F3](plan-items.md#answers-of-411a)). `find /` does open every volume it
+walks into, also with `-xdev`; the limit and the idle close keep that bounded.
 
 ### What the server has to change
 
@@ -389,7 +389,8 @@ volume it has to place. It still places one volume per node.
    If that is this node, it opens the volume here.
 4. Otherwise it tells that node to open the volume, answers `NFS4ERR_DELAY`
    meanwhile, and refers the client once the volume has its owner. So nodes that see
-   different tables cannot send a client in circles.
+   different tables cannot send a client in circles. A `mount` command follows a single
+   referral only ([R1](plan-items.md#answers-of-411a)).
 5. It belongs to a session that is not broken yet: `NFS4ERR_DELAY`.
 
 Two nodes may try to open the same volume. The conditional create of the takeover
@@ -455,8 +456,9 @@ host that asks.
 that moves with it (decision 8, item 6.5) means millions of addresses. An address
 **per node** that a surviving node takes over is enough here, because the
 survivor can open the volumes its new clients ask for, or refer them. The number
-of addresses is then the number of nodes. How the Linux 4.0 client behaves in
-that case is open and belongs into item 6.7.
+of addresses is then the number of nodes. The Linux 4.0 client
+follows a referral for a mounted volume, with limits
+([R2, R3, R6](plan-items.md#answers-of-411a)); item 6.7 tests the takeover.
 
 **Not included:** automatic balancing of busy volumes. Idle ones move by
 themselves, because they close. A planned move (`/move`) stays for the rest.
@@ -778,7 +780,8 @@ mkdir .snapshots/before-test           # a checkpoint, in the bucket when mkdir 
 mkdir .branches/before-test/agent-7    # a fork of it
 ```
 
-What is said here about the Linux client was read in the sources of its version 6.8, not tried.
+What is said here about the Linux client was tried with version 6.8 and a fake server
+([answers of 4.11a](plan-items.md#answers-of-411a)).
 
 **Names.** `.snapshots` can be used in every directory, as today; mkdir works only in the one of the
 volume's root, since a checkpoint is always one of the whole volume. `.branches` exists only in the
@@ -804,13 +807,27 @@ target of a rename. One that is there already can still be removed or renamed aw
 root, but the fsid of the fork. Linux makes the directory an automount point and opens nothing. The
 answer is never MOVED, or Linux would begin to move the mount of P.
 
-**Looking a fork up** always answers MOVED, also if this node serves it. Linux then asks for the
+**The handle goes on answering.** The host that made the fork keeps this handle. Once the attributes
+are old, 30 s by default, it asks for them again with it, before `stat`, `ls` of the fork and `ls -l`
+of the directory above. GETATTR then gives the same attributes as mkdir did, also when the fork is in
+use on another node. MOVED would be an I/O error for the program, and Linux would begin to move the
+mount of P ([F9](plan-items.md#answers-of-411a)). So only the **name** is a referral. The handle names
+P, the key and the uuid of the entry. Nothing has to be remembered for it: whoever owns P finds the
+entry in its tree, after a restart and after a move of P. A node that no longer has P answers MOVED,
+as for every handle in P; there the mount of P does have to move. If the entry is gone, or has another
+uuid, the answer is STALE, and Linux then looks the name up again. `chmod` of a fork that is not open
+sends SETATTR with this handle to the owner of P. V4.7 has to answer it: MOVED is an I/O error there
+too (both seen on Linux 7.0).
+
+**Looking a fork up** by its name always answers MOVED, also if this node serves it. Linux then asks for the
 location, even for a plain `stat`; so neither makes the fork real. The location is a home node of the
 host, or the last owner that P's node knows. Its path is `/.volumes/<U>.<P>.<key>`, which every node
 can resolve, and its root is `/`. A path through P would lead back to P's owner, and Linux gives up
-after two referrals, one inside the other. A `mount` command with the whole path of a fork uses up
-the first of them. **Opening that path is the first use.** The rules for clients apply to it as to
-any path.
+after two referrals in a row, in a `mount` command after one
+([R1](plan-items.md#answers-of-411a)). So the node that the client is sent to serves the
+fork or holds the request, and never refers it on. **Opening that path is the first use.** `mkdir -m`
+and `install -d` do it, and recursive tools on `.branches` do it for every fork
+([F3](plan-items.md#answers-of-411a)). The rules for clients apply to it as to any path.
 
 **Waiting.** The client is not told DELAY, since Linux repeats that after 0.1 s, then 0.2 s, and so
 on up to 15 s. The request is put aside, the connection goes on, and the whole compound runs again
@@ -821,8 +838,14 @@ once the volume is served. Nothing in it changed anything.
 
 **The same call twice.** The record of a checkpoint and a fork entry hold a hash of the client's
 address, the number of the call, its credential and its content. The same call, sent again to the next
-owner, then succeeds. Linux gives a call a new number after DELAY (from memory). So a CREATE that
+owner, then succeeds. Linux gives a call a new number after DELAY
+([L1](plan-items.md#answers-of-411a)). So a CREATE that
 arrives while the volume is being opened is put aside too.
+
+**Names from other hosts.** When another host adds a name beside a fork that is entered here, Linux
+unmounts the fork once and mounts it again at the next access by path
+([F5](plan-items.md#answers-of-411a)). The change value of the directory in the answer
+cannot prevent that.
 
 **mkdir after mkdir.** Linux holds the parent directory until the reply is there. So one host makes
 the forks of a checkpoint one after the other, whatever it is mounted with. At level `local`, 1,000
@@ -1211,20 +1234,17 @@ about four beats in a row have to fail. The lease needs its own store handle wit
 short time limits, as item 3.6 plans.
 
 **Many clients after a crash.** A survivor that takes over an address gets all
-the dead node's clients at once. The limit and the referrals spread them, but
-whether a 4.0 client follows a referral for a volume it has already mounted has
-not been tested.
+the dead node's clients at once. The limit and the referrals spread them, and a
+4.0 client follows a referral for a volume it has already mounted. But nodes
+that refer mounted volumes of one host in a circle can hang it
+([proposal 3](plan-items.md#what-411a-changes)).
 
 **Not verified:**
 
 - Conditional replace on AWS S3. RustFS passes the tests: a stale version and a
   missing object are refused, and of several writers one wins.
-- The behaviour of the Linux client for `stat` on a junction and for nested
-  referrals. Both are from memory.
-- Whether the Linux client closes its connection to a node that it no longer uses, and
-  whether it follows a referral for a volume it has mounted (4.11).
-- The Linux client with checkpoints and forks by mkdir: 4.11 tries what would change the
-  design, before the formats of V4.5 are written.
+- The Linux client against churnfs itself, and other kernels than 6.8 and 7.0. What 4.11a tried
+  was a fake server.
 - All times and costs marked est., and the prices.
 - How 250,000 open volumes behave on Linux and with a real store. The measurement
   ran on macOS and in memory. V6.2 does it on RustFS, whose single disk says little

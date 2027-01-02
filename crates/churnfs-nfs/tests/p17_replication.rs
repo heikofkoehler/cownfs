@@ -271,8 +271,9 @@ fn transfer(primary: &Path, state: &Path, replica: &Path) -> ((bool, String), (b
             .output()
             .unwrap();
         let tx = result(tx);
-        // The receiver may not listen yet.
-        if !tx.1.contains("connect:") || Instant::now() > end {
+        // The receiver may not listen yet. The lock: see open_image.
+        let soon = ["connect:", "already open for writing"];
+        if !soon.iter().any(|s| tx.1.contains(s)) || Instant::now() > end {
             break tx;
         }
         std::thread::sleep(Duration::from_millis(50));

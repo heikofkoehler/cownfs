@@ -159,7 +159,8 @@ pub fn open_image(img: &std::path::Path) -> Fs {
     when_unlocked(|| Fs::open(img)).expect("open test image")
 }
 
-/// Format an image, with the same patience: it is opened again in there.
+/// Format an image, with the same patience: an image before it at the same path
+/// can have left its lock for a moment.
 pub fn format_image(img: &std::path::Path, blocks: u64) -> Fs {
     when_unlocked(|| Fs::format(img, blocks)).expect("format test image")
 }

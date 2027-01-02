@@ -467,6 +467,8 @@ From 3.34: the verdict `New` does not mean that nothing was lost; the table unde
 
 The list of volumes in the session stays until 4.16. Tests: C of the log design. The model of sessions must fail if the proof is replaced by "the lock is free" without the boot ID.
 
+From 4.11a: a program sees no error when its file went back, only the older content ([L3](#answers-of-411a)). A mkdir without a reply comes again after the restart ([L1](#answers-of-411a)). For the refusal of locks, and a client host that can crash, see 4.10.
+
 ### 3.37 Local log (4 of 5): replies from the log, `local` is the default (M)
 
 From here on a small file costs syncs of the local disk instead of requests to the bucket.
@@ -597,6 +599,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 
 From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
 
+From 4.11a: after a move the target never gets a RENEW for the old client ID ([R7](#answers-of-411a)), so use of the volume must renew the state that came with it. The source goes on getting RENEW for that ID as long as the host has another volume there. So the source must drop the state of the moved volume itself, and not wait for the lease to end.
+
 From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
 
 ### 4.10 Grace period, write verifier and moved state per volume (M)
@@ -613,37 +617,78 @@ From 4.4: `opens_of(volume)` gives the opens of one volume without a look at oth
 
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 
+From 4.11a: the client has another name at the target, and renews only its new client ID there ([R7](#answers-of-411a)). The source drops what belonged to the volume itself: its lease for the client may live on. STALE_STATEID to a client whose ID is known makes it repeat without an end ([L4](#answers-of-411a)).
+
 From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
 
-From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
+*Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets an error, `NFS4ERR_RECLAIM_BAD` by the proposal of 4.11a, since `NO_GRACE` holds up every other file of the host ([L2](#answers-of-411a)). While it is held up, `umount -f` can crash the host if it has unsaved data. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed: `ObjectVolume::end_loss` does that, and `loss` says what the newest manifest has. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
 
-*Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed: `ObjectVolume::end_loss` does that, and `loss` says what the newest manifest has. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
+From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
 The project's own client shares the server's assumptions.
 
-- **4.11a**, the questions to the Linux client: what the fake server, today's referrals and the NFS server of Linux can answer. Needs nothing. V4.5, 4.16, 4.22 and 6.5 build on the answers.
+- **4.11a**, the questions to the Linux client, asked with a fake server. *Merged.* The workflow asks each night; `DIFFERENT` or `NEW` in its output belongs here and into the checks.
 - **4.11b**: the tests of locks, of a stream and of a refused reclaim. After 3.37, 4.8, 4.9 and 4.10.
 
 e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream longer than the lease.
 
-Also questions about the Linux client on which 4.16, 4.22 and 6.5 rest, and which today's referrals can answer: does it follow a referral for a volume it has mounted, with and without an open file? Does it close its connection to a node once it has no volume there any more, and after how long? How many referrals in a row does it follow?
+Not asked yet, for 4.11b. From 4.5: which number do Linux and macOS send after each error of OPEN, CLOSE, OPEN_DOWNGRADE and LOCK, and after a reply that ends before the operation? The server accepts both possible ones, so a test should only find that no owner gets BAD_SEQID, also after DELAY, GRACE and a lost connection. From memory, not tried: Linux counts every error but those in the list of RFC 7530 §9.1.7, and starts a new owner after BAD_SEQID for an OPEN, but gives up on a CLOSE; macOS also does not count OLD_STATEID. And which modes does macOS name in OPEN_DOWNGRADE? Modes that were never opened together get INVAL now (§16.19).
 
-Also the questions on which checkpoints and forks by mkdir rest ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)). An answer can change V4.5, so they belong to 4.11a. What today's server cannot answer, a small fake server does:
+#### Answers of 4.11a
 
-- mkdir answers with a handle and another fsid than the directory has. Does the first `cd` look the name up again and follow the referral?
-- A referral with the root `/` and a path that has nothing to do with the one of the client, from a mounted volume and in a `mount` command with the whole path.
-- A fork is made and entered on host A, then host B adds a name beside it. From memory, Linux then drops the directory on A once and unmounts what is on it. What happens to a shell in there, and to a bind mount of it?
-- After a takeover of an address, is a CREATE sent again with the same number? And with which one after DELAY?
-- Which tools open a fork by accident (`ls -l`, `du`, `find`, `cp -a`), and what do `mkdir -m` and `install -d` do?
-- Does the mount appear when a program in a container opens the fork, and can it be given to another container?
+`e2e/client-questions.sh` asks them again, `--only R1` one of them ([how](../e2e/README.md#questions-to-the-linux-client)). These are from Linux 6.8.0-117 on arm64 (Ubuntu 24.04), on soft 4.0 mounts with `timeo=30,retrans=2` unless another kind is named, with coreutils 9.7, rsync 3.5.0, ktls-utils 1.0.0 and nfs-common 2.8.3. Other kernels may differ. The server is a small fake one, so they say what the client does, not what churnfs does. F9, the second volume of R7, the other mounts of R6 and the crash of L2 were seen by hand in a review, in another VM, with the same fake server; the script has the first two as checks since then. On 2027-01-02 the workflow asked Linux 7.0.0-1020-azure and 7.0.0-1018-aws on x86_64, all but `--long` ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53253901116)): R6 is worse there, a first entry takes two requests less (F8), and all else is the same. The crash of L2 was not looked for on 7.0, and two tries of T3 without a hang say nothing.
 
-From 4.5: which number do Linux and macOS send after each error of OPEN, CLOSE, OPEN_DOWNGRADE and LOCK, and after a reply that ends before the operation? The server accepts both possible ones, so a test should only find that no owner gets BAD_SEQID, also after DELAY, GRACE and a lost connection. From memory, not tried: Linux counts every error but those in the list of RFC 7530 §9.1.7, and starts a new owner after BAD_SEQID for an OPEN, but gives up on a CLOSE; macOS also does not count OLD_STATEID. And which modes does macOS name in OPEN_DOWNGRADE? Modes that were never opened together get INVAL now (§16.19).
+*Forks by mkdir:*
 
-*Local log*: what does a program see that holds a lock when the reclaim is refused, and what does one see that only has the file open when the file is gone or shorter? The log design assumes an error for the first (from memory).
+- **F1** CREATE may answer with a handle in the volume of the parent and the fsid of the fork, if `mounted_on_fileid` is there. mkdir opens nothing. The first `ls x/` or `cd x` looks the name up, gets MOVED, asks for the location, connects and mounts. This holds right after mkdir; for later see F9.
+- **F2** A location with the root `/` and a path that has nothing to do with that of the client works, from a mounted volume and in a `mount` command with the whole path.
+- **F3** With attributes that are fresh, or a server that does what F9 says, these do not open a fork `x`: `stat`, `ls -ld x`, `test -d`, a repeated `mkdir -p x`, `ls` and `ls -l` of the directory above it. These do: `ls x`, `du`, `find`, `tar`, `cp -a`, and also `install -d x` and `mkdir -m 700 x`. On `.branches`, `ls -lR`, `find`, `du -s`, `cp -a` and `rsync -a` each open **every** fork; `find -xdev` and `du -x` do too.
+- **F4** `rsync -a` of a fork that was never opened fails once with "Too many levels of symbolic links". The second try works.
+- **F5** Another host adds a name beside a fork that is entered here. At the next use of the fork by its path, where `stat` is enough, the client drops the directory and unmounts the fork. Relative paths, open files and a bind mount go on. The next access by path mounts it again, but `pwd` in a program that stayed inside fails until it does `cd` to the path. It happened once per fork made and entered through that mount: two more names changed nothing. `atomic` = 0 in the answer does not prevent it.
+- **F6** `rmdir` of an entered fork on the same host is EBUSY, and the server is not asked. After an unmount, or if it was never entered, REMOVE is sent.
+- **F7** A program in a container opens a fork too: without capabilities, in a user namespace, in a network namespace without an interface. The mount shows up outside only with shared propagation. An opened fork can be given on with a bind mount, and a bind mount of one that was never opened opens it.
+- **F8** A first entry takes 3 requests at the node of the parent, and 27 at a new node for the fork, or 21 if the host is connected to it.
+- **F9** **The handle that CREATE returned must go on answering GETATTR with attributes, never MOVED.** The host that made the fork keeps this handle, and once the attributes are old (30 s by default) it asks for them with PUTFH and GETATTR: before `stat`, `ls x`, and for each fork in `ls -l` of the directory above. If that gets MOVED, the program gets EIO, `ls -l` prints question marks, and the client begins to move the mount of the **parent** ("migration recovery failed" in its log). It was the same 30 s later. Only `cat x/hello` worked, since it looks the name up. If the handle gives the attributes of F1, `stat`, `ls`, `ls -l` and `cat` work after 40 and 70 s, and the fork is mounted. Forks that another host made have no such handle and are not affected. If the handle is STALE, `stat` and `ls` work all the same: the client looks the name up again. `chmod x` of a fork that is not open sends SETATTR with this handle to the node of the parent; with MOVED as the answer it was EIO. So V4.7 needs an answer for it. Both were asked on 7.0 only.
 
-*Access*: two questions for K1, which the NFS server of Linux can answer: does a 4.0 mount with `xprtsec=mtls` keep TLS and the certificate over a referral, and what does a program see when the handshake fails?
+*Referrals and moves:*
+
+- **R1** From a mounted volume two referrals in a row work, and the third is "Too many levels of symbolic links". In a `mount` command with the whole path only **one** works. That counts for each step of a path: forks inside forks, four deep, work both ways.
+- **R2** The client follows a referral for a volume that it has mounted, with and without open files. It asks for the location, and goes on at the target with the same handles. If the target answers EXPIRED for its opens, it opens the files again by name. `/proc/mounts` keeps the old name of the server. DELAY only delays it.
+- **R3** Each **mounted** volume that moves gets a connection of its own to the target, until it is unmounted: four volumes, five connections. Volumes that are entered by a referral share one.
+- **R4** A connection closes at once when the last mount of its node goes. The kernel unmounts a fork that nobody uses: seen after 1,045 s, with the usual `nfs_mountpoint_timeout` of 500 s. That is one run of the prototype; `--long` has not completed yet.
+- **R5** If the target does not answer, a soft mount gives EIO after about 10 s. Once it answers, the same open file works.
+- **R6** **Two volumes that change places can hang the host.** Volume 1 moves from A to B, volume 2 from B to A, and both are used at the same moment: both programs hang, also on a soft mount, with and without open files, until `umount -f`. Half a second apart both work. While it lasts, a new `mount` of one of these nodes on this host hangs too, and it did not end by itself within 200 s. The threads of the client for A and B seem to wait for each other (a reading of their stacks). A circle over three nodes, from A to B, B to C and C to A, hangs all three programs (7.0). **On 7.0 `umount -f` frees nobody**: a minute later a program still hung in both cases, and in one run its container had not ended after 20 minutes. Take it that such a host must be restarted.
+- **R7** After a move the client registers at the target under a name that contains the address of the target, so it differs from its name at the source. The target gets RENEW only for the new client ID, never for the old one. The source goes on getting it for the old one as long as the host has another volume there, which is the usual case with home nodes; after its last volume it gets none.
+
+*Repeated calls, locks and lost files:*
+
+- **L1** A CREATE that got DELAY comes again with a **new** number, after 0.1, 0.2 and 0.4 s. One that got no reply comes again on the new connection with the **same** number.
+- **L2** The reclaim of a lock is refused with NO_GRACE: reads and writes of the holder give EIO, and it can close the file and lock it again. But the client then opens that file by name, gets GRACE and repeats that, and **all other files of the host on that server wait** until the grace period ends. With RECLAIM_BAD or RECLAIM_CONFLICT the holder gets the same, and nobody else waits. RFC 7530 allows both for LOCK. And during that repetition a `umount -f` **can crash the host** if it has unsaved data: an Oops in `iput_final` (6.8), in 8 of 9 tries. Without unsaved data it did not, in 3.
+- **L3** An open file that is gone is ESTALE, and ENOENT by name. A shorter one shows its shorter size and content, without an error.
+- **L4** A volume moves to a node that does not know a lock. EXPIRED or BAD_STATEID: EIO for the locked file, and others go on. STALE_STATEID while RENEW succeeds: the client repeats the request without a pause, and did not stop within 80 s.
+
+*TLS* (`xprtsec=mtls`):
+
+- **T1** A 4.0 mount works. A referral keeps TLS and shows the same certificate. The client names no protocol (ALPN). A mount without TLS stays so over a referral.
+- **T2** `mount` without tlshd says "No such process". A referral to a node whose certificate has an unknown CA or another address, or that has no TLS, is "Permission denied". Where the server ends the handshake, the error depends on the moment: EACCES, ECONNRESET, EIO, EINVAL or ETIMEDOUT, after 1 to 10 tries.
+- **T3** A mounted host that gets ACCESS as an answer sees "Permission denied", on a hard mount too, and the same open file works as soon as it is allowed again. The write that failed is lost. A mounted host that is refused **in the handshake** gets "Permission denied" as a rule, and goes on once it is accepted. But in 6 of 46 tries **it hung**, on soft and hard mounts: the client does not connect again, a kernel thread stays busy, and a server that accepts it again does not help. Killing the program does not end it. `umount -f` does, sometimes only when repeated.
+
+#### What 4.11a changes
+
+Proposals for the items named. No decision of the owner changes.
+
+1. **4.16, 4.17, V4.7** (R1): a node to which a client was referred must serve the volume or hold the request back. It may not refer it on, or `mount` with a whole path fails. What is left is a volume that moves between the referral and the mount; the command then works when repeated.
+2. **4.16, 4.20, 4.22, 6.5** (R3): a host has one connection per node, **and one for each volume that moved while it was mounted**. So move a mounted volume only for a drain, for a failure, and in small numbers for 4.22. **Two [targets](plan.md#cluster) do not hold for mounted volumes**, the drain of 100,000 and the 500 connections per node. In a cluster of four, 100,000 mounted volumes of a drained node become about 33,000 connections on each of the others, above the limit of 20,000 that 4.20 sets; each step of a rolling restart adds more, and they stay until the unmount. All 250,000 would be 16 GB in the cluster. Smallest change: a node accepts volumes that were mounted elsewhere only up to half of its limit for connections, and a drain stops there and says how many are left. Once 6.5 is there, a drain hands over the address of the node with its volumes, so that no client needs a referral. A closed volume counts too if a host has it mounted: its next use is such a move.
+3. **4.16, 4.22, 6.5** (R6): the moves that a host has not followed yet may not form a circle, over any number of nodes. Between two nodes that means one direction only. Three nodes hang as two do, and on 7.0 nothing that was tried ends it. A pause is not enough, because a volume may be used for the first time hours later. Where a node cannot know it, the volume stays. After a crash this cannot be kept, so a risk remains. 4.22 needs a decision on this before it is built.
+4. **3.36, 4.10** (L2): refuse the reclaim of a lock with RECLAIM_BAD, not NO_GRACE: other files of the host go on, and it does not get into the state in which a forced unmount can crash it. Decision 23 stays.
+5. **4.10, 6.4, 6.5** (L4): never answer STALE_STATEID to a client whose client ID this node knows, but EXPIRED. `StateTable::missing_state` says STALE today for the state of any start that is neither its own nor came by a move.
+6. **4.9, 4.10, 6.5** (R7): state that came by a move must live on by the use of the volume or by the new client ID, and the source must drop it at the move, since the old client ID may be renewed there for ever. How the node finds that two names are one client is for 4.10.
+7. **V4.7, V4.13** (F3, F5): recursive tools on `.branches` make every fork real, which the limits of a tree must carry. Agents keep a bind mount or a relative path.
+8. **3.36, V3.7, V4.13** (L1): after a crash a mkdir comes again with its old number. A new process that does not know the reply answers "File exists", so the repeated call must be recognised by what is stored.
+9. **K1, K7** (T3): refuse a host with ACCESS, never in the handshake, as [planned](access-design.md#2-hosts-and-keys). A signature that is wrong must end the handshake all the same; that is no host of ours.
+10. **V4.5, V4.7, V4.13** (F9): the handle from CREATE answers GETATTR with attributes, for as long as the entry exists. It names the parent, the key and the uuid of the entry, so that every owner of the parent can answer it from the tree, after a restart or a move too. [How](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
 
 ### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
 
@@ -699,9 +744,9 @@ From 3.28a: a server whose cache turns over keeps far more memory than the budge
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2, V3.4, 4.11a (what the Linux client does with referrals) and 4.15, whose limit for unsaved bytes says when a node is full. A client is referred only to a node that already has the volume. The exception is a fork that was never used: the client goes to a home node, which opens it (V4.7). The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
+object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2, V3.4, 4.11a (what the Linux client does with referrals) and 4.15, whose limit for unsaved bytes says when a node is full. A client is referred only to a node that already has the volume. The exception is a fork that was never used: the client goes to a home node, which opens it (V4.7). The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles; they only choose differently for a few seconds. In a `mount` command Linux follows a single referral ([R1](#answers-of-411a)), so the node named in one may not refer the client on.
 
-A request with a filehandle of a free volume is different: it comes from a client that has the volume mounted here. This node opens it, home node or not, unless it is full or draining. Then it lets a home node open it and refers the client there, as at a junction. Whether Linux follows a referral for a mounted volume is open until 4.11.
+A request with a filehandle of a free volume is different: it comes from a client that has the volume mounted here. This node opens it, home node or not, unless it is full or draining. Then it lets a home node open it and refers the client there, as at a junction. Linux follows such a referral ([R2](#answers-of-411a)), with a connection of its own for each volume ([R3](#answers-of-411a)). But the moves that a host has not followed yet must not form a circle, since that can hang it ([R6](#answers-of-411a)). How many such volumes a node accepts, and what a drain does then, is [proposal 2](#what-411a-changes).
 
 --max-volumes now counts open volumes. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 10,000. It is never above what ran on RustFS: 50,000 after 5.22 and 250,000 after V6.2 (decision 17); the simulator alone does not raise it. It is less if the memory limit of the process is too small. All nodes must run the new version first. This changes stored objects of the cluster (session, control log), so it must merge before 5.19.
 
@@ -717,7 +762,7 @@ Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volume
 
 Shows that the M4 targets hold together, and decides the default of `--max-volumes`.
 
-nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) in full: one process with 250,000 open volumes and one million opens on the in-memory store, 1% of the volumes busy, compared with 1,000; then a stop, a kill and a takeover by 10 nodes. Ten simulated nodes with 250,000 open volumes, 100,000 of them on one. Home nodes: 10,000 hosts on 100 nodes, and 100 hosts with 2,500 volumes each on ten, before and after a crash, a drain and 1,000 volumes that move to other hosts. Also with hosts of very different size: if the largest has 20% of all volumes, no node is more than 25% above the average on ten nodes. A host with more than that puts a third of its volumes on each of its home nodes; 7.10 says so. Also with nodes that see different versions of the table: no client is referred more than twice. V6.1 repeats it with a million volumes. In Colima: one node with 10,000 small volumes, branches of one image (V4.5), at a 4 GiB limit, then four nodes with 1,000 volumes each at 1.5 GiB. `.branches` and the command come only with V4.7, so a test tool makes the entries and the volumes with the functions of V4.5 and writes their uuids into the junction table. Constant writers are measured as well: how many a node carries is a result, not a target. So is the time a cold read in one volume holds up the other volumes of the same client, which share its connection. Its final run comes last before the gate of M4, after all items up to wave 21.
+nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) in full: one process with 250,000 open volumes and one million opens on the in-memory store, 1% of the volumes busy, compared with 1,000; then a stop, a kill and a takeover by 10 nodes. Ten simulated nodes with 250,000 open volumes, 100,000 of them on one. Home nodes: 10,000 hosts on 100 nodes, and 100 hosts with 2,500 volumes each on ten, before and after a crash, a drain and 1,000 volumes that move to other hosts. Also with hosts of very different size: if the largest has 20% of all volumes, no node is more than 25% above the average on ten nodes. A host with more than that puts a third of its volumes on each of its home nodes; 7.10 says so. Also with nodes that see different versions of the table: no client is referred more than once in each step of a path ([R1](#answers-of-411a)). The simulator counts a connection of its own for each volume that moves while it is mounted ([R3](#answers-of-411a)), until the unmount: with all volumes mounted and with none, in the drain and in a rolling restart. V6.1 repeats it with a million volumes. In Colima: one node with 10,000 small volumes, branches of one image (V4.5), at a 4 GiB limit, then four nodes with 1,000 volumes each at 1.5 GiB. `.branches` and the command come only with V4.7, so a test tool makes the entries and the volumes with the functions of V4.5 and writes their uuids into the junction table. Constant writers are measured as well: how many a node carries is a result, not a target. So is the time a cold read in one volume holds up the other volumes of the same client, which share its connection. Its final run comes last before the gate of M4, after all items up to wave 21.
 
 Until V5.6 all names are in one table, so the test writes it once for all volumes. Creating this many volumes one by one is no target before V5.4. If a target is missed, the default of `--max-volumes` is what was reached, and the plan says so.
 
@@ -755,7 +800,7 @@ Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR ch
 
 *Merged.* How it works: [Memory of a connection](architecture.md#memory-of-a-connection). 65 KB of the process for each of 10,000 connections on Linux after 1 MiB in each direction, and 20,000 are served by default.
 
-All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit was 4,096, and the plan had 2,000.
+All volumes that a host uses on a node share one connection, except those that moved while it had them mounted ([R3](#answers-of-411a)), and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit was 4,096, and the plan had 2,000. These numbers hold only without mounted volumes that moved: a drain of 100,000 of them in a cluster of four adds about 33,000 to each of the others, more than the limit ([proposal 2](#what-411a-changes)).
 
 nfs/server/{conn,budget,outbox}.rs, nfs/rpc.rs. Each connection keeps its thread: it took 85 KB each, of which 64 KB were a buffer on the stack, and after a request of 1 MiB it kept 2 MB until it closed, which was 12 to 21 GB for 10,000. The default limit is 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
 
@@ -794,7 +839,7 @@ nfs/{cluster,ns_exec,slot}.rs, server/admin.rs, binary. After 4.16, V2.1 and V3.
 
 Then it closes the volume with a "released" manifest that names the new node. Otherwise it opens the gate again. The client gets DELAY meanwhile, and its connection does not wait for the answer. If the 10 seconds are the only reason against it, which is usual when a container restarts on another host, the client gets DELAY until they are over or the other host uses the volume again.
 
-In every other case, also without an answer within a second, the client is referred to the owner as before, and stays there until it mounts the volume again. After a crash of the old host that is so until its lease has ended. Moving such a volume later, with its opens, needs a client that follows a referral for a mounted volume (4.11). Count these cases in a metric. A limit per node on such moves.
+In every other case, also without an answer within a second, the client is referred to the owner as before, and stays there until it mounts the volume again. After a crash of the old host that is so until its lease has ended. Moving such a volume later, with its opens, needs a client that follows a referral for a mounted volume, which Linux does ([R2](#answers-of-411a)), and a rule against volumes that change places or move in a circle, which can hang the host ([R6](#answers-of-411a)). That rule is to be decided before this item is built. Count these cases in a metric. A limit per node on such moves.
 
 Also an admin command that prints the home nodes of a host: a host that mounts through one of them needs no further connection.
 
@@ -848,7 +893,7 @@ nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for an 
 
 `ls` on a directory with a million volumes may not open them.
 
-nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
+nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test. What opens a volume and what does not is in [F3](#answers-of-411a): `ls`, `ls -l` and `stat` do not, recursive tools do.
 
 ### V2.7 Commit interval per volume (S)
 
@@ -1175,7 +1220,7 @@ An agent in a sandbox cannot use the admin port, but it can run `mkdir .snapshot
 
 server/{mod,ops_names}.rs, e2e. After V3.4 and 4.5. Names, errors and rights are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount). CREATE calls the function of V3.4, and the reply waits for the bucket at both levels, without holding up its connection. The change value of the directory goes with the reply, before and after. rmdir removes a checkpoint that mkdir made, and no other. Until V4.13 the limits are fixed: 100 checkpoints, one per second, 10 at once, counted without a timer.
 
-The hash of the call must not use the random key of the reply cache (`drc.rs`), which is lost with the process. It counts for ten minutes. Until V4.7 a CREATE that gets DELAY after a failover may end with "File exists" for its own checkpoint.
+The hash of the call must not use the random key of the reply cache (`drc.rs`), which is lost with the process: Linux repeats a call without a reply with the same number ([L1](#answers-of-411a)). It counts for ten minutes. Until V4.7 a CREATE that gets DELAY after a failover may end with "File exists" for its own checkpoint.
 
 Also repairs `check_fh`: it loads the list of all snapshots for every handle into one. Look the record up instead.
 
@@ -1220,7 +1265,7 @@ From V4.2, for V4.3 to V4.6:
 
 A name that costs one record, and becomes a volume when somebody uses it.
 
-New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35, 5.7 (secret key for the hash of names), V3.4 (the record of a snapshot has the number of its forks) and 4.11a (what the Linux client does with mkdir). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
+New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35, 5.7 (secret key for the hash of names), V3.4 (the record of a snapshot has the number of its forks) and 4.11a: the design stands, if the handle from CREATE never answers MOVED ([F1, F2, F9](#answers-of-411a)). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
 
 - Fields of an entry, 124 bytes: version and flags 3, name 65, uuid 16, hash of the call 8, time 5, user ID 4, size and expiry 8, allowance 12, reserved 3. The time has whole seconds. The [allowance](volume-scale-design.md#limits-for-a-whole-tree) is bytes in MiB 4, names 4, and the number of the last "less" 4. It stays zero until V4.13.
 - Everything that looks for snapshots must end below bit 62: `snap_records`, `snap_record`, `newest_boundary`, and the search for the newest one in `snapshot_delete`. Test each with entries present.
@@ -1246,7 +1291,10 @@ Without it nobody can reach a fork.
 server/{admin,conn,exec,mod,ops_names,readdir,waiting}.rs, nfs/{ns_exec,slot}.rs, binary. After V4.6, V3.4, V2.2 and 4.16. Not in cluster.rs, which 6.3 changes at about the same time. `.branches`, the referral and its path are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
 
 - A request that needs a volume which is being opened is put aside, and runs again from its first operation once the volume is served. So its connection goes on. That holds for the first use, and for a CREATE that arrives during an opening. It counts towards the 64 replies that may wait per connection. Beyond that, and after 5 s, the answer is DELAY. Everything in the compound before it must be reading.
-- The location is the last owner that the node knows, otherwise a home node. A referral and the answer to mkdir carry the fsid of the fork and a `mounted_on_fileid` of its own (the key of the entry): Linux tells directories without a handle apart only by that.
+- The location is the last owner that the node knows, otherwise a home node. A referral and the answer to mkdir carry the fsid of the fork and a `mounted_on_fileid` of its own (the key of the entry): Linux tells directories without a handle apart only by that ([F1](#answers-of-411a)).
+- GETATTR with the handle that mkdir returned answers the same attributes as mkdir did, never MOVED, also after a restart, after a move of the parent and once the fork is used. Only the name is a referral ([F9](#answers-of-411a)). Without the entry, or with another uuid in it, it is STALE. Test: a fork made here, `stat`, `ls -l` of the directory above and `ls` of the fork after the attributes are old (`actimeo=1`), each also after a restart of the parent's node.
+- The node that a client was referred to for a fork may not refer it on, or a `mount` command with the whole path fails ([R1](#answers-of-411a)).
+- Recursive tools on `.branches` open every fork ([F3](#answers-of-411a)).
 - A node that finds the decision object `dropped`, or no entry, tells the owner of the parent.
 - `..` at the root of a fork is NOENT. `.volumes` is refused as the name of a volume.
 - The command and the admin call add a name through the owner of the parent; of a live volume they make a snapshot first. Names of forks are not in the junction table.
@@ -1273,6 +1321,8 @@ server/{mod,ops_names}.rs, core/engine/{snapshots,record}.rs, e2e. After V3.7, V
 - Without a setting a volume may have 100 checkpoints and its tree 10,000 forks (decision 22).
 - rmdir of a fork that was never used removes it (V4.6). That needs the decision object in the bucket first, then a record of its own in the log. One that was used is PERM until V4.12.
 - The change value of the directory is stored with the snapshot (V3.4), so that opening the parent again does not move it.
+- What the handle that CREATE returns answers later is in V4.7. A test with a kernel client that uses a fork at once does not show a mistake there: wait until the attributes are old.
+- A name that another host adds unmounts a fork once ([F5](#answers-of-411a)), and a mkdir without a reply comes again with the same number ([L1](#answers-of-411a)).
 
 Tests: 1,000 mkdirs from one kernel client at both levels, and 100 from each of three hosts at once; first use on another host than the one that made the name; mkdir, a kill of the owner before the commit, mkdir again: no volume with the first uuid exists; rmdir against the first use; a name in a fork is refused; replay at the limit.
 
@@ -1320,13 +1370,15 @@ From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of anoth
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
+From 4.11a: what EXPIRED, BAD_STATEID and STALE_STATEID do to a program is in [L4](#answers-of-411a).
+
 ### 6.5 Address per node that a survivor takes over (M)
 
 A mounted client otherwise keeps calling a dead address. An address per volume, as planned before, means millions of addresses.
 
 nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of its own. After its session is broken, a surviving node takes the address over and opens the volumes its new clients ask for, or refers them to others. The server listens on all addresses. Giving up an address starts when the node stops serving, uses no store call, and must finish within the margin or the process exits. After a pause, check the session and release before answering.
 
-Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Whether a client follows a referral for a volume it has mounted is known from 4.11. If not, a dead node's hosts all stay with one survivor; then give each node several addresses, which different survivors take over.
+Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Linux follows a referral for a volume it has mounted ([R2](#answers-of-411a)), with one connection for each ([R3](#answers-of-411a)). Two things to avoid: survivors that refer volumes of one host in a circle ([R6](#answers-of-411a)), and STALE_STATEID to a client that is known here ([L4](#answers-of-411a)).
 
 From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
 
@@ -1346,7 +1398,7 @@ From 3.27: a commit could also store the last reply of each client (4.0) or sess
 
 Nobody knows yet what a mounted Linux client does here.
 
-e2e. Testing 6 and 7: open file, lock and appends across a planned move, a crash with return and a crash without. Includes one client using two volumes of one node, then moving one; a survivor that takes over the address of a dead node; a referral for a volume the client has already mounted; and a move to a node that already knows the client. If the kernel client rejects two IDs with one lease (4.10), that move uses a grace period instead.
+e2e. Testing 6 and 7: open file, lock and appends across a planned move, a crash with return and a crash without. Includes one client using two volumes of one node, then moving one; a survivor that takes over the address of a dead node; a referral for a volume the client has already mounted; and a move to a node that already knows the client. If the kernel client rejects two IDs with one lease (4.10), that move uses a grace period instead. Also two volumes of one host that change places, and three that move in a circle over three nodes ([R6](#answers-of-411a)), and a move to a node that does not answer ([R5](#answers-of-411a)).
 
 *Local log*: also with a takeover that loses changes: a writer that appends, a reader with cached pages and names of files that went back, a holder of a lock, a program in a directory that is gone. Write down what each one sees and correct [section 1](local-log-design.md#1-the-promise) and the table of section 5 of the log design. One point there is from memory: that a client takes a change value that went back for a change.
 
@@ -1410,7 +1462,7 @@ e2e, bench crate. RustFS with 0 and 80 ms. Median of seven runs.
 
 e2e.yml. Runner images of different versions, plus the Colima kernel.
 
-*Access*: also with `xprtsec=mtls`, for each pair of kernel (6.5 or newer) and ktls-utils that a supported distribution has. The server checks that the certificate really arrives. The document lists the pairs that work, and those that do not.
+*Access*: also with `xprtsec=mtls`, for each pair of kernel (6.5 or newer) and ktls-utils that a supported distribution has. The server checks that the certificate really arrives. The document lists the pairs that work, and those that do not. One pair is known: [T1](#answers-of-411a). `e2e/client-questions.sh` asks each kernel the rest.
 
 ### 7.9 Cluster soak (M)
 
@@ -1569,6 +1621,8 @@ Tests, volume-scale-design.md. After V6.1 and V6.2. Corrects section 8 of the de
 Without it a host cannot prove who it is, and everything travels in clear text.
 
 nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/security-decisions.md. After 4.20 and 6.5. Is [section 8](access-design.md#8-tls-in-the-server) of the access design. `--tls-cert` and `--tls-key` switch it on, and both files are read again on a signal. `--require-tls` refuses clear text except from loopback. Today a call with the flavor AUTH_TLS is dropped without an answer (`RpcError::BadAuth`). Without a certificate the server must answer that it does not know this flavor, so that the client gives up at once.
+
+From 4.11a: a handshake that the server ends can hang a mounted client for good ([T3](#answers-of-411a)). So end one only for a wrong signature or for its time limit, and refuse a host in the answer to its requests. Repeat that test with this server and with newer kernels.
 
 Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. From 4.20: `read_some` in server/conn.rs is the only place that reads requests, and `budget::ready` looks at the raw socket, to see whether the server or the client is late. Both must count data that TLS has already taken from the socket, or a client that has sent everything is closed. The buffers of TLS count towards the 100 KB. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
 
