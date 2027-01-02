@@ -460,6 +460,10 @@ number (2), a length (4) and its content.
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 
+No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
+and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
+written only when a volume with a mark is taken over, so no volume has one either.
+
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
 Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11

@@ -336,12 +336,14 @@ proof, and the process waits.
 
 **It continues the session** instead of ending it: it replaces the version it has read
 (`If-Match`) by its own first beat. Nobody else ever sees the session end, so nobody can
-take the volumes meanwhile. That makes no request per volume. Without the proof it
-watches the session for 15 s first, as today, and then continues it in the same way, which
-is as safe as breaking it. A process that finds another `run` in its session has lost it.
-If the session has ended by then, `stopped` or `broken`, it is never continued: the new
-process begins a new one. Its log may still be replayed, since the mark names the log and
-not the session.
+take the volumes meanwhile. That makes no request per volume. A process that finds another
+`run` in its session has lost it.
+
+Without the proof it waits 15 s, breaks the session and begins a new one, as today. It must
+not continue it: two processes in one session could both own the same epoch, if the first
+one was only paused. Nor does it ever continue a session that has ended by then, `stopped`
+or `broken`. Nothing is lost by that: the mark names the log and not the session, so the log
+is replayed all the same, unless another node was faster.
 
 A continued session says `unclean` from its first beat on and never takes that back. The
 process before it crashed, and the new one does not know all volumes which that one had
