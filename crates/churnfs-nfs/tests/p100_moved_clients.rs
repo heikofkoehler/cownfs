@@ -14,7 +14,9 @@ mod nodes;
 use std::sync::Arc;
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_nfs::nfs4::{self, NFS4ERR_DELAY, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK};
+use churnfs_nfs::nfs4::{
+    self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
+};
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
@@ -191,4 +193,49 @@ fn no_client_is_sent_to_a_node_that_has_stopped() {
     assert_eq!(by_handle(&mut c, &va), NFS4_OK);
     drop(c);
     n1.stop();
+}
+
+/// A client that only renews its lease learns from the old owner that it has to
+/// look for its volumes. If it registered there instead, it would lose its open
+/// files: it reclaims them where it registers.
+#[test]
+fn an_idle_client_is_told_to_look_for_its_volumes() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    let mut c = NfsClient::connect(&n1.addr);
+    let id = establish_client(&mut c, b"c");
+    drop(c);
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1, &n2], "va moved", || owns(&n2));
+    n1.stop();
+    let n1 = Node::start(&bucket, "n1");
+    n1.agent.round().unwrap();
+    let renew = |c: &mut NfsClient, id| status(c, |o| o.renew(id));
+
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(renew(&mut c, id), NFS4ERR_LEASE_MOVED);
+    // So Linux looks at each of its volumes.
+    let present = status(&mut c, |o| {
+        o.putfh(&va, ROOT_INO);
+        o.getfh();
+        o.renew(id);
+    });
+    assert_eq!(present, NFS4ERR_MOVED);
+    assert_eq!(place(&mut c, &va, Some(id)), at("n2"));
+    // There may be another volume. When it has asked for none, it hears that
+    // it is not known here.
+    assert_eq!(renew(&mut c, id), NFS4ERR_LEASE_MOVED);
+    assert_eq!(renew(&mut c, id), NFS4ERR_STALE_CLIENTID);
+    let known = establish_client(&mut c, b"c");
+    assert_eq!(renew(&mut c, known), NFS4_OK);
+
+    // A node that serves a volume may have something of the client.
+    n2.agent.request_move("va", "n1").unwrap();
+    rounds(&[&n1, &n2], "va back", || owns(&n1));
+    let other_start = id ^ (1 << 40);
+    assert_eq!(renew(&mut c, other_start), NFS4ERR_STALE_CLIENTID);
+    assert_eq!(renew(&mut c, id), NFS4_OK, "moved along");
+    drop(c);
+    n1.stop();
+    n2.stop();
 }

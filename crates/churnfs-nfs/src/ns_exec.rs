@@ -45,7 +45,13 @@ pub struct ClusterView {
     /// Change attribute of the root: bumped with the junction table.
     change: AtomicU64,
     started_secs: u64,
+    /// Client IDs of an earlier start that were told to look where their
+    /// volumes are, and whether they have asked for a place since then.
+    told: Mutex<HashMap<u64, bool>>,
 }
+
+/// Client IDs in [`ClusterView::told`]. If there are more, all are told again.
+const MAX_TOLD: usize = 100_000;
 
 /// `(volume, from)` to the newest manifest's generation and the node it says
 /// serves the volume, looking at generations from `from` on. None: there is no
@@ -457,6 +463,7 @@ impl ClusterView {
             owners: None,
             change: AtomicU64::new(now),
             started_secs: now,
+            told: Mutex::default(),
         }
     }
 
@@ -520,6 +527,36 @@ impl ClusterView {
     /// The same for a listing: only what is remembered.
     fn remembered(&self, j: &Junction) -> Option<String> {
         self.owners.as_ref()?.remembered(j)
+    }
+}
+
+impl ClusterView {
+    /// Is LEASE_MOVED the answer to a RENEW of this unknown client?
+    ///
+    /// STALE_CLIENTID would make it register here and reclaim its opens here,
+    /// also those in volumes that are somewhere else now, and Linux gives up an
+    /// open whose reclaim gets MOVED. With LEASE_MOVED it first looks at each
+    /// of its volumes, and takes one that has moved to its new node with all
+    /// that is open. Linux does so for one volume per answer, so it is told
+    /// again until it has asked for no place since the last time.
+    pub(super) fn sends_away(&self, clientid: u64) -> bool {
+        let mut told = self.told.lock().unwrap();
+        if told.get(&clientid) == Some(&false) {
+            told.remove(&clientid);
+            return false;
+        }
+        if told.len() >= MAX_TOLD {
+            told.clear();
+        }
+        told.insert(clientid, false);
+        true
+    }
+
+    /// An unknown client got the place of a volume.
+    pub(super) fn has_asked(&self, clientid: u64) {
+        if let Some(asked) = self.told.lock().unwrap().get_mut(&clientid) {
+            *asked = true;
+        }
     }
 }
 

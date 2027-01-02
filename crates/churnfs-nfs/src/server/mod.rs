@@ -553,6 +553,8 @@ struct Session {
     /// RENEW says that the client knows now (RFC 7530 §8), and renews nothing
     /// here.
     located: bool,
+    /// The compound has one operation.
+    alone: bool,
     /// Saved filehandle (SAVEFH/RESTOREFH).
     saved_fh: Option<Fh>,
     /// The volume `saved_fh` is in.
@@ -645,6 +647,7 @@ impl Session {
             ns_saved: None,
             by_handle: false,
             located: false,
+            alone: false,
             session41: None,
             client_addr: addr,
             client_ip: ip,
