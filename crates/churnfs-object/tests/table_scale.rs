@@ -242,6 +242,8 @@ fn measure(segments: u64, seed: u64) -> Cost {
     let (commit, commit_bytes) = store.take();
     println!("  commit: {commit:?}, {commit_bytes} bytes sent, {commit_peak} bytes, {took:.1?}");
     assert!(sink.last_manifest().table.load() < LIST_SOFT);
+    // Or the collector frees this volume while the next one is measured.
+    sink.wait_gc();
     Cost {
         open,
         open_peak,
@@ -257,6 +259,7 @@ fn compare(large: u64, limit: usize) {
     assert_eq!(small.open, large.open);
     let pages = |calls: &[String]| calls.iter().filter(|c| c.ends_with("page")).count();
     assert_eq!(pages(&large.open), 0);
+    assert!(small.open_peak > 0);
     assert!(large.open_peak < 2 * small.open_peak);
 
     let others = |calls: &[String]| {

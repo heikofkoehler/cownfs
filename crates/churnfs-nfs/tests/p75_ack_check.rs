@@ -286,10 +286,8 @@ impl<'a> Client<'a> {
         };
         match client.begin() {
             Ok(()) => Some(client),
-            Err(status @ (NFS4ERR_DELAY | NFS4ERR_IO)) if life.replaced.load(SeqCst) => {
-                let what = format!("too late to begin: status {status}");
-                life.ctx.event(life.n, &client.who, what);
-                count(&life.ctx.counters.fenced);
+            Err(NFS4ERR_DELAY) if life.replaced.load(SeqCst) => {
+                life.ctx.event(life.n, &client.who, "too late to begin");
                 None
             }
             Err(status) => panic!("cannot begin: status {status}"),
