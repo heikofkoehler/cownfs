@@ -2,8 +2,9 @@
 //! and extended attributes.
 
 use super::{
-    check_new_size, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode,
-    Op, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
+    check_new_size, window, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError,
+    Inode, Op, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, RUN, SHORT,
+    XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::btree::Step;
@@ -14,11 +15,34 @@ use crate::wanted::is_wanted;
 use crate::{Block, BLOCK_SIZE};
 use std::collections::HashMap;
 
-/// A block to be replaced: its place, what it is now, and the new content.
-type Tail = (ExtentKey, Extent, Box<Block>);
+/// A block to be replaced: its place, and the new content.
+type Tail = (ExtentKey, Box<Block>);
 
 /// A file block that a write covers in part, and its old content.
 type Edge = (u64, Box<Block>);
+
+/// A file block that is there: block `i` of the extent `ext`, which is stored
+/// under `at`.
+struct Found {
+    at: ExtentKey,
+    ext: Extent,
+    i: u64,
+}
+
+impl Found {
+    fn blk(&self) -> u64 {
+        self.ext.blocks().start + self.i
+    }
+}
+
+/// The file block `key`, None for a hole.
+fn extent_at(tree: &ExtentTree, key: &ExtentKey) -> Result<Option<Found>, StoreError> {
+    let Some((at, ext)) = tree.floor(key)?.filter(|(at, _)| at.ino == key.ino) else {
+        return Ok(None);
+    };
+    let i = key.off - at.off;
+    Ok((i < ext.len()).then_some(Found { at, ext, i }))
+}
 
 /// Files with readahead state, at most.
 const READAHEAD_INODES: usize = 10_000;
@@ -85,26 +109,17 @@ pub(super) fn read_from(
     // point lookup per block. A 1 MiB read does 256 point lookups; the
     // per-lookup root-to-leaf walk (~20us in debug) dominated the read
     // and serialized all readers on the extent arena's mutex. The scan
-    // descends once and walks the leaves.
-    let entries = extents.range(
-        &ExtentKey {
-            ino,
-            off: start_blk,
-        },
-        &ExtentKey { ino, off: end_blk },
-    )?;
-    let mut mappings = Vec::with_capacity((end_blk - start_blk + 1) as usize);
-    let mut idx = 0;
-    for blk_off in start_blk..=end_blk {
-        while idx < entries.len() && entries[idx].0.off < blk_off {
-            idx += 1;
-        }
-        if idx < entries.len() && entries[idx].0.off == blk_off {
-            let ext = &entries[idx].1;
-            mappings.push((blk_off, ext.blocks().start, ext.sums()[0]));
-            idx += 1;
-        } else {
-            mappings.push((blk_off, u64::MAX, 0)); // hole
+    // descends once and walks the leaves. The first block may be in an extent
+    // that begins before it.
+    let key = |off| ExtentKey { ino, off };
+    let entries = extents.range(&key(window(start_blk)), &key(end_blk))?;
+    let hole = |blk_off| (blk_off, u64::MAX, 0);
+    let mut mappings: Vec<_> = (start_blk..=end_blk).map(hole).collect();
+    for (at, ext) in entries {
+        for ((blk_off, pblk), &sum) in (at.off..).zip(ext.blocks()).zip(ext.sums()) {
+            if (start_blk..=end_blk).contains(&blk_off) {
+                mappings[(blk_off - start_blk) as usize] = (blk_off, pblk, sum);
+            }
         }
     }
     // Group contiguous physical blocks (skip holes).
@@ -548,8 +563,8 @@ impl Fs {
         Ok(data)
     }
 
-    /// Get the physical block numbers for a file's extents, in file order.
-    /// For testing fragmentation.
+    /// Get the physical block numbers of a file, one for each block that it
+    /// has, in file order. For testing fragmentation.
     pub fn debug_extent_blocks(&self, ino: u64) -> Result<Vec<u64>, FsError> {
         self.getattr(ino)?;
         let (lo, hi) = (ExtentKey { ino, off: 0 }, ExtentKey { ino, off: u64::MAX });
@@ -626,7 +641,7 @@ impl Fs {
         let edges = self.read_edges(ino, offset, end)?;
         self.foresee(Ahead {
             inodes: vec![Step::Put(ino)],
-            extents: self.steps_of_write(ino, offset, end, inode.size),
+            extents: self.steps_of_write(ino, offset, end, inode.size)?,
             ..Default::default()
         })?;
         if let Some(m) = mode {
@@ -674,45 +689,49 @@ impl Fs {
         let old: Vec<_> = (first..=last)
             .step_by((last - first).max(1) as usize)
             .filter(in_part)
-            .map(|off| Ok((off, self.read_extent(ExtentKey { ino, off })?)))
+            .map(|off| Ok((off, self.read_file_block(&ExtentKey { ino, off })?)))
             .collect();
         let there = |r: Result<(u64, Option<_>), FsError>| match r {
-            Ok((off, old)) => old.map(|(_, buf)| Ok((off, buf))),
+            Ok((off, old)) => old.map(|buf| Ok((off, buf))),
             Err(e) => Some(Err(e)),
         };
         old.into_iter().filter_map(there).collect()
     }
 
-    /// The extent `key` and the block it points to.
-    fn read_extent(&self, key: ExtentKey) -> Result<Option<(Extent, Box<Block>)>, FsError> {
-        let Some(ext) = self.extents.get(&key)? else {
+    /// What the file block `key` holds, None for a hole.
+    fn read_file_block(&self, key: &ExtentKey) -> Result<Option<Box<Block>>, FsError> {
+        let Some(found) = extent_at(&self.extents, key)? else {
             return Ok(None);
         };
         let mut buf = Box::new([0u8; BLOCK_SIZE]);
-        self.read_block(ext.blocks().start, &mut buf)?;
-        Ok(Some((ext, buf)))
+        self.read_block(found.blk(), &mut buf)?;
+        Ok(Some(buf))
     }
 
     /// What a write to `offset..end` does to the extents of a file of `size`
-    /// bytes.
+    /// bytes. The first and the last one may be split, each in its window.
     fn steps_of_write(
         &self,
         ino: u64,
         offset: u64,
         end: u64,
         size: u64,
-    ) -> Vec<Step<ExtentKey, Extent>> {
+    ) -> Result<Vec<Step<ExtentKey, Extent>>, FsError> {
         let key = |off| ExtentKey { ino, off };
         let (first, last) = (offset / BLOCK_SIZE as u64, (end - 1) / BLOCK_SIZE as u64);
-        let mut steps = vec![Step::PutRange(key(first), key(last))];
+        let behind = (last + 1).min(window(last) + RUN - 1);
+        let mut steps = vec![Step::PutRange(key(window(first)), key(behind))];
         if self.free_block_count() <= SHORT + 2 * (last - first) {
             // The space may run out, see `end_partial_write`.
             let any = Extent::one(0, 0);
-            steps.extend((first..=last).map(|off| Step::Insert(key(off), any)));
+            let found = extent_at(&self.extents, &key(last))?;
+            let goes_on = found.is_some_and(|f| f.i + 1 < f.ext.len());
+            let keys = first..=last + goes_on as u64;
+            steps.extend(keys.map(|off| Step::Insert(key(off), any)));
             let beyond = size.div_ceil(BLOCK_SIZE as u64);
             steps.push(Step::RemoveRange(key(beyond), key(u64::MAX)));
         }
-        steps
+        Ok(steps)
     }
 
     /// Write the blocks of a write, without the inode. `done` counts the
@@ -733,24 +752,18 @@ impl Fs {
             let in_blk = (foff % BLOCK_SIZE as u64) as usize;
             let n = (BLOCK_SIZE - in_blk).min(data.len() - pos);
             let key = ExtentKey { ino, off: blk_off };
-            let old = self.extents.get(&key)?;
+            let old = extent_at(&self.extents, &key)?;
             // A3: in-place overwrite if the block was allocated in the current
             // txg (not yet committed, so no crash-safety issue) and is not
             // pinned by a snapshot. Otherwise CoW (allocate new).
             let edge = edges.iter().find(|(off, _)| *off == blk_off);
             let mut buf = edge.map_or([0u8; BLOCK_SIZE], |(_, old)| **old);
             buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
+            let is_new = |blk| self.txg_allocated.lock().unwrap().contains(&blk);
             match old {
-                Some(ext)
-                    if self
-                        .txg_allocated
-                        .lock()
-                        .unwrap()
-                        .contains(&ext.blocks().start)
-                        && !self.pinned.holds(ext.blocks().start) =>
-                {
-                    last_blk = Some(ext.blocks().start);
-                    self.rewrite_block(key, ext, &buf)?;
+                Some(found) if is_new(found.blk()) && !self.pinned.holds(found.blk()) => {
+                    last_blk = Some(found.blk());
+                    self.rewrite_block(found, &buf)?;
                 }
                 _ => {
                     let new_blk = self.alloc_data_block(last_blk.map(|b| b + 1))?;
@@ -766,17 +779,12 @@ impl Fs {
 
     /// Overwrite a block in place. Only for one that was allocated in the
     /// open txg and that no snapshot pins.
-    fn rewrite_block(
-        &mut self,
-        key: ExtentKey,
-        ext: Extent,
-        buf: &[u8; BLOCK_SIZE],
-    ) -> Result<(), FsError> {
-        let blk = ext.blocks().start;
+    fn rewrite_block(&mut self, found: Found, buf: &[u8; BLOCK_SIZE]) -> Result<(), FsError> {
+        let blk = found.blk();
         // The checksum first: this may find no space for a tree node, and
         // then the block must still be the old one.
         self.extents
-            .replace(&key, Extent::one(blk, checksum32(buf)))?;
+            .replace(&found.at, found.ext.with_sum(found.i, checksum32(buf)))?;
         // A failed write may leave the block torn.
         self.changes += 1;
         self.write_block(blk, buf)
@@ -790,20 +798,50 @@ impl Fs {
         key: ExtentKey,
         blk: u64,
         buf: &[u8; BLOCK_SIZE],
-        old: Option<Extent>,
+        old: Option<Found>,
     ) -> Result<(), FsError> {
         let new = Extent::one(blk, checksum32(buf));
-        let stored = match old {
-            Some(_) => self.extents.replace(&key, new),
-            None => self.extents.insert(key, new),
+        let stored = match &old {
+            Some(found) => self.split_extent(found, new),
+            None => self.extents.insert(key, new).map(drop),
         };
         if let Err(e) = stored {
             self.free_block(blk)?;
             return Err(e.into());
         }
         match old {
-            Some(ext) => self.free_block(ext.blocks().start)?,
+            Some(found) => self.free_block(found.blk())?,
             None => self.file_blocks += 1,
+        }
+        Ok(())
+    }
+
+    /// Let `new` take the place of one block of an extent. What is before the
+    /// block and behind it stays, as extents of their own. With no space left
+    /// for the tree every block is still where it was. To store one key again
+    /// takes no space, so the steps back cannot fail for that.
+    fn split_extent(&mut self, old: &Found, new: Extent) -> Result<(), StoreError> {
+        let Found { at, ext, i } = old;
+        let (i, len) = (*i, ext.len());
+        let key = |i| ExtentKey {
+            ino: at.ino,
+            off: at.off + i,
+        };
+        if i + 1 < len {
+            self.extents.replace(at, ext.part(0..i + 1))?;
+            if let Err(e) = self.extents.insert(key(i + 1), ext.part(i + 1..len)) {
+                self.extents.replace(at, *ext)?;
+                return Err(e);
+            }
+        }
+        if i == 0 {
+            self.extents.replace(at, new)?;
+            return Ok(());
+        }
+        self.extents.replace(at, ext.part(0..i))?;
+        if let Err(e) = self.extents.insert(key(i), new) {
+            self.extents.replace(at, ext.part(0..i + 1))?;
+            return Err(e);
         }
         Ok(())
     }
@@ -827,11 +865,11 @@ impl Fs {
         };
         if in_blk != 0 && end > size && offset / BLOCK_SIZE as u64 <= key.off {
             // The write put this block there, so it may change in place.
-            let ext = self.extents.get(&key)?.ok_or(FsError::NotFound)?;
+            let found = extent_at(&self.extents, &key)?.ok_or(FsError::NotFound)?;
             let mut buf = [0u8; BLOCK_SIZE];
-            self.read_block(ext.blocks().start, &mut buf)?;
+            self.read_block(found.blk(), &mut buf)?;
             buf[in_blk..].fill(0);
-            self.rewrite_block(key, ext, &buf)?;
+            self.rewrite_block(found, &buf)?;
         }
         if offset < size {
             let now = self.now();
@@ -863,15 +901,33 @@ impl Fs {
     pub(super) fn remove_extents_from(&mut self, ino: u64, first: u64) -> Result<(), FsError> {
         self.ensure_pinned()?;
         let mut gone = Vec::new();
-        let (lo, hi) = (
-            ExtentKey { ino, off: first },
-            ExtentKey { ino, off: u64::MAX },
-        );
-        self.extents
-            .remove_range(&lo, &hi, |ext| gone.extend(ext.blocks()))?;
+        let key = |off| ExtentKey { ino, off };
+        let cut = self.extent_across(ino, first)?;
+        if let Some(Found { at, ext, i }) = &cut {
+            self.extents.replace(at, ext.part(0..*i))?;
+            gone.extend(ext.part(*i..ext.len()).blocks());
+        }
+        let removed = self
+            .extents
+            .remove_range(&key(first), &key(u64::MAX), |ext| gone.extend(ext.blocks()));
+        if let Err(e) = removed {
+            if let Some(Found { at, ext, .. }) = &cut {
+                self.extents.replace(at, *ext)?; // takes no space
+            }
+            return Err(e.into());
+        }
         self.file_blocks -= gone.len() as u64;
         self.let_go(gone);
         Ok(())
+    }
+
+    /// The extent with the file block `off`, if it begins before that.
+    fn extent_across(&self, ino: u64, off: u64) -> Result<Option<Found>, FsError> {
+        if off == window(off) {
+            return Ok(None); // none goes on into the next window
+        }
+        let found = extent_at(&self.extents, &ExtentKey { ino, off })?;
+        Ok(found.filter(|found| found.i > 0))
     }
 
     /// Shrinking takes space too, for new tree nodes and a new last block.
@@ -883,11 +939,13 @@ impl Fs {
         let uid = inode.uid;
         let old_blocks = Self::blocks_for_size(old_size);
         let new_blocks = Self::blocks_for_size(size);
-        let mut tail = None;
+        let first = size.div_ceil(BLOCK_SIZE as u64);
+        let (mut tail, mut cut) = (None, None);
         if size < old_size {
             // Read before the first change.
             self.ensure_pinned()?;
             tail = self.read_tail(ino, size)?;
+            cut = self.extent_across(ino, first)?;
             self.check_space(Change::Truncate)?;
         } else {
             // Growing: check quota for the new blocks.
@@ -899,10 +957,10 @@ impl Fs {
         let mut extents = Vec::new();
         if size < old_size {
             let key = |off| ExtentKey { ino, off };
-            let first = size.div_ceil(BLOCK_SIZE as u64);
+            extents.extend(cut.map(|found| Step::Put(found.at)));
             extents.push(Step::RemoveRange(key(first), key(u64::MAX)));
         }
-        extents.extend(tail.iter().map(|(key, ..)| Step::Put(key.clone())));
+        extents.extend(tail.iter().map(|(key, _)| Step::Put(key.clone())));
         self.foresee(Ahead {
             inodes: vec![Step::Put(ino)],
             extents,
@@ -914,13 +972,14 @@ impl Fs {
         self.stamp(&mut inode, now);
         self.inodes.replace(&ino, inode)?;
         if size < old_size {
-            self.remove_extents_from(ino, size.div_ceil(BLOCK_SIZE as u64))?;
+            self.remove_extents_from(ino, first)?;
         }
-        if let Some((key, ext, buf)) = tail {
+        if let Some((key, buf)) = tail {
             // CoW: never modify a live data block in place.
             let blk = self.alloc_block()?;
             self.write_block(blk, &buf)?;
-            self.point_extent(key, blk, &buf, Some(ext))?;
+            let old = extent_at(&self.extents, &key)?; // it may be cut by now
+            self.point_extent(key, blk, &buf, old)?;
         }
         // Quota: the size delta.
         if new_blocks > old_blocks {
@@ -942,9 +1001,9 @@ impl Fs {
         if in_blk == 0 {
             return Ok(None);
         }
-        Ok(self.read_extent(key.clone())?.map(|(ext, mut buf)| {
+        Ok(self.read_file_block(&key)?.map(|mut buf| {
             buf[in_blk..].fill(0);
-            (key, ext, buf)
+            (key, buf)
         }))
     }
 }

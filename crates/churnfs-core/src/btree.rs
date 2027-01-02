@@ -1177,6 +1177,24 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         scan.run(&*self.store, self.root)
     }
 
+    /// The entry with the largest key up to `k`, if any. It reads the nodes
+    /// that [`Self::get`] reads to find that there is no `k`, and no others.
+    pub fn floor(&self, k: &K) -> Result<Option<(K, V)>, StoreError> {
+        let mut best = None;
+        let mut id = self.root;
+        loop {
+            let n = self.store.get(id)?;
+            let pos = n.keys.partition_point(|have| have <= k);
+            if pos > 0 {
+                best = Some((n.keys[pos - 1].clone(), n.vals[pos - 1].clone()));
+            }
+            if n.is_leaf() || best.as_ref().is_some_and(|(found, _)| found == k) {
+                return Ok(best);
+            }
+            id = n.children[pos];
+        }
+    }
+
     /// Largest key below `k`, if any.
     pub fn last_before(&self, k: &K) -> Result<Option<K>, StoreError> {
         let mut best = None;

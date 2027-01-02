@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::dirs::{whole_name, Listed};
 use super::snapshots::{snap_records, Pinned};
 use super::{
-    DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest,
-    SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
+    window, DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree,
+    Newest, SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO, RUN,
 };
 use crate::btree::NodeId;
 use crate::siphash::name_hash;
@@ -257,6 +257,7 @@ impl Fs {
             Err(FsError::Invalid(format!("{place}inode {ino}: {what}")))
         };
         let next_change = self.volume_kind().then(|| self.change_counter());
+        let segment = (self.shared.lock().unwrap().space.bump()).map(|s| s.segment_blocks());
         let inodes = inodes.to_sorted_vec()?;
         let find = |ino| {
             let at = inodes.binary_search_by_key(&ino, |(i, _)| *i);
@@ -305,7 +306,27 @@ impl Fs {
         for file in extents.chunk_by(|(a, _), (b, _)| a.ino == b.ino) {
             let ino = file[0].0.ino;
             if !exists(ino) {
-                return bad(ino, format!("missing, but has {} blocks", file.len()));
+                let blocks: u64 = file.iter().map(|(_, ext)| ext.len()).sum();
+                return bad(ino, format!("missing, but has {blocks} blocks"));
+            }
+            let mut end = 0;
+            for (ExtentKey { off, .. }, ext) in file {
+                let blocks = ext.blocks();
+                if *off < end {
+                    return bad(ino, format!("two extents have block {off}"));
+                }
+                end = off + ext.len();
+                if end > window(*off) + RUN {
+                    let what = format!("crosses a multiple of {RUN}");
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
+                if segment.is_some_and(|n| blocks.start / n != (blocks.end - 1) / n) {
+                    return bad(ino, format!("the extent at {off} is in two segments"));
+                }
+                if ext.sums[ext.sums().len()..].iter().any(|sum| *sum != 0) {
+                    let what = "has a checksum for no block";
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
             }
         }
         for &(ino, ref inode) in &inodes {
@@ -331,9 +352,10 @@ impl Fs {
                 return bad(ino, what);
             }
             let end = extents.partition_point(|(k, _)| k.ino <= ino);
-            if let Some((last, _)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
-                if last.off >= inode.size.div_ceil(BLOCK_SIZE as u64) {
-                    let what = format!("block at {} beyond its size {}", last.off, inode.size);
+            if let Some((at, ext)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
+                let last = at.off + ext.len() - 1;
+                if last >= inode.size.div_ceil(BLOCK_SIZE as u64) {
+                    let what = format!("block at {last} beyond its size {}", inode.size);
                     return bad(ino, what);
                 }
             }

@@ -194,8 +194,10 @@ impl Change {
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
             Change::Rmdir => remove(h.dirs) + h.inodes + remove(h.inodes),
-            // With a new last block.
-            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
+            // With a new last block, and that may be in the middle of an
+            // extent: the rest of it goes, and it is split from what is before
+            // it.
+            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents + 1,
             Change::Setattr => h.inodes,
             // It marks the snapshot and adds a row of work.
             Change::SnapshotDelete if h.companions => h.snaps + insert(h.dead),
@@ -585,6 +587,30 @@ impl Extent {
     pub fn sums(&self) -> &[u32] {
         &self.sums[..self.len() as usize]
     }
+
+    /// The blocks `r` of it, counted from its first one.
+    fn part(&self, r: std::ops::Range<u64>) -> Self {
+        let mut sums = [0; RUN as usize];
+        let old = &self.sums()[r.start as usize..r.end as usize];
+        sums[..old.len()].copy_from_slice(old);
+        // No assertion about what was read: a damaged number stays one.
+        let first = (self.blocks().start + r.start) & ((1 << PLACE_BITS) - 1);
+        Extent {
+            place: first | (r.end - r.start - 1) << PLACE_BITS,
+            sums,
+        }
+    }
+
+    fn with_sum(mut self, i: u64, sum: u32) -> Self {
+        assert!(i < self.len());
+        self.sums[i as usize] = sum;
+        self
+    }
+}
+
+/// The first file block that an extent with the file block `off` may begin at.
+fn window(off: u64) -> u64 {
+    off & !(RUN - 1)
 }
 
 impl BlockCodec for Extent {
