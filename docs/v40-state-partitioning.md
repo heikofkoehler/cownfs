@@ -140,7 +140,10 @@ state/clients.rs: 131,072 ranges in all its files and 16,384 of one owner in one
 LOCK, or a LOCKU in the middle of a range, that would make more gets `RESOURCE`, which
 Linux gives to the program; `DELAY` would make it wait for ever. What makes no more ranges
 always works. Of its locks without a range the newest 1,024 stay, and the state ID of an
-older one is `EXPIRED`. Names of owners come on top.
+older one is `EXPIRED`. The memory of ranges goes with them: what a lock keeps is at most
+four times what its ranges need. The worst case is a client whose every range has an owner
+of its own: 90 MB, or 220 MB if each of the names has 1,024 bytes (measured like the
+numbers above). Opens are not limited and come on top.
 
 **An OPEN enters its open before it changes the file**: it is reserved together with the
 check of the share modes, before the file is emptied, and under the lock of the volume.

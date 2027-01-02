@@ -20,11 +20,10 @@
 //!
 //! 1. `names`
 //! 2. the bucket of a client
-//! 3. the part of `opens` with a file
-//! 4. the part of `locks` with a file
-//! 5. the part of either with a state ID
-//! 6. `adopted`
-//! 7. the state log
+//! 3. the part of `opens` or of `locks` with a file
+//! 4. the part of either with a state ID
+//! 5. `adopted`
+//! 6. the state log
 //!
 //! Nobody holds two of the same line.
 //! A change goes to the state log before its locks are released, so the log

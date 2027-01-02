@@ -458,9 +458,10 @@ impl StateManager {
             stateid: stateid.clone(),
             seqid: client.held.owner(open.owner).seqid,
         });
+        drop(files);
         // After the record: whoever gets the bytes now has a later one.
         self.free_locks_of(&mut client.held, open.client, key.file(), key.other);
-        drop((files, b));
+        drop(b);
         logged.wait();
         Ok(())
     }
@@ -510,7 +511,7 @@ impl StateManager {
         if before.is_none() && id.seqid != 0 {
             return false;
         }
-        let take_back = |client: &mut ClientRecord, files: &mut Files, key| {
+        let take_back = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key| {
             let open = files[&key];
             if (open.seqid, open.round) != (id.seqid, opened.round) || open.reserved {
                 return false;
@@ -521,7 +522,7 @@ impl StateManager {
                 owner.last = Last::Failed;
             }
             let owner = owner.name.to_vec();
-            self.undo(held, files, key, before);
+            self.undo(held, &mut files, key, before);
             // With the number of the OPEN, so that a replay does not take it
             // for another step.
             let _ = self.log_append(match before {
@@ -542,6 +543,7 @@ impl StateManager {
                     answer: None,
                 },
             });
+            drop(files);
             if before.is_none() {
                 // As whoever reads the record does.
                 self.free_locks_of(held, open.client, key.file(), key.other);
@@ -552,11 +554,11 @@ impl StateManager {
     }
 
     /// Runs `f` on an open with all that is locked to change it: its client
-    /// and its file. None if there is no such open.
+    /// and its file, which `f` may release first. None if there is no such open.
     fn with_open<R>(
         &self,
         other: &Other,
-        f: impl FnOnce(&mut ClientRecord, &mut Files, Key) -> R,
+        f: impl FnOnce(&mut ClientRecord, MutexGuard<Files>, Key) -> R,
     ) -> Option<R> {
         let clientid = self.opens.client_of(other)?;
         let mut b = self.bucket(clientid);
@@ -565,8 +567,8 @@ impl StateManager {
         let Some(Named::Open { file, .. }) = self.opens.named_in(&client.held, other) else {
             return None;
         };
-        let mut files = self.opens.files.part(&file.volume);
-        Some(f(client, &mut files, Key::new(file, *other)))
+        let files = self.opens.files.part(&file.volume);
+        Some(f(client, files, Key::new(file, *other)))
     }
 
     /// Find an open by stateid.
@@ -752,7 +754,7 @@ impl StateManager {
     }
 
     pub(super) fn apply_downgrade(&self, stateid: &StateId, access: u32, deny: u32, seqid: u32) {
-        self.with_open(&stateid.other, |client, files, key| {
+        self.with_open(&stateid.other, |client, mut files, key| {
             let o = files.get_mut(&key).expect("its ID names it");
             let left = o.modes.down_to(access, deny);
             o.modes = left.unwrap_or(Modes::of(access, deny));
@@ -763,7 +765,7 @@ impl StateManager {
     }
 
     pub(super) fn apply_close(&self, stateid: &StateId, seqid: u32) {
-        self.with_open(&stateid.other, |client, files, key| {
+        self.with_open(&stateid.other, |client, mut files, key| {
             let open = files.remove(&key).expect("its ID names it");
             let (held, no, other) = (&mut client.held, open.owner, key.other);
             let owner = held.owner(no);
@@ -781,6 +783,7 @@ impl StateManager {
                 self.apply_step(held, no, seqid, last);
             }
             self.drop_open(held, other, open, closed);
+            drop(files);
             self.free_locks_of(held, open.client, key.file(), other);
         });
     }
@@ -802,7 +805,7 @@ impl<'a> Reserved<'a> {
         self.ended = true;
         let (state, mut opened) = (self.state, self.opened.clone());
         opened.step = step.as_ref().map_or(0, |step| step.seqid);
-        let confirm = |client: &mut ClientRecord, files: &mut Files, key| {
+        let confirm = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key| {
             let o = files.get_mut(&key).expect("its ID names it");
             if !o.reserved {
                 return None;
@@ -838,11 +841,11 @@ impl Drop for Reserved<'_> {
             return;
         }
         self.state
-            .with_open(&self.opened.id.other, |client, files, key| {
+            .with_open(&self.opened.id.other, |client, mut files, key| {
                 // Else the client was removed, and came back with an import.
                 if files[&key].reserved {
                     let before = self.opened.before;
-                    self.state.undo(&mut client.held, files, key, before);
+                    self.state.undo(&mut client.held, &mut files, key, before);
                 }
             });
     }

@@ -2839,9 +2839,12 @@ fn a_lock_after_a_close_is_later_in_the_log() {
             let (sm, done) = (&sm, &done);
             s.spawn(move || {
                 let args = range(new_owner(open, b"l", 0), key(1), 2, 0, 9);
-                while !done.load(Ordering::Relaxed) {
+                // The log keeps only so many records.
+                let mut left = 100_000;
+                while left > 0 && !done.load(Ordering::Relaxed) {
                     if let Ok(id) = sm.lock(None, args) {
                         sm.unlock(None, &id, 0, 9).unwrap();
+                        left -= 1;
                     }
                     sm.renew(*c).unwrap();
                 }

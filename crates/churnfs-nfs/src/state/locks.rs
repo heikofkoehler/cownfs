@@ -127,13 +127,22 @@ impl Ranges {
 
     fn clear(&mut self, cut: Range) {
         let (old, new) = self.plan(cut, false);
-        self.0.splice(old, new.into_iter().flatten());
+        self.replace(old, new);
     }
 
     /// Locks a range with this type, whatever it had before.
     fn set(&mut self, new: Range) {
         let (old, new) = self.plan(new, true);
+        self.replace(old, new);
+    }
+
+    /// Does what [`Self::plan`] says. The memory goes with the ranges: the limits
+    /// count those, and a lock without any can stay for long.
+    fn replace(&mut self, old: std::ops::Range<usize>, new: [Option<Range>; 3]) {
         self.0.splice(old, new.into_iter().flatten());
+        if self.0.capacity() > 4 * self.0.len() {
+            self.0.shrink_to(2 * self.0.len());
+        }
     }
 
     /// The first range that another owner cannot have beside `with`.
@@ -527,7 +536,7 @@ impl StateManager {
         let before = lock.ranges.0.len();
         match range {
             Some(range) => lock.ranges.set(range),
-            None => lock.ranges.0.clear(),
+            None => lock.ranges = Ranges::default(),
         }
         held.count_ranges(no, other, before, lock.ranges.0.len());
         no
@@ -601,8 +610,8 @@ impl StateManager {
         }
     }
 
-    /// The open is gone: so are the locks that go with it. Called with the bucket
-    /// of the client locked, and perhaps the part of `opens` with this file.
+    /// The open is gone: so are the locks that go with it, which can be many.
+    /// Called with the bucket of the client locked, but no part of `opens`.
     pub(super) fn free_locks_of(&self, held: &mut Held, clientid: u64, file: FileKey, open: Other) {
         if held.locks.is_empty() {
             return;
@@ -752,6 +761,100 @@ impl StateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of an open holds no part of `opens` while it frees the locks: they
+    /// can be many, and other OPENs of the node would wait.
+    #[test]
+    fn the_end_of_an_open_frees_its_locks_last() {
+        type End = fn(&StateManager, &StateId);
+        let ends: [(&str, End); 3] = [
+            ("CLOSE", |sm, open| sm.do_close(None, open).unwrap()),
+            ("a failed commit", |sm, open| {
+                assert!(sm.take_back(&Opened::new(open.clone(), 1)))
+            }),
+            ("a record", |sm, open| {
+                sm.apply_record(&StateLogRecord::Close {
+                    stateid: open.clone(),
+                    seqid: 2,
+                })
+            }),
+        ];
+        for (name, end) in ends {
+            let sm = StateManager::new();
+            let (client, confirm) = sm.setclientid([1; 8], b"x".to_vec(), 0).unwrap();
+            sm.confirm(client, confirm, 0).unwrap();
+            let volume = [9; 16];
+            let file = FileKey { volume, ino: 1 };
+            let open = sm.open(1, client, b"o".to_vec(), file, 3, 0, false);
+            let open = open.unwrap().stateid;
+            let args = LockArgs {
+                locker: Locker::New {
+                    open: &open,
+                    client: None,
+                    owner: b"l",
+                    seqid: 0,
+                },
+                file,
+                locktype: WRITE_LT,
+                offset: 0,
+                length: 9,
+                reclaim: false,
+            };
+            sm.lock(None, args).unwrap();
+            let (gone, seen) = std::sync::mpsc::channel();
+            let freed = std::thread::scope(|s| {
+                let locks = sm.locks.files.part(&volume);
+                s.spawn(|| end(&sm, &open));
+                s.spawn(|| {
+                    while sm.has_opens(&volume) {
+                        std::thread::yield_now();
+                    }
+                    gone.send(()).unwrap();
+                });
+                let freed = seen.recv_timeout(std::time::Duration::from_secs(60));
+                assert_eq!(locks.len(), 1, "{name}");
+                freed
+            });
+            assert!(freed.is_ok(), "{name} keeps the part of the open");
+            assert_eq!(sm.locks.count(), (0, 0), "{name}");
+        }
+    }
+
+    /// A lock with many ranges gives the memory back when they go, in one step or
+    /// one by one.
+    #[test]
+    fn unlocked_ranges_take_no_memory() {
+        let range = |first, last| Range {
+            first,
+            last,
+            write: true,
+        };
+        let full = || {
+            let mut ranges = Ranges::default();
+            (0..MAX_RANGES as u64).for_each(|i| ranges.set(range(2 * i, 2 * i)));
+            assert_eq!(ranges.0.len(), MAX_RANGES);
+            ranges
+        };
+        let fits = |ranges: &Ranges, left: usize| {
+            assert_eq!(ranges.0.len(), left);
+            let room = ranges.0.capacity();
+            assert!(room <= 4 * left, "room for {room} ranges, has {left}");
+        };
+        let mut ranges = full();
+        ranges.clear(range(1, u64::MAX));
+        fits(&ranges, 1);
+        ranges.clear(range(0, 0));
+        fits(&ranges, 0);
+        // One LOCK takes the place of all.
+        let mut ranges = full();
+        ranges.set(range(0, u64::MAX));
+        fits(&ranges, 1);
+        let mut ranges = full();
+        for i in (0..MAX_RANGES).rev() {
+            ranges.clear(range(2 * i as u64, 2 * i as u64));
+            fits(&ranges, i);
+        }
+    }
 
     /// Every change of every set of ranges on a few bytes, of which the last one
     /// stands for all behind it.
