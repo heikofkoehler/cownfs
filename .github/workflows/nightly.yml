@@ -257,6 +257,10 @@ jobs:
               exit 1
             fi
           done
+          if ! grep -q '^2000000 names: at most' snapshots.log; then
+            echo "::error::no search among 2 million names of forks"
+            exit 1
+          fi
 
   replay:
     name: Changes repeated from the local log (random orders)

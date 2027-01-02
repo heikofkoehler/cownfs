@@ -686,8 +686,8 @@ committed between steps 2 and 5. Not in the table:
 
 - The pages of P's segment table on the way to those nodes, which a node reads once: 2 more for the
   first fork at 1 GiB, and 4 at 1 TiB. So the size of the volume plays this part.
-- A name that P has committed since H last read it: 7 to 10. Step 2 then reads P's manifest and what is
-  new of the tree.
+- A name that P has committed since H last read it: 7 to 9 with up to 1,000 names, up to 11 with
+  20,000. Step 2 then reads P's manifest and what is new of the tree.
 - The session object of H, which must name U before manifest 1 does. That is a write beside the
   one for the decision object, and all who wait share it.
 
