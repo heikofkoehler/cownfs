@@ -802,8 +802,9 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([benchmark.md](benchmark.md#reading-ahead)).
 - `fio` over a mounted volume was never run to measure
   ([how to](benchmark.md#fio-over-a-mount)).
-- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The test
-  exists, but no machine with 16 cores has run it, and CI skips it.
+- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The
+  measurement exists (`p4_parallel_reads_scale`, by hand only), but no machine with
+  16 cores has run it. CI checks that 16 reads are in the device at once.
 
 **Tests and CI**
 
