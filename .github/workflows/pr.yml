@@ -53,6 +53,7 @@ jobs:
       # The test is RED by design on smaller machines; do not weaken.
       - env:
           PART: ${{ matrix.part }}
+        shell: bash # with pipefail
         run: |
           scale="table_scale snapshot_boundary ownership half_applied"
           object() { # object <test files>
@@ -72,6 +73,7 @@ jobs:
                 | select(.name == "churnfs-object").targets[]
                 | select(.kind == ["test"]).name')
               object "$(grep -vxF "$(tr ' ' '\n' <<< "$scale")" <<< "$all")" ;;
+            *) echo "::error::no tests for the part '$PART'"; exit 1 ;;
           esac
 
   # One name for all parts.
