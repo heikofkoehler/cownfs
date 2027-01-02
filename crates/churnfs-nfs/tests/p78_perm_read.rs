@@ -335,7 +335,8 @@ fn readdir_without_search_shows_names_only() {
             let Reply::Dir { entries, eof: true } = reply else {
                 panic!("{reply:?}")
             };
-            let names: Vec<_> = entries.iter().map(|e| e.name.as_slice()).collect();
+            let mut names: Vec<_> = entries.iter().map(|e| e.name.as_slice()).collect();
+            names.sort();
             assert_eq!(names, [b"a", b"b"]);
             for e in entries {
                 if who == STRANGER {

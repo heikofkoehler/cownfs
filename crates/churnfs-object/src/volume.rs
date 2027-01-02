@@ -2075,7 +2075,7 @@ mod tests {
     fn a_change_stops_waiting_for_a_lost_volume() {
         use crate::{BucketOp, Fault, FaultBucket};
         let mut halves = 0;
-        for first in (1..).step_by(9) {
+        for first in 1.. {
             let store = Arc::new(MemObjectStore::new());
             let (mut fs, sink) =
                 create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 16).unwrap();
