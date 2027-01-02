@@ -132,7 +132,13 @@ pub fn first_use(
     maker.lease = Some(lease);
     let done = maker.make(ask);
     match (&done, maker.told) {
-        (Ok(FirstUse::Opened(_, volume)), _) => lease.add_volume(volume),
+        (Ok(FirstUse::Opened(_, volume)), _) => {
+            lease.add_volume(volume);
+            // The session has ended meanwhile, and another node may have the fork.
+            if volume.is_fenced() {
+                return Err(io_err(lease.is_over()));
+            }
+        }
         (_, Told::Sent) => lease.leaves(f.fork),
         (_, Told::Intended) => lease.intends_no_more(f.fork),
         (_, Told::Nothing) => {}

@@ -12,6 +12,7 @@ use std::time::Duration;
 use churnfs_core::engine::{entry_key, ForkExpiry, ForkLevel, Fs, FsError, NewFork, ROOT_INO};
 use churnfs_object::branch::first_use_as;
 use churnfs_object::keys::test_id;
+use churnfs_object::liveness::{break_session, read_session};
 use churnfs_object::manifest::TreeRoot;
 use churnfs_object::{
     create_volume, first_use, open_volume, Asked, Bucket, BucketOp, CreateError, ETag, Fault,
@@ -1193,4 +1194,35 @@ fn a_manifest_names_only_a_session_that_goes_on() {
     assert!(generations(&inner, "r", f.fork).is_empty());
     // Anybody else may.
     assert_eq!(use_it(&inner, "r", &f), "opened");
+}
+
+/// Another node ends the session and takes the fork over after the last look at its
+/// log.
+#[test]
+fn a_volume_of_a_session_that_has_ended_is_not_handed_out() {
+    let inner = mem();
+    let (mut p, snap) = parent(&inner, "r");
+    let f = enter(&mut p.0, test_id("p"), snap, test_id("b"));
+    let ours = lease(&inner, "n1");
+    let calls = Hooked::new(&inner);
+    let (others, ending) = (inner.clone(), ours.clone());
+    let dir = keys("r", f.fork).manifest_dir();
+    calls.after(BucketOp::List, &dir, 2, move || {
+        let (node, session) = (ending.node(), ending.session());
+        let (object, seen) = read_session(&*others, "r", node, session).unwrap().unwrap();
+        let watched = (object.as_ref(), &seen);
+        break_session(&*others, "r", node, session, watched, ("n2", 1)).unwrap();
+        let (mut fs, _volume) = open_volume(others, "r", f.fork, "n2").unwrap();
+        write(&mut fs, "b", b"of the other");
+        fs.commit().unwrap();
+        // It finds out with its next beat.
+        ending.round();
+        assert!(ending.is_replaced());
+    });
+    let store: Store = calls.clone();
+    let done = first_use(&store, "r", &f, &ours, &mut nobody);
+    let e = done.map(|u| said(&u));
+    assert!(e.is_err() && calls.all_ran(), "{e:?}");
+    let (fs, _) = open_volume(inner, "r", f.fork, "n3").unwrap();
+    assert_eq!(read(&fs, "b"), b"of the other");
 }
