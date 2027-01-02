@@ -361,7 +361,6 @@
 <tr><td><b>Namespace</b></td><td>One table, one level of names</td><td>Volumes inside volumes, at any depth</td></tr>
 <tr><td><b>Snapshots</b></td><td>Cost grows with the volume; refused in a cluster</td><td>One commit, whatever the size</td></tr>
 <tr><td><b>Branches</b></td><td>None</td><td>A new volume that shares its parent’s segments</td></tr>
-<tr><td><b>Byte-range locks</b></td><td>One range per lock owner, no LOCKT</td><td>Several ranges, and LOCKT</td></tr>
 <tr><td><b>After a crash</b></td><td>A client may have to remount</td><td>It resumes without an error</td></tr>
 </table>
 <p class="small" style="position:absolute;left:128px;top:930px;width:1660px">Not tested yet: real AWS S3, and macOS clients with a cluster. The stored format may still change, and only test data is in it.</p>
