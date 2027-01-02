@@ -27,7 +27,7 @@ const LONG: [[u8; 255]; 3] = [[b'x'; 255], [b'y'; 255], [b'z'; 255]];
 
 /// Changes of the files that [`build`] makes, with what each one asks for.
 #[rustfmt::skip]
-const OPS: [(&str, Change, Op); 32] = [
+const OPS: [(&str, Change, Op); 33] = [
     ("unlink", Change::Unlink, |fs| fs.unlink(ROOT_INO, LARGE[0])),
     ("truncate to 0", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[1]), 0)),
     ("truncate into the first block", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[2]), MIDDLE)),
@@ -67,6 +67,10 @@ const OPS: [(&str, Change, Op); 32] = [
     ("smaller attribute", Change::Xattrs(Some(20), 16), |fs| fs.setxattr(ino(fs, b"g"), b"a", b"1")),
     ("remove an attribute", Change::Xattrs(Some(16), 1), |fs| fs.removexattr(ino(fs, b"g"), b"b").map(drop)),
     ("new snapshot", Change::SnapshotCreate(0), |fs| fs.snapshot_create(b"new").map(drop)),
+    ("new snapshot with an ID", Change::SnapshotCreate(0), |fs| {
+        let origin = SnapOrigin { by: MadeBy::Admin, call: [1; 16], ..Default::default() };
+        fs.snapshot_make(b"named", &origin).map(drop)
+    }),
     ("delete a snapshot", Change::SnapshotDelete, |fs| {
         let (id, _) = fs.snapshot_list()?[0];
         fs.snapshot_delete(id)
@@ -85,7 +89,7 @@ fn all(fs: &Fs) -> impl PartialEq {
         fs.snaps.to_sorted_vec().unwrap(),
         fs.closing.clone(),
     );
-    let next = (fs.next_inode, fs.next_snap, fs.snaps_change);
+    let next = (fs.next_inode, fs.next_snap, fs.change_counter());
     let other = (fs.quota_usage.clone(), fs.xattrs.clone());
     (space, trees, next, other, fs.change_count())
 }

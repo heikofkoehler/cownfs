@@ -12,7 +12,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     find crates -name '*.rs' -exec touch {} + \
  && cargo build --release -p churnfs-nfs -p churnfs-mkfs -p churnfs-fsck \
  && mkdir -p /out \
- && cp target/release/churnfs-server target/release/churnfs-mkfs target/release/churnfs-fsck /out/
+ && cp target/release/churnfs-server target/release/churnfs-mkfs target/release/churnfs-fsck \
+    target/release/churnfs-snapshot /out/
 
 FROM debian:bookworm-slim AS server
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates \

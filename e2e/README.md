@@ -284,16 +284,19 @@ Steps with `--namespace`:
    filesystem. Trees are written and read through nodes that do not own the
    volume, so the kernel follows referrals. `users` runs on `/b` that way.
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
-   `POST /move?volume=b&to=<free node>`, sent inside the free node's
-   container (the port is on loopback), moves it. The new owner must serve
+   `POST /move?volume=b&to=<free node>` with the admin token, sent inside the free
+   node's container, moves it. The new owner must serve
    within 30 s, must log that it was named as the next owner and that it took over the
    NFS state with no grace period, and every acknowledged write must be there.
-4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
+4. **Snapshots by a call**: the node that serves `/a` is asked for a snapshot of `/b`
+   and passes the call on. The snapshot has the tree from before and not the one
+   written after it. After the restart of step 5 every node lists it, and one deletes it.
+5. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
    volumes come back with their trees.
-5. **Split**: a tree is written under `/a/proj`, then
+6. **Split**: a tree is written under `/a/proj`, then
    `churnfs-mkfs --cluster .../c --split-from a --path /proj`. The
    controller places the new volume and `/c` holds the tree; `/a/proj` is unchanged.
-6. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
+7. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
 ## Conformance runs
 
@@ -523,7 +526,7 @@ namespace nodes are reached from the client containers):
 | Port | Service |
 |---|---|
 | 22049 | NFS on `churnfs` (`CHURNFS_HOST_PORT`) |
-| 23049 | Metrics and `/healthz` on `churnfs` (`CHURNFS_METRICS_PORT`); POST is refused. The other servers keep this port on loopback |
+| 23049 | Metrics and `/healthz` on `churnfs` (`CHURNFS_METRICS_PORT`); POST is refused. The namespace nodes open this port to each other, with the token `e2e-tests`; the other servers keep it on loopback |
 | 19000 | RustFS S3 API (`RUSTFS_HOST_PORT`), keys `minioadmin` / `minioadmin` |
 
 `CHURNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.
@@ -558,7 +561,7 @@ Move a volume, see who owns it, split a directory off. Run one-off tools as
 DNS name, so other nodes could refer clients to it instead of the node.
 
 ```sh
-docker compose --profile ns exec ns-1 curl -fsS -X POST \
+docker compose --profile ns exec ns-1 curl -fsS -X POST -H 'Authorization: Bearer e2e-tests' \
     'http://127.0.0.1:3049/move?volume=b&to=ns-3'
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init \
     --cluster s3://churnfs-test/ns-$CHURNFS_RUN/b            # "manifest: ... owner=ns-3"

@@ -196,22 +196,30 @@ the part (24 bits). Part 0, all little-endian:
 
 | Bytes | Field |
 |---|---|
-| 0 | version (2), now 1 |
+| 0 | version (2), now 2 |
 | 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, and the dead lists have a row of work for it |
 | 4 | number of parts that follow (4) |
 | 8 | boundary (8): all blocks of the snapshot have lower numbers, and all given out later have not. The first number of a segment |
 | 16, 24, 32 | nodes of its inode, directory and extent tree (8 each) |
 | 40 | data blocks (8) |
 | 48, 56, 64 | next inode number, change counter, latest time stamp (8 each), as in the manifest |
-| 72–123 | zeros |
+| 72 | change value of the directory with its forks below `.branches` (8): the change counter when the snapshot was made. Forks will raise it (V4.5) |
+| 80 | ID of the call that made it (16), chosen by the caller, so that a repeated call finds the snapshot. Zeros: none |
+| 96 | when it was made (8), in seconds since 1970. 0: not said |
+| 104 | when it expires (8), in seconds since 1970. 0: never. Nothing acts on it yet ([V4.12](plan-items.md#v412-checkpoints-forks-and-volumes-that-expire-m)) |
+| 112 | number of its forks (4). Not 0: it cannot be deleted. Nothing counts them yet (V4.5) |
+| 116 | user ID of the caller (4), only if made with `mkdir` |
+| 120 | who made it (1): 0 not said, 1 the schedule, 2 a call on the admin port, 3 `mkdir` (V3.7) |
+| 121–123 | zeros |
 
 Each further part has the quota usage of 10 users, sorted by uid: uid (4) and
 blocks (8), then 4 zero bytes. Users without blocks are left out. Places that are
 not used have the uid 2³²−1 and 0 blocks. So a snapshot takes two records, and one
 more for every 10 users.
 
-A volume with another version or an unknown flag does not open. Nor does one whose
-newest snapshot has no part 0: that is damage.
+A record with another version, an unknown flag or an unknown maker is refused when it is
+first read: opening the volume reads none. There is no conversion from version 1, which
+had zeros from byte 72 on. A snapshot without part 0 is damage.
 
 #### Dead lists
 
@@ -787,7 +795,6 @@ stored. These steps change what this document describes:
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
 | [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log |
-| [V3.4](plan-items.md#v34-create-list-and-delete-snapshots-through-the-cluster-f-m) | A snapshot records who made it, a hash of the call, an expiry and the number of its forks |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
