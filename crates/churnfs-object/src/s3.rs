@@ -1230,6 +1230,7 @@ mod tests {
         // Where the client knows a status, it has words of its own for it.
         for (method, status, text) in [
             ("PUT", "501 Not Implemented", "501 Not Implemented"),
+            ("PUT", "400 Bad Request", "400 Bad Request"),
             ("PUT", "403 Forbidden", "lacked the necessary privileges"),
             ("PUT", "401 Unauthorized", "lacked valid authentication"),
             ("GET", "403 Forbidden", "403 Forbidden"),
@@ -1250,6 +1251,42 @@ mod tests {
             asked.dedup();
             assert_eq!(asked.len(), 1, "{status}");
         }
+        // The stub sends the headers below with every reply, so without an
+        // ETag only from here.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = connect_impatient(&format!("http://{}", l.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n\
+                      <ListBucketResult/>",
+                );
+            }
+        });
+        let patience = Duration::from_secs(3600);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("ETag") && !e.contains("so conditional"), "{e}");
+    }
+
+    /// S3 answers a request that came too slowly with 400. That passes.
+    #[test]
+    fn a_slow_request_is_no_refusal_of_the_check() {
+        let (url, seen) = stub(|_, request| match request.line.starts_with("PUT") {
+            true => (
+                "400 Bad Request".into(),
+                "<Error><Code>RequestTimeout</Code></Error>".into(),
+            ),
+            false => ("200 OK".into(), "<ListBucketResult/>".into()),
+        });
+        let bucket = connect_impatient(&url);
+        let patience = Duration::from_millis(250);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        assert!(e.to_string().contains("so conditional"), "{e}");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().filter(|r| r.line.starts_with("PUT")).count() > 1);
     }
 
     /// A store that does not take the request may still delete one at a time.
