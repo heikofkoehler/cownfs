@@ -1599,24 +1599,18 @@ fn options() -> LogOptions {
     }
 }
 
-/// Lock a directory that was in use before. A test that starts a process can
-/// keep it locked for a moment: until its exec, the process has a copy of every
-/// open file.
-fn lock_again(dir: &Path) -> LogDir {
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match LogDir::lock(dir, &options()) {
-            Err(OpenError::Locked) if std::time::Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            log => return log.unwrap(),
-        }
-    }
+/// For a test that starts a process, until that runs its own program, and for one
+/// that needs a lock to be free as soon as the log is gone: before its own program
+/// the process has a copy of every open file, and keeps a lock.
+fn no_other_starts() -> std::sync::MutexGuard<'static, ()> {
+    static STARTS: Mutex<()> = Mutex::new(());
+    STARTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[test]
 fn the_log_on_a_real_disk() {
     use std::os::unix::fs::PermissionsExt;
+    let _alone = no_other_starts();
     let dir = TempDir::new("real");
     let log = with_threads(LogDir::lock(&dir.0, &options()).unwrap(), 8, 20, false);
     let status = log.status();
@@ -1633,7 +1627,7 @@ fn the_log_on_a_real_disk() {
     });
     drop(log);
 
-    let dir_locked = lock_again(&dir.0);
+    let dir_locked = LogDir::lock(&dir.0, &options()).unwrap();
     assert_eq!(dir_locked.identity().log, last.unwrap().log);
     assert!(
         dir_locked.identity().boot.len() >= 32,
@@ -1673,6 +1667,7 @@ fn another_process() {
 /// Starts it, and returns it with its first answer.
 fn start_process(dir: &Path) -> (std::process::Child, String) {
     use std::io::BufRead;
+    let _alone = no_other_starts();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1710,6 +1705,7 @@ fn only_one_process_has_the_log() {
     assert!(locked());
 
     // A program that is started meanwhile does not keep the lock.
+    let alone = no_other_starts();
     let mut program = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -1723,6 +1719,7 @@ fn only_one_process_has_the_log() {
     let runs = program.try_wait().unwrap().is_none();
     program.kill().unwrap();
     program.wait().unwrap();
+    drop(alone);
     assert!(runs && again.is_some());
     drop(again);
 
@@ -1738,9 +1735,10 @@ fn only_one_process_has_the_log() {
 /// The lock is held until the last thread that could write is gone.
 #[test]
 fn the_lock_outlives_the_writer() {
+    let _alone = no_other_starts();
     let dir = TempDir::new("drop");
     for _ in 0..5 {
-        let log = lock_again(&dir.0);
+        let log = LogDir::lock(&dir.0, &options()).unwrap();
         let (log, _) = log.recover(None, Arc::new(Heard::default())).unwrap();
         log.append(volume(1), 1, 1, 0, b"x", b"").unwrap();
         let _ = log.want(volume(1), 1, 1);
