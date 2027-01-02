@@ -516,6 +516,7 @@ What is left for 3.39b:
 - One line each for the other rules. `Epoch`: `MarkState::holds` is true after a replay that no commit has stored. `Barrier`: `VolumeLog` forgets a barrier and gives the next record the change before it as stored. `NewId`: a damaged log keeps its ID. `Lease`: `VolumeSlot::serving` and `unconfirmed` do not ask for the lease.
 - Orders that find them are in the description of each `Act`: `Epoch` needs `Hold` before the start, so that no commit follows the replay; `NewId` needs a `Pass` before `Flip`, since without a beat the log cannot know what it lacks; `Lease` needs a commit before the `Cut`, or the 10 s refuse first.
 - The tests A, B and C at `local`, the long run and its job in nightly.yml, and the parts in e2e. Test D needs the disk of 3.37 for a sync that hangs. The log of 64 MB, its smallest, takes a few GB of memory in a debug build, so run one `Sim` at a time.
+- The clock of `Lab` does not move the times in object/liveness/left.rs, the pauses and limits in object/liveness.rs, nor the time in a record and in the mark. In a `Sim` do not call `judge_records`, whose thread sends requests by itself: call `judge_records_now` in a step, or `judge_records_at(now, passed)` for the hour and the 7 days.
 
 Limits of `Sim`: with a log, a seed repeats the steps, but not surely the call of the disk at which a crash comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
 
@@ -1285,7 +1286,7 @@ As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes
 
 With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
 
-*Local log*: these are tests of `s3`, and 3.37 makes them say so. `RigOptions::level` says what `Ledger` accepts after a crash ([3.39](#339-fault-tests-of-the-two-levels-m)). With `RigOptions::logs` each node has a log.
+*Local log*: these are tests of `s3`, and 3.37 makes them say so. `RigOptions::level` says what `Ledger` accepts after a crash ([3.39](#339-fault-tests-of-the-two-levels-m)). With `RigOptions::logs` each node has a log, but replies do not come from it before 3.37.
 
 ### 5.18 Versioning runbook; fsck names lost objects (S)
 
