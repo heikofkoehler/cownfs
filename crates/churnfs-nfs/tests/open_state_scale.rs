@@ -55,10 +55,7 @@ fn client(sm: &StateManager, n: u64) -> u64 {
 fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
     let mut times: [Vec<u128>; 3] = Default::default();
     for i in 0..20_000u64 {
-        let file = FileKey {
-            volume: volume(i % 1000),
-            ino: 1_000_000 + i,
-        };
+        let file = FileKey::live(volume(i % 1000), 1_000_000 + i);
         let seqid = 2 * i as u32;
         let t = Instant::now();
         let o = sm.open(seqid, cid, owner.to_vec(), file, 3, 0, false);
@@ -95,10 +92,7 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
         let client = (i % volumes % clients) as usize;
         let of = 10 * client + (i % 10) as usize;
         let owner = format!("open id:{:08}", i % 10).into_bytes();
-        let file = FileKey {
-            volume: volume(i % volumes),
-            ino: 2 + i / volumes,
-        };
+        let file = FileKey::live(volume(i % volumes), 2 + i / volumes);
         numbers[of] += 1;
         let o = sm.open(numbers[of], cids[client], owner, file, 3, 0, false);
         ids.push((o.unwrap().stateid, of));
@@ -145,10 +139,7 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
 /// of locks without a range, and none after the CLOSE.
 fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
     let locked = volumes / 100;
-    let file = |n: u64| FileKey {
-        volume: volume(n * 100),
-        ino: 2,
-    };
+    let file = |n: u64| FileKey::live(volume(n * 100), 2);
     let open = |n: u64| {
         let owner = b"locker".to_vec();
         let open = sm.open(n as u32 + 1, cid, owner, file(n), 3, 0, false);
@@ -235,10 +226,7 @@ fn large_clients_and_busy_files() {
     sm.set_lease(Duration::from_secs(3600));
     let me = client(&sm, 1);
     for n in [1_000u64, 10_000, 100_000] {
-        let file = FileKey {
-            volume: volume(n),
-            ino: 2,
-        };
+        let file = FileKey::live(volume(n), 2);
         for i in 0..n {
             let owner = i.to_be_bytes().to_vec();
             sm.apply_record(&churnfs_nfs::state::StateLogRecord::Open {
@@ -268,10 +256,7 @@ fn large_clients_and_busy_files() {
 
     let large = client(&sm, 2);
     for i in 0..1_000_000u64 {
-        let file = FileKey {
-            volume: volume(i % 250_000),
-            ino: i,
-        };
+        let file = FileKey::live(volume(i % 250_000), i);
         let seqid = i as u32 + 1;
         let o = sm.open(seqid, large, b"o".to_vec(), file, 3, 0, false);
         o.unwrap();
@@ -281,10 +266,7 @@ fn large_clients_and_busy_files() {
         let others = s.spawn(|| {
             let (mut longest, mut n) = (Duration::ZERO, 0u32);
             while !done.load(Relaxed) {
-                let file = FileKey {
-                    volume: volume(n as u64),
-                    ino: u64::MAX,
-                };
+                let file = FileKey::live(volume(n as u64), u64::MAX);
                 let t = Instant::now();
                 let o = sm.open(2 * n + 1, me, b"x".to_vec(), file, 3, 0, false);
                 sm.close(&o.unwrap().stateid, 2 * n + 2).unwrap();

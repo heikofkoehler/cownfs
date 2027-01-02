@@ -354,7 +354,8 @@ impl StateManager {
         reclaim: bool,
     ) -> Result<OpenRecord, NfsError> {
         let args = [access as u8, deny as u8, reclaim as u8];
-        let args = [&file.volume[..], &file.ino.to_be_bytes(), &args].concat();
+        let (snap, ino) = (file.snap.to_be_bytes(), file.ino.to_be_bytes());
+        let args = [&file.volume[..], &snap, &ino, &args].concat();
         let request = request_id(&args);
         let who = StepOwner::Name {
             client,

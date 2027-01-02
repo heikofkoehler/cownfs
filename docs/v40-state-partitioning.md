@@ -187,7 +187,7 @@ derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
-Both sides name the version of the records first (5 today). If they differ, each says
+Both sides name the version of the records first (6 today). If they differ, each says
 so once, and the standby stops to follow and is not promoted: it has no state
 that clients could rely on. Update the standby before the primary, and start it
 again after the primary. A standby of version 1 sees only a primary with nothing

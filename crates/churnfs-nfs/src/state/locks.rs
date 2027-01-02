@@ -784,7 +784,7 @@ mod tests {
             let (client, confirm) = sm.setclientid([1; 8], b"x".to_vec(), 0).unwrap();
             sm.confirm(client, confirm, 0).unwrap();
             let volume = [9; 16];
-            let file = FileKey { volume, ino: 1 };
+            let file = FileKey::live(volume, 1);
             let open = sm.open(1, client, b"o".to_vec(), file, 3, 0, false);
             let open = open.unwrap().stateid;
             let args = LockArgs {

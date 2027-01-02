@@ -18,11 +18,25 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
 
-/// A file in any volume: inode numbers repeat between volumes.
+/// A file in any volume: inode numbers repeat between volumes, and between the
+/// live files of one and its snapshots. Sorted by volume first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileKey {
     pub volume: [u8; 16],
+    /// 0: a live file.
+    pub snap: u32,
     pub ino: u64,
+}
+
+impl FileKey {
+    /// A file that is in no snapshot.
+    pub fn live(volume: [u8; 16], ino: u64) -> FileKey {
+        FileKey {
+            volume,
+            snap: 0,
+            ino,
+        }
+    }
 }
 
 /// One served volume. It lives as long as anyone holds the `Arc`; new
@@ -107,12 +121,9 @@ impl VolumeSlot {
         self.volume.as_ref()
     }
 
-    /// The key of this volume's file `ino`.
+    /// The key of this volume's live file `ino`.
     pub fn key(&self, ino: u64) -> FileKey {
-        FileKey {
-            volume: self.uuid,
-            ino,
-        }
+        FileKey::live(self.uuid, ino)
     }
 
     /// May requests for this volume be answered now? False while an object

@@ -12,6 +12,7 @@ use crate::nfs4::{
     NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
 };
 use crate::perm;
+use crate::slot::FileKey;
 use crate::state::{
     Answer, Begun, Claim, LockArgs, Locker, OpenAnswer, OpenArgs, Opened, Reserved, Step,
     OPEN4_SHARE_ACCESS_WRITE,
@@ -195,7 +196,7 @@ impl Session {
             let args = OpenArgs {
                 client: clientid,
                 owner,
-                file: self.key(Self::state_ino(file)?),
+                file: self.state_key(file)?,
                 access: share_access,
                 deny: share_deny,
                 claim,
@@ -289,12 +290,14 @@ impl Session {
         }
     }
 
-    /// The inode number of a file in the open state: snapshot inodes are
-    /// namespaced into the high bits so they can't collide with live ones.
-    fn state_ino(file: Fh) -> Result<u64, u32> {
+    /// The key of a file of the current volume in the open state.
+    fn state_key(&self, file: Fh) -> Result<FileKey, u32> {
         match file {
-            Fh::Snapshot { snap_id, ino } => Ok(((snap_id as u64) << 32) | ino),
-            Fh::Live(ino) => Ok(ino),
+            Fh::Snapshot { snap_id, ino } => Ok(FileKey {
+                snap: snap_id,
+                ..self.key(ino)
+            }),
+            Fh::Live(ino) => Ok(self.key(ino)),
             Fh::SnapshotsDir => Err(NFS4ERR_ISDIR),
         }
     }

@@ -290,7 +290,7 @@ mod tests {
 
     fn file(volume: u8, ino: u64) -> FileKey {
         let volume = [volume; 16];
-        FileKey { volume, ino }
+        FileKey::live(volume, ino)
     }
 
     /// A server that writes the WAL at `path`, with a client.
@@ -364,7 +364,7 @@ mod tests {
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(
             e,
-            "open state of version 1, this build reads 5: \
+            "open state of version 1, this build reads 6: \
              delete the file or start the build that wrote it"
         );
         assert_eq!(std::fs::read(&path).unwrap(), old);

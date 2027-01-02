@@ -578,14 +578,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x05"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x06"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
         n3.agent.owned_volume() == Some(test_id("va"))
     });
-    assert!(n3.noted("open state of version 1, this build reads 5); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 6); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");

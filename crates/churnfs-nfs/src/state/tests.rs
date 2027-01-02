@@ -1,10 +1,7 @@
 use super::*;
 
 fn key(ino: u64) -> FileKey {
-    FileKey {
-        volume: [9; 16],
-        ino,
-    }
+    FileKey::live([9; 16], ino)
 }
 use std::time::Duration;
 
@@ -1184,13 +1181,7 @@ fn volumes_do_not_conflict() {
         id
     };
     let (c1, c2) = (client(1), client(2));
-    let (x, y) = (
-        key(7),
-        FileKey {
-            volume: [8; 16],
-            ino: 7,
-        },
-    );
+    let (x, y) = (key(7), FileKey::live([8; 16], 7));
     // c1 has X/7 open and denies everybody else everything.
     let all = sm.open(1, c1, b"o".to_vec(), x, 3, 3, false).unwrap();
     assert!(sm.open(1, c2, b"o".to_vec(), x, 1, 0, false).is_err());
@@ -1200,6 +1191,28 @@ fn volumes_do_not_conflict() {
     lock(c1, x).unwrap();
     assert!(matches!(lock(c2, x), Err(NfsError::LockDenied(_))));
     lock(c2, y).unwrap();
+}
+
+/// The same with a file in a snapshot and the live one.
+#[test]
+fn snapshots_do_not_conflict() {
+    let sm = StateManager::new();
+    let (c1, c2) = (client(&sm, [1; 8], vec![1]), client(&sm, [2; 8], vec![2]));
+    let live = FileKey::live([9; 16], 1 << 32 | 7);
+    let snap = |snap| FileKey {
+        snap,
+        ..FileKey::live([9; 16], 7)
+    };
+    for (n, file) in [(1, live), (2, snap(1)), (3, snap(2))] {
+        sm.open(n, c1, b"o".to_vec(), file, 1, 3, false).unwrap();
+        assert!(sm.open(1, c2, b"o".to_vec(), file, 1, 0, false).is_err());
+    }
+    let files = sm.opens_of(&[9; 16]);
+    assert_eq!(files.len(), 3);
+    for o in files {
+        lock_at(&sm, c1, b"l", o.file, 1, 0, 9).unwrap();
+    }
+    assert_eq!(sm.locks_of(&[9; 16]).len(), 3);
 }
 
 /// The WAL, the tail stream and the state a move hands over hold these bytes.
@@ -1213,6 +1226,7 @@ fn record_bytes() {
     let clientid = 0x1122334455667788;
     let file = FileKey {
         volume: *b"the volume's ID.",
+        snap: 0x0a0b0c0d,
         ino: 0x99aabbccddeeff00,
     };
     let owner = b"own".to_vec();
@@ -1240,7 +1254,7 @@ fn record_bytes() {
                 answer: None,
             },
             b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \x40\0\x01\x02\x03\x04abcdefghijkl\0\0\0\x05\0",
         ),
         (
@@ -1263,7 +1277,7 @@ fn record_bytes() {
                 }),
             },
             b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\x10\x01\x02\x03\x04abcdefghijkl\0\0\0\x05\x01\
               \x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\0\x0a\x01\
               \0\0\0\x10\0\0\0\x20\0\0\0\x0b\0\0\0\0\0\0\0\x0c\0",
@@ -1298,7 +1312,7 @@ fn record_bytes() {
                 open: *b"mnopqrstuvwx",
             }),
             b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
               \x01\x02\x03\x04abcdefghijkl\0\0\0\x05mnopqrstuvwx",
         ),
@@ -1315,7 +1329,7 @@ fn record_bytes() {
                 open: *b"mnopqrstuvwx",
             }),
             b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\x02\
               \x01\x02\x03\x04abcdefghijkl\0\0\0\x05mnopqrstuvwx",
         ),
@@ -1330,7 +1344,7 @@ fn record_bytes() {
               \0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\x03",
         ),
     ];
-    assert_eq!(STATE_VERSION, 5);
+    assert_eq!(STATE_VERSION, 6);
     for (rec, bytes) in records {
         assert_eq!(rec.encode(), bytes, "{rec:?}");
         let (back, used) = StateLogRecord::decode(bytes).unwrap();
@@ -1662,10 +1676,7 @@ fn an_expired_client_gives_way() {
 fn opens_are_found_by_volume() {
     let sm = StateManager::new();
     let cid = client(&sm, [1; 8], b"x".to_vec());
-    let file = |volume: u8, ino| FileKey {
-        volume: [volume; 16],
-        ino,
-    };
+    let file = |volume: u8, ino| FileKey::live([volume; 16], ino);
     let mut ids = Vec::new();
     for volume in 0..200u8 {
         for ino in [0, 5, u64::MAX] {
@@ -2332,13 +2343,7 @@ fn locks_follow_a_table_of_bytes() {
         let end = offset.saturating_add(length).min(BYTES + 1);
         offset as usize..end as usize
     };
-    let files = [
-        key(1),
-        FileKey {
-            volume: [8; 16],
-            ino: 1,
-        },
-    ];
+    let files = [key(1), FileKey::live([8; 16], 1)];
     let mut seed = 3u64;
     let mut rand = move |n: u64| {
         seed ^= seed << 13;

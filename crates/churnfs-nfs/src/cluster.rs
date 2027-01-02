@@ -777,7 +777,7 @@ mod tests {
         let (cid, confirm) = sm.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
         sm.confirm(cid, confirm, 0).unwrap();
         let open = |n, volume| {
-            let file = crate::slot::FileKey { volume, ino: 5 };
+            let file = crate::slot::FileKey::live(volume, 5);
             let o = sm.open(n, cid, b"o".to_vec(), file, 3, 0, false);
             o.unwrap().stateid
         };
@@ -796,18 +796,18 @@ mod tests {
     fn state_of_another_version_or_volume_is_refused() {
         let error = |raw: &[u8]| decode_state(raw, [9; 16]).unwrap_err().to_string();
         let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
-        let text = "open state of version 1, this build reads 5";
+        let text = "open state of version 1, this build reads 6";
         assert_eq!(error(old), text);
         assert_eq!(error(b"CWST\0\0\0\0"), text);
         assert!(error(b"CWST\x03\0\0\0\0").contains("version 3"));
         assert!(error(b"CWST").contains("malformed"));
-        assert!(error(b"CWST\x05\xff\xff\xff\xff").contains("malformed"));
+        assert!(error(b"CWST\x06\xff\xff\xff\xff").contains("malformed"));
 
         let open = |volume| {
             encode_state(&[StateLogRecord::Open {
                 clientid: 1,
                 owner: vec![1],
-                file: crate::slot::FileKey { volume, ino: 5 },
+                file: crate::slot::FileKey::live(volume, 5),
                 modes: crate::state::Modes::of(1, 0),
                 stateid: crate::nfs4::StateId {
                     seqid: 0,
