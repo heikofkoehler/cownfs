@@ -1493,6 +1493,7 @@ fn a_full_disk_is_tried_again() {
         }
         let why = log.log.status().not_used.unwrap();
         assert!(why.contains("no space"), "{why}");
+        assert_eq!(log.log.sync_running(), None, "the disk has answered");
         let calls = disk.calls();
         assert_eq!(
             log.log.want(volume(1), 1, seq),

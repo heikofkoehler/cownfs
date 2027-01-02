@@ -494,7 +494,8 @@ fn volumes_at_rest_cost_nothing() {
     let store = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store));
     let mut servers = Vec::new();
-    for i in 0..1000 {
+    // Each has two descriptors, and a process on Linux has 1,024.
+    for i in 0..200 {
         let vol = format!("v{i}");
         let (mut fs, sink) = create_volume(net.clone(), "r", test_id(&vol), "n1", 1 << 18).unwrap();
         no_housekeeping(&sink);
@@ -745,6 +746,47 @@ fn a_commit_answers_if_the_log_does_not() {
         assert!(r.has("e"));
         disk.let_go();
     }
+}
+
+/// Only the first who wait for a disk that hangs lose the second. The others have a
+/// commit at once, until the disk answers again.
+#[test]
+fn a_disk_that_hangs_costs_one_wait() {
+    let slow = Limits::default().slow;
+    let disk = LogDisk::new();
+    let r = Rig::marked(&disk, Limits { slow, ..patient() }, ON_DEMAND);
+    let levels = levels(&r.local);
+    let used = levels.recv_timeout(TIMEOUT).unwrap();
+    assert!(admin(&r, "/healthz").ends_with("\r\n\r\nok\n"));
+    disk.hold();
+    let times = [0; 6].map(|_| {
+        let begin = Instant::now();
+        r.ask(r.mkdir(&format!("d{}", r.by_bucket()))).is_ok();
+        begin.elapsed()
+    });
+    // One is enough: each would wait so long if it had asked for no commit.
+    assert!(times[0] >= slow, "{times:?}");
+    assert!(times[1..].iter().any(|t| *t < slow), "{times:?}");
+    assert_eq!(r.by_log(), 0);
+    let health = admin(&r, "/healthz");
+    assert!(health.starts_with("HTTP/1.1 200 "), "{health}");
+    let want = "ok\nthe disk of the local log does not answer\n";
+    assert!(health.ends_with(want), "{health}");
+    let status = admin(&r, "/status");
+    let want = format!("\nchurnfs_durability {used}, but its disk does not answer: ");
+    assert!(status.contains(&want), "{status}");
+    // That is no change of the level, so nothing is printed.
+    let printed = levels.recv_timeout(MS * 2500);
+    assert_eq!(printed, Err(mpsc::RecvTimeoutError::Timeout));
+
+    disk.let_go();
+    until("the disk answers", || r.local.trouble().is_none());
+    until("the log confirms again", || {
+        r.ask(r.mkdir(&format!("d{}", r.by_bucket()))).is_ok();
+        r.by_log() > 0
+    });
+    assert!(r.local.close(TIMEOUT));
+    no_more(&levels);
 }
 
 /// No space for the log: commits answer. Later there is some.

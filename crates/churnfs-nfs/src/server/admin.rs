@@ -162,7 +162,7 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         // Always ok: without the log the server is slower, and not wrong.
         let text = match shared.local.trouble() {
             None => "ok\n".to_string(),
-            Some(why) => format!("ok\nthe local log is not in use: {why}\n"),
+            Some(why) => format!("ok\n{why}\n"),
         };
         ("200 OK", "text/plain", text)
     } else if let (Some(rest), Some(handoff)) =

@@ -368,7 +368,7 @@ needs longer than 1 s, or refuses, the client asks for a commit as well.
 |---|---|
 | The bucket does not answer | The log goes on until the oldest change is 10 s old, or the node cannot confirm any more that it has the volume. Then they wait, as [at `s3`](#when-the-store-does-not-answer) |
 | The log is full, because the bucket does not take what is in it | They wait for commits. Each commit makes room, and then the log confirms again |
-| A sync is slow, or the disk hangs | After 1 s they ask for a commit, and take what comes first |
+| A sync is slow, or the disk hangs | After 1 s they ask for a commit, and take what comes first. Changes that come later ask at once, until that sync ends. [`/healthz`](metrics.md#replies-and-the-local-log) says so |
 | A write or sync of the log fails | The log confirms nothing more until the next start of the server: what a disk has after a failed sync is not known. The server goes on at `s3`, and says so in a line `durability:` and on [`/healthz`](metrics.md#replies-and-the-local-log) |
 | There is no usable directory at the start | The same, and the line `durability:` says why |
 
@@ -973,7 +973,9 @@ With `--force-takeover` a server breaks the session of the owner without watchin
 it. Use it only when the owner is surely gone: else that process loses all its
 volumes, and may answer reads for up to 10 s beside the new owner. If the log of the
 owner may hold changes that are not in the bucket, it does not take the volume and
-leaves the session alone. With `--accept-log-loss` as well it does, and those changes are lost.
+leaves the session alone. With `--accept-log-loss` as well it does, and those changes are
+lost. So are those that the old process, if it still runs at `local`, confirms from its log
+until it notices.
 
 #### A server without its log
 

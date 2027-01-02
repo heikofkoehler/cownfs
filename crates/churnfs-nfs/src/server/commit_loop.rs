@@ -426,7 +426,8 @@ impl Session {
         let slot = self.slot();
         let stored = || slot.volume().and_then(|v| Some(v.log()?.stored_to()));
         let barrier = || slot.volume().map_or(0, |v| v.last_barrier());
-        let quiet = log.is_some() && slot.log_confirms() && Some(barrier()) <= stored();
+        let answers = || slot.log_confirms() && !slot.local.disk_hangs();
+        let quiet = log.is_some() && answers() && Some(barrier()) <= stored();
         let id = match quiet {
             true => fs.quiet_ticket_for_state(),
             false => fs.ticket_for_state(),

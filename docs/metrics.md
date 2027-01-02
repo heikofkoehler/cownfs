@@ -103,7 +103,9 @@ it is still being read after a start.
 `GET /status` has the level and the reason in one line, `churnfs_durability`. `GET /healthz`
 always answers 200 and `ok`, since the server serves correctly. It has a second line if the
 level is `local` and the log is not in use, except with `--log-dir none`. All three notice a
-disk that has failed within a second, also if no client waits for the log.
+disk that has failed within a second, also if no client waits for the log. While the disk
+has not answered for 1 s, `/status` and `/healthz` say that too. The line `durability:` in
+the log of the server does not, since a slow disk would fill it.
 
 ## Server
 

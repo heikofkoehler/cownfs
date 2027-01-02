@@ -162,7 +162,8 @@ impl LocalReplies {
         let mut told = None;
         let mut look = move |local: &LocalReplies| {
             let used = local.in_use_for_now();
-            let text = used.map(|_| local.describe());
+            // Without a disk that only hangs: it could come and go every second.
+            let text = used.map(|_| local.level_text(false));
             if text.is_some() && text != told {
                 say(text.as_deref().unwrap_or_default());
                 told = text;
@@ -387,11 +388,20 @@ impl LocalReplies {
         closed.is_ok()
     }
 
+    /// Has the log kept somebody waiting for so long that changes ask for a commit at
+    /// once? It may still answer first.
+    pub(crate) fn disk_hangs(&self) -> bool {
+        let running = self.log().and_then(|log| log.sync_running());
+        running.is_some_and(|time| time >= self.limits.slow)
+    }
+
     /// Why changes wait for the bucket although they should not. None: they do not,
     /// or that is what was asked for.
     pub fn trouble(&self) -> Option<String> {
-        self.without_log()
-            .and_then(|(w, asked)| (!asked).then_some(w))
+        match self.without_log() {
+            Some((why, asked)) => (!asked).then(|| format!("the local log is not in use: {why}")),
+            None => (self.disk_hangs()).then(|| "the disk of the local log does not answer".into()),
+        }
     }
 
     fn without_log(&self) -> Option<(String, bool)> {
@@ -411,11 +421,21 @@ impl LocalReplies {
         Some(self.never().unwrap_or_else(not_yet))
     }
 
-    /// The level that holds, for the log of the server and its status pages.
+    /// The level that holds, and whether the disk of the log hangs.
     pub fn describe(&self) -> String {
+        self.level_text(self.disk_hangs())
+    }
+
+    fn level_text(&self, hangs: bool) -> String {
         match (self.without_log(), self.level, self.node.get()) {
             (Some((why, _)), ..) => format!("s3, because {why}: changes wait for the bucket"),
-            (None, Durability::Local, Some((_, dir))) => format!("local, log in {dir}"),
+            (None, Durability::Local, Some((_, dir))) => {
+                let but = match hangs {
+                    true => ", but its disk does not answer: changes wait for the bucket",
+                    false => "",
+                };
+                format!("local, log in {dir}{but}")
+            }
             _ => "s3, as asked".into(),
         }
     }
