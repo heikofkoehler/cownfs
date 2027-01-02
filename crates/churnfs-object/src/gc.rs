@@ -901,6 +901,7 @@ mod tests {
         }
         (m.table, m.blocks_in_use, m.next_block) = (Arc::new(t), 8, 4 * 512);
         m.epoch = 2;
+        m.roots.snaps.live_nodes = 1;
         let log = ManifestLog::in_bucket(store.clone(), &k);
         log.create(&m).unwrap();
 

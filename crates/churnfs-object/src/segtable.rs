@@ -2012,6 +2012,43 @@ impl TableRoot {
         Ok(self.merged(src, segno)?.map(|e| e.at))
     }
 
+    /// [`Self::locate`], and the blocks that are live. One that was freed twice
+    /// is free, and no error here either.
+    pub fn locate_live(
+        &self,
+        src: &dyn PageSource,
+        segno: u64,
+    ) -> Result<Option<(Location, Live)>> {
+        let c = &self.changes;
+        if let Some(e) = c.adds.get(&segno) {
+            return Ok(Some((e.at, e.live)));
+        }
+        if segno >= self.max_segno() || c.drops.overlap(segno, segno + 1).is_some() {
+            return Ok(None);
+        }
+        let Some(mut e) = self.merged(src, segno)? else {
+            return Ok(None);
+        };
+        let first = segno * self.seg_blocks as u64;
+        for (from, to) in self.waiting_frees(segno) {
+            e.live.clear((from - first) as u16, (to - first) as u16);
+        }
+        let at = c.moves.get(&segno).map_or(e.at, |(at, _)| *at);
+        Ok(Some((at, e.live)))
+    }
+
+    /// The freed blocks of a segment that wait, as ranges.
+    fn waiting_frees(&self, segno: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let frees = &self.changes.frees;
+        let n = self.seg_blocks as u64;
+        let (mut at, end) = (segno * n, (segno + 1) * n);
+        std::iter::from_fn(move || {
+            let from = frees.overlap(at, end)?;
+            at = (*frees.0.range(..=from).next_back()?.1).min(end);
+            Some((from, at))
+        })
+    }
+
     /// The segments of each pack, and their bytes, that cannot be moved yet: a
     /// change that waits moves them out of it, or puts them there. The page of
     /// the pack may count them.
@@ -2053,14 +2090,10 @@ impl TableRoot {
         if let Some(&(at, held)) = c.moves.get(&segno) {
             (e.at, e.held) = (at, held);
         }
-        let n = self.seg_blocks as u64;
-        let first = segno * n;
-        let (mut at, mut freed) = (first, 0);
-        while let Some(from) = c.frees.overlap(at, first + n) {
-            let end = *c.frees.0.range(..=from).next_back().unwrap().1;
-            at = end.min(first + n);
-            free(&mut e.live, self.seg_blocks, segno, from, at)?;
-            freed += at - from;
+        let mut freed = 0;
+        for (from, to) in self.waiting_frees(segno) {
+            free(&mut e.live, self.seg_blocks, segno, from, to)?;
+            freed += to - from;
         }
         Ok(freed)
     }
@@ -4073,6 +4106,8 @@ mod tests {
             assert_eq!(got, want, "segment {no}");
             let at = self.t.locate(&self.s, no).unwrap();
             assert_eq!(at, want.map(|w| w.2), "segment {no}");
+            let both = self.t.locate_live(&self.s, no).unwrap();
+            assert_eq!(both, want.map(|w| (w.2, w.0)), "segment {no}");
         }
 
         /// The walks over everything, also with changes that wait.

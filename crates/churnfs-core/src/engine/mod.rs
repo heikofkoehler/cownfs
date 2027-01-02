@@ -89,7 +89,7 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
 /// Free blocks from which on space is short. More than one change of the trees
 /// can need, so that their height is looked up only below.
-const SHORT: u64 = 1024;
+pub const SHORT: u64 = 1024;
 
 /// Levels of the trees.
 #[derive(Clone, Copy)]
@@ -1578,6 +1578,11 @@ impl Fs {
             fs.next_change()
         };
         fs.all_is_staged();
+        // The node that `no_snapshots` made is no change that anybody waits
+        // for. Without this nobody would know that there is one to store.
+        if !fs.read_only && meta.root(tree::SNAPS).is_some_and(|r| r.is_none()) {
+            fs.mark_txg_dirty();
+        }
         Ok(fs)
     }
 

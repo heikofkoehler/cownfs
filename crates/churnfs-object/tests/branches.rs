@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use churnfs_core::block::BlockDevice;
-use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO, SHORT};
 use churnfs_core::health::missing_object;
 use churnfs_core::store::StoreError;
 use churnfs_object::keys::test_id;
@@ -468,6 +468,7 @@ fn made_up(store: &Store, vol: &str, segments: std::ops::Range<u64>, version: u8
     m.table = Arc::new(merged.root);
     m.next_block = segments.end * 512;
     m.blocks_in_use = (segments.end - segments.start) * 512;
+    m.roots.snaps.live_nodes = 1;
     m
 }
 
@@ -614,6 +615,119 @@ fn what_the_parent_removed_is_an_error() {
     assert_eq!(*m.volume, test_id("b").to_string());
     let dir = format!("{}/", keys("r", "p").manifest_dir());
     assert!(m.object.ends_with(&dir) && m.block == Some(z), "{m}");
+}
+
+/// The same for blocks that the compaction left out of a segment which the
+/// parent still has.
+#[test]
+fn what_the_parent_left_out_is_an_error() {
+    let store: Store = Arc::new(MemObjectStore::new());
+    let mut p = create(&store, "r", "p");
+    write(&mut p.0, "a", 0, &data(400, 1));
+    let snap = p.0.snapshot_create(b"s").unwrap();
+    settle(&mut p);
+    let (ino, _) = p.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
+    let blocks = p.0.debug_extent_blocks(ino).unwrap();
+    branch_of(&store, "r", "p", snap, "b");
+    p.0.snapshot_delete(snap).unwrap();
+    write(&mut p.0, "a", 0, &data(350, 2));
+    settle(&mut p);
+    let place = |p: &Open| {
+        let table = &p.1.last_manifest().table;
+        table
+            .locate(p.1.device().as_ref(), blocks[0] / 512)
+            .unwrap()
+    };
+    let before = place(&p).expect("50 blocks are in use");
+    p.1.set_gc_policy(GcPolicy {
+        compact_live_percent: 60,
+        ..GcPolicy::eager()
+    });
+    p.1.compact().unwrap();
+    settle(&mut p);
+    let now = place(&p).expect("50 blocks are in use");
+    assert_ne!(now, before, "nothing was compacted");
+
+    let dev = device(&store, "r", "b");
+    let said = format!("volume {}, generation 1: block ", test_id("b"));
+    let object = keys("r", "p").location(blocks[0] / 512, &now);
+    for (i, n) in blocks.iter().enumerate() {
+        match block(&dev, *n) {
+            Ok(got) => assert!(i >= 350 && got == data(400, 1)[i * B..][..B], "{i}"),
+            Err(e) => {
+                assert!(i < 350, "{i}: {e}");
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                let e = e.to_string();
+                assert!(e.starts_with(&format!("{said}{n} ")), "{e}");
+                assert!(e.contains(&test_id("p").to_string()), "{e}");
+                assert!(e.ends_with(&object), "{e}");
+            }
+        }
+    }
+    // Also if only a part of what is read is gone, and from the cache.
+    assert_eq!(blocks[351], blocks[348] + 3);
+    dev.set_cache_segments(4);
+    block(&dev, blocks[350]).unwrap();
+    let said = format!("{said}{} ", blocks[348]);
+    let mut buf = vec![0; 4 * B];
+    let e = dev.read_blocks(blocks[348], &mut buf).unwrap_err();
+    assert!(e.to_string().starts_with(&said), "{e}");
+    let e = dev.read_cached(blocks[348], &mut buf, &mut Vec::new());
+    let e = e.unwrap_err();
+    assert!(e.to_string().starts_with(&said), "{e}");
+    let (fs, _) = open_volume_read_only(store, "r", test_id("b"), None).unwrap();
+    let e = fs.check().unwrap_err();
+    assert!(matches!(e, FsError::Store(StoreError::Io(_))), "{e:?}");
+}
+
+/// With less room nothing could ever be deleted from it.
+#[test]
+fn a_branch_has_room_to_delete() {
+    let store: Store = Arc::new(MemObjectStore::new());
+    let mut p = create(&store, "r", "p");
+    write(&mut p.0, "a", 0, &data(700, 1));
+    let snap = p.0.snapshot_create(b"s").unwrap();
+    settle(&mut p);
+    let of = |vol, size| {
+        let (parent, id) = (test_id("p"), test_id(vol));
+        debug_create_branch(store.clone(), "r", parent, snap, id, "n1", size)
+    };
+    let inherited = of("same", None).unwrap().inherited();
+    let least = inherited + SHORT;
+    for size in [0, 100, inherited, least - 1] {
+        let e = of("b", Some(size)).unwrap_err().to_string();
+        assert!(e.contains(&format!("at least {least}, not {size}")), "{e}");
+    }
+    of("b", Some(least)).unwrap();
+    let mut b = open(&store, "r", "b");
+    // Fill it up. What is there can still go.
+    let (ino, _) = b.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
+    let full = (700..).find_map(|i| b.0.write(ino, i * B as u64, &[3; B]).err());
+    assert!(matches!(full, Some(FsError::NoSpace)), "{full:?}");
+    b.0.unlink(ROOT_INO, b"a").unwrap();
+    settle(&mut b);
+    write(&mut b.0, "new", 0, &data(700, 4));
+    settle(&mut b);
+    assert!(read(&b.0, "new") == data(700, 4));
+    b.0.check().unwrap();
+}
+
+/// A parent that is smaller than that gives its own size.
+#[test]
+fn a_branch_of_a_small_volume() {
+    let store: Store = Arc::new(MemObjectStore::new());
+    let made = create_volume(store.clone(), "r", test_id("p"), "n1", 800);
+    let mut p = made.unwrap();
+    write(&mut p.0, "a", 0, &data(700, 1));
+    let snap = p.0.snapshot_create(b"s").unwrap();
+    p.0.commit().unwrap();
+    branch_of(&store, "r", "p", snap, "b");
+    let mut b = open(&store, "r", "b");
+    b.0.unlink(ROOT_INO, b"a").unwrap();
+    settle(&mut b);
+    write(&mut b.0, "a", 0, &data(600, 2));
+    b.0.commit().unwrap();
+    b.0.check().unwrap();
 }
 
 // -- how often the store is asked --------------------------------------------

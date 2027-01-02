@@ -784,11 +784,15 @@ fn an_opened_branch_commits_its_empty_tree_once() {
         m.crash();
         m.check_all();
         assert_eq!(m.store.last(), first);
+        // Whoever looks for volumes with something to commit finds it.
+        assert_eq!(m.fs.dirty_bytes(), B as u64);
+        assert!(m.fs.txg().is_dirty() && m.fs.ticket_for_state().is_some());
     }
 
     // Without a sink nothing is stored.
     let read_only = Fs::open_volume(m.store.clone(), None, &m.store.state()).unwrap();
     assert!(read_only.snapshot_list().unwrap().is_empty());
+    assert!(!read_only.txg().is_dirty());
     let (a, _) = read_only.lookup(ROOT_INO, b"a").unwrap().unwrap();
     assert_eq!(read_only.read(a, 0, 20 * B).unwrap(), [1; 20 * B]);
     read_only.check().unwrap();
@@ -815,6 +819,8 @@ fn an_opened_branch_commits_its_empty_tree_once() {
         assert_eq!(m.store.generation(), expected);
         m.check_all();
         m.crash();
+        assert!(!m.fs.txg().is_dirty() && m.fs.ticket_for_state().is_none());
+        assert_eq!(m.fs.dirty_bytes(), 0);
     }
     let (meta, totals) = m.store.last();
     let snaps = meta.root(crate::volume::tree::SNAPS).unwrap();

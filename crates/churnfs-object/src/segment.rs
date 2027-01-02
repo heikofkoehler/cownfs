@@ -97,7 +97,8 @@
 //!
 //! A branch has the segments below its first own one from other volumes
 //! ([`crate::manifest::Lineage`]). The tables of those say where they are (module
-//! `lineage`), and one that nobody has is an error, never zeros.
+//! `lineage`). One that nobody has is an error, and so is a block that is not
+//! live there any more: never zeros.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -804,16 +805,19 @@ impl SegmentDevice {
         self.failed_syncs.load(Relaxed)
     }
 
-    /// Which volume has segment `segno` in the generation of `v`, and where.
-    /// Those after the ones it knows can only be uploads of this device for the
-    /// next commit. None: it was never written. `ask`: what is not in memory is
-    /// fetched, else it is the error [`NotResident`].
+    /// Which volume has the segment of `blocks`, which are all in one, in the
+    /// generation of `v`, and where. Those after the ones it knows can only be
+    /// uploads of this device for the next commit. None: it was never written.
+    /// An error if another volume has it, but not all of `blocks` any more.
+    /// `ask`: what is not in memory is fetched, else it is the error
+    /// [`NotResident`].
     fn location(
         &self,
         v: &TableView,
-        segno: u64,
+        blocks: &Range<u64>,
         ask: bool,
     ) -> io::Result<Option<(&Origin, Location)>> {
+        let segno = blocks.start / self.segment_blocks;
         let of = |origin| Pages {
             dev: self,
             origin,
@@ -843,20 +847,35 @@ impl SegmentDevice {
                 true => origin.view_for(&need)?,
                 false => origin.known(&need).ok_or_else(not_resident)?,
             };
-            if let Some(at) = view.table.locate(&of(origin), segno)? {
-                return Ok(Some((origin, at)));
+            if let Some((at, live)) = view.table.locate_live(&of(origin), segno)? {
+                // A snapshot that is kept has its blocks live there. Without
+                // it the compaction leaves them out, and they read as zeros.
+                let free = |b: &u64| !live.has((b % segment_blocks) as u16);
+                let Some(block) = blocks.clone().find(free) else {
+                    return Ok(Some((origin, at)));
+                };
+                let object = self.object_name(&origin.keys.location(segno, &at));
+                return Err(self.inherited_lost(
+                    v,
+                    format!(
+                        "block {block} is not in use any more in volume {}, generation {}, \
+                         which has its segment in {object}",
+                        origin.keys.id(),
+                        view.generation
+                    ),
+                ));
             }
         }
-        // Something in use is lost. Zeros would hide that.
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "volume {}, generation {}: no volume has segment {segno}, block {} and those after it",
-                self.own.keys.id(),
-                v.generation,
-                segno * self.segment_blocks
-            ),
-        ))
+        let first = segno * self.segment_blocks;
+        let what = format!("no volume has segment {segno}, block {first} and those after it");
+        Err(self.inherited_lost(v, what))
+    }
+
+    /// Something in use is lost. Zeros would hide that.
+    fn inherited_lost(&self, v: &TableView, what: String) -> io::Error {
+        let (id, generation) = (self.own.keys.id(), v.generation);
+        let what = format!("volume {id}, generation {generation}: {what}");
+        io::Error::new(io::ErrorKind::InvalidData, what)
     }
 
     /// Where this device stored a segment that the table does not know. None:
@@ -1006,11 +1025,12 @@ impl SegmentDevice {
         }
     }
 
-    /// The content of segment `segno`, for a reader of block `block`. None: it
+    /// The content of the segment of `blocks`, for a reader of those. None: it
     /// was never written.
-    fn fetch(&self, segno: u64, block: u64) -> io::Result<Option<Arc<Blocks>>> {
+    fn fetch(&self, blocks: &Range<u64>) -> io::Result<Option<Arc<Blocks>>> {
+        let (segno, block) = (blocks.start / self.segment_blocks, blocks.start);
         let found = self.with_view(|v| {
-            let Some((origin, at)) = self.location(v, segno, true)? else {
+            let Some((origin, at)) = self.location(v, blocks, true)? else {
                 return Ok(None);
             };
             let epoch = match at {
@@ -1072,10 +1092,11 @@ impl SegmentDevice {
         }
     }
 
-    /// The content of segment `segno` if nothing has to be asked for it.
-    fn cached(&self, segno: u64) -> io::Result<Option<Arc<Blocks>>> {
+    /// The content of the segment of `blocks` if nothing has to be asked for it.
+    fn cached(&self, blocks: &Range<u64>) -> io::Result<Option<Arc<Blocks>>> {
+        let segno = blocks.start / self.segment_blocks;
         let v = self.view();
-        let at = match self.location(&v, segno, false) {
+        let at = match self.location(&v, blocks, false) {
             Err(e) if e.get_ref().is_some_and(|e| e.is::<NotResident>()) => None,
             at => at?,
         };
@@ -1117,6 +1138,12 @@ impl SegmentDevice {
             (n, rest) = (n + blocks, later);
         }
         Ok(())
+    }
+
+    /// The blocks of a part that [`Self::by_segment`] gives.
+    fn blocks_at(&self, segno: u64, off: usize, part: &[u8]) -> Range<u64> {
+        let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
+        first..first + (part.len() / BLOCK_SIZE) as u64
     }
 
     /// Read from byte `off` of segment `segno` on if it is not uploaded yet.
@@ -1276,8 +1303,7 @@ impl BlockDevice for SegmentDevice {
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         self.by_segment(start, buf, |segno, off, part| {
             if !self.read_buffered(segno, off, part) {
-                let block = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
-                match self.fetch(segno, block)? {
+                match self.fetch(&self.blocks_at(segno, off, part))? {
                     Some(data) => data.copy_to(off / BLOCK_SIZE, part),
                     None => part.fill(0),
                 }
@@ -1299,12 +1325,10 @@ impl BlockDevice for SegmentDevice {
             if self.read_buffered(segno, off, part) {
                 return Ok(());
             }
-            match self.cached(segno)? {
+            let blocks = self.blocks_at(segno, off, part);
+            match self.cached(&blocks)? {
                 Some(data) => data.copy_to(off / BLOCK_SIZE, part),
-                None => {
-                    let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
-                    missing.push(first..first + (part.len() / BLOCK_SIZE) as u64);
-                }
+                None => missing.push(blocks),
             }
             Ok(())
         })

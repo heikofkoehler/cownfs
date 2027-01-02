@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
-use churnfs_core::engine::SnapStart;
+use churnfs_core::engine::{SnapStart, SHORT};
 use churnfs_core::space::in_both;
 use churnfs_core::volume::{
     now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
@@ -429,7 +429,8 @@ impl Manifest {
     /// Manifest 1 of the branch `id`, which starts from snapshot `at` of
     /// `parent` and belongs to the process `session` of `owner`. `entry` is the
     /// key of its fork entry. It has the size of `parent` unless `blocks` says
-    /// another. It names no tree of snapshots: the first commit stores one.
+    /// another, which must leave room to delete something. It names no tree of
+    /// snapshots: the first commit stores one.
     pub fn branch_of(
         parent: &Manifest,
         entry: u64,
@@ -462,7 +463,16 @@ impl Manifest {
             end: first_own,
         });
         let inherited = info.nodes.iter().sum::<u64>() + info.data_blocks;
-        let mut m = Self::genesis(id, owner, blocks.unwrap_or(parent.logical_size_blocks));
+        // With the size of the parent there is the room that it keeps itself.
+        let size = blocks.unwrap_or(parent.logical_size_blocks);
+        let least = (inherited + SHORT).min(parent.logical_size_blocks);
+        if size < least {
+            return Err(format!(
+                "a branch with {inherited} blocks of its parent needs a size of at least \
+                 {least}, not {size}"
+            ));
+        }
+        let mut m = Self::genesis(id, owner, size);
         m.session = session;
         m.name_key = parent.name_key;
         let [inodes, dirs, extents] = at.roots.each_ref().map(from_root);
@@ -657,7 +667,8 @@ impl Manifest {
         }
         self.check_lineage()?;
         let (live, inherited) = (self.table.live_blocks(), self.inherited());
-        // While segments are copied the two can have blocks in common.
+        // A table with copied segments does not give an exact number while freed
+        // inherited blocks wait in it. Nothing copies any yet (V4.9).
         let apart = self.table.lowest() == self.table.first_own();
         if apart && live.checked_add(inherited) != Some(self.blocks_in_use) {
             return Err(format!(
@@ -694,6 +705,12 @@ impl Manifest {
         }
         if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
             return Err(format!("the newest snapshot {newest} does not exist"));
+        }
+        // Only a branch begins without that tree, and one that nothing was
+        // stored of yet has none at all.
+        let begins = self.lineage.is_some() || self.next_block == 0;
+        if self.roots.snaps.live_nodes == 0 && !begins {
+            return Err("the tree of snapshots has no node".into());
         }
         let lists = self.roots.more.iter().find(|r| r.0 == tree::DEAD);
         if work && lists.is_none_or(|(_, r)| r.len == 0) {
@@ -1726,6 +1743,7 @@ mod tests {
         let before = store.object_keys();
         let mut next = first.next();
         next.next_block = 1000;
+        next.roots.snaps.live_nodes = 1;
         next.deferred_free[0] = (0..400).map(|i| 2 * i..2 * i + 1).collect();
         MAX_SECTION.set(500);
         let r = log.commit(&first, &next);
@@ -2948,6 +2966,16 @@ mod tests {
         // Two branches, and nothing written between them.
         of(&mut m).ancestors[0].end = 6;
         m.validate().expect("an empty range");
+        // No other volume is without that tree, but for one without anything.
+        let mut m = full();
+        m.validate().unwrap();
+        m.snaps = SnapHead::default();
+        m.validate().unwrap();
+        m.roots.snaps = TreeRoot::default();
+        let e = m.validate().unwrap_err();
+        assert_eq!(e, "the tree of snapshots has no node");
+        let none = Manifest::genesis(VolumeId([1; 16]), "n", 10);
+        none.validate().expect("the template");
     }
 
     #[test]
