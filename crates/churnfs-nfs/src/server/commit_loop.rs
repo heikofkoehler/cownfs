@@ -488,7 +488,6 @@ impl Session {
                     return Ok(());
                 }
                 Fate::Lost(status) => {
-                    ticket.take_opens_back();
                     self.kept_out = status == NFS4ERR_DELAY;
                     return Err(status);
                 }

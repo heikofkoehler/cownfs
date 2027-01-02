@@ -31,8 +31,9 @@ pub enum StateLogRecord {
         /// If that step was the OPEN of this file.
         answer: Option<OpenAnswer>,
     },
-    /// Also of an open that was taken back: `seqid`, the number of the last step
-    /// of the owner, is then not ahead of the one before.
+    /// The locks that name this open end too. Also of an open that was taken
+    /// back: `seqid`, the number of the last step of the owner, is then not ahead
+    /// of the one before.
     Close {
         stateid: StateId,
         seqid: u32,
@@ -45,15 +46,22 @@ pub enum StateLogRecord {
         seqid: u32,
     },
     /// The owner has this range too now, with this type: its earlier ranges in
-    /// the file stay but for what the new one covers.
+    /// the file stay but for what the new one covers. Length 0, only in an
+    /// export: it has this lock and no range.
     Lock(LockRecord),
-    /// This range is unlocked, whatever the owner had locked of it. With the
-    /// state ID after the step.
+    /// This range is unlocked, whatever the owner had locked of it. The lock
+    /// stays, also without a range. With the state ID after the step.
     Unlock {
         stateid: StateId,
         offset: u64,
         length: u64,
         seqid: u32,
+    },
+    /// The client does not use this lock owner any more: it is not known, and has
+    /// no lock.
+    ReleaseOwner {
+        clientid: u64,
+        owner: Vec<u8>,
     },
 }
 
@@ -62,9 +70,11 @@ pub enum StateLogRecord {
 pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
 /// Version of the encoded records. 1 did not name the volume of a file, 2
-/// neither the modes of each OPEN nor its answer, and in 3 a lock owner had one
-/// range.
-pub const STATE_VERSION: u8 = 4;
+/// neither the modes of each OPEN nor its answer, in 3 a lock owner had one
+/// range, in 4 a lock went with its last range and stayed after CLOSE, 5 had the
+/// snapshot of a file in the high half of its number, and 6 did not say that a
+/// lock owner was released.
+pub const STATE_VERSION: u8 = 7;
 
 impl StateLogRecord {
     /// Discriminant for the wire format.
@@ -77,6 +87,7 @@ impl StateLogRecord {
             StateLogRecord::OpenDowngrade { .. } => 5,
             StateLogRecord::Lock { .. } => 6,
             StateLogRecord::Unlock { .. } => 7,
+            StateLogRecord::ReleaseOwner { .. } => 8,
         }
     }
 
@@ -109,6 +120,7 @@ impl StateLogRecord {
         }
         fn file(out: &mut Vec<u8>, f: &FileKey) {
             out.extend_from_slice(&f.volume);
+            u32b(out, f.snap);
             u64b(out, f.ino);
         }
         let mut out = Vec::new();
@@ -190,6 +202,10 @@ impl StateLogRecord {
                 u64b(&mut out, *length);
                 u32b(&mut out, *seqid);
             }
+            StateLogRecord::ReleaseOwner { clientid, owner } => {
+                u64b(&mut out, *clientid);
+                bytes(&mut out, owner);
+            }
         }
         out
     }
@@ -239,8 +255,9 @@ impl StateLogRecord {
         let file = |buf: &[u8], pos: &mut usize| -> Option<FileKey> {
             let volume = buf.get(*pos..*pos + 16)?.try_into().ok()?;
             *pos += 16;
+            let snap = u32b(buf, pos)?;
             let ino = u64b(buf, pos)?;
-            Some(FileKey { volume, ino })
+            Some(FileKey { volume, snap, ino })
         };
         let flag = |buf: &[u8], pos: &mut usize| -> Option<bool> {
             let v = match buf.get(*pos)? {
@@ -354,6 +371,11 @@ impl StateLogRecord {
                     length,
                     seqid,
                 }
+            }
+            8 => {
+                let clientid = u64b(buf, &mut pos)?;
+                let owner = bytes(buf, &mut pos)?;
+                StateLogRecord::ReleaseOwner { clientid, owner }
             }
             _ => return None,
         };

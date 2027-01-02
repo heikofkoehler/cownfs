@@ -1,9 +1,10 @@
 # Benchmarks and long runs
 
 What was measured, on which machine, and how to repeat it. Everything here is about
-**image files**, except [one table](#files-made-with-durable-replies). For
-[volumes in a bucket](#volumes-in-a-bucket) there is a tool, but no figures of a quiet
-machine yet. Numbers belong to the code of their date. Take them as orders of magnitude.
+**image files**, except [one table](#files-made-with-durable-replies) and one line on
+[directories](#directories). For [volumes in a bucket](#volumes-in-a-bucket) there is a
+tool, but no figures of a quiet machine yet. Numbers belong to the code of their date. Take
+them as orders of magnitude.
 
 ## How to run
 
@@ -157,6 +158,61 @@ measured yet ([3.39](plan-items.md)).
 So 10,000 files that one client makes one after the other take about 190 s on this
 disk, and 19 s, 520 s and 2,130 s in a bucket with 0, 20 and 100 ms; 64 clients need 5 s,
 and 2 s, 10 s and 35 s.
+
+## Directories
+
+What the [directory records](storage-layout.md#the-directory-record) of item 5.7 changed,
+2027-01-02, release build on an Apple M5 Max that was busy with other work at the time. So
+the sizes are exact, and the times are only good for a comparison: one that differs by less
+than a factor of two says nothing. The disk is a table in memory. Before / after:
+
+| Files | Name, order of creation | Nodes | Bytes per name | Blocks per commit | Create | Lookup | List, per entry |
+|---|---|---|---|---|---|---|---|
+| 1,000,000 in one directory | 15 bytes, ascending | 166,664 / 32,208 | 683 / 132 | 335 / 1,834 | 7 / 197 µs | 24 / 16 µs | 1.7 / 0.5 µs |
+| the same | 15, random | 114,465 / 32,265 | 469 / 132 | 3,387 / 1,839 | 213 / 116 µs | 13 / 11 µs | 1.2 / 0.7 µs |
+| 10 in each of 100,000 | 15, one for each directory in turn | 126,187 / 39,472 | 470 / 147 | 1,345 / 610 | 23 / 10 µs | 25 / 14 µs | 1.2 / 0.5 µs |
+| the same | 15, random | 145,356 / 35,024 | 541 / 130 | 4,666 / 3,513 | 266 / 154 µs | 23 / 13 µs | 3.5 / 0.4 µs |
+| 100,000 in one directory | 60, random | 11,203 / 6,470 | 459 / 265 | 2,056 / 1,340 | 28 / 15 µs | 3.5 / 1.0 µs | 0.6 / 0.2 µs |
+| the same | 250, random | 11,203 / 16,570 | 459 / 679 | 2,056 / 1,721 | 27 / 48 µs | 3.6 / 6.8 µs | 0.6 / 1.6 µs |
+
+- Each commit has 1,000 creates. Its blocks are those of the last tenth, with the nodes of
+  the inode tree and 64 blocks of the free-block map. Create includes the commit.
+- **Worse than before**: names that are made in ascending order in one huge directory,
+  since they now go to places all over it, and names of more than 210 bytes that are not.
+- Renaming and removing 20,000 of the files took about as long as before. They were taken
+  in an order without a pattern, which hides the largest cost, the next table.
+- An object volume of 100,000 files had the same bytes per name as an image (459 / 133).
+
+**In the order of a listing.** `ls -l`, `rm -r` and a program that reads all files take them
+in the order in which READDIR gives the names. Before, that was the order of the names, and
+files that were made in this order lie side by side. Now it is random for the inodes, the
+extents and the data. Counted for one directory whose files were made in the order of their
+names, with a commit for each 1,000 changes, before / after. Small directories are not
+affected.
+
+An object volume with 200,000 files of 4 KiB, opened again. Each request fetches a segment of
+up to 2 MiB. The third figure is from after 5.6, with tree nodes and data in segments of
+their own (one run):
+
+| Step | Segments fetched, cache of 512 MiB (the default) | Cache of 64 MiB | New blocks |
+|---|---|---|---|
+| all names | 601 / 177 / 121 | 595 / 2,960 / 1,458 | 0 |
+| then the attributes of the first 10,000 | 32 / 5,293 / 2,784 | 32 / 5,551 / 5,354 | 0 |
+| then their data | 1 / 7,159 / 8,614 | 1 / 11,341 / 11,644 | 0 |
+| then removing 5,000 of them | 3 / 1,959 / 1,154 | 1 / 1,504 / 1,356 | 2,560 / 18,432 (16,384 with 64 MiB) |
+
+An image of 16 GiB with 1,000,000 empty files, blocks for each file:
+
+| Step | Read | Written, without the free-block map |
+|---|---|---|
+| create | 0.39 / 10.56 | 0.27 / 1.46 |
+| all names | 0.17 / 0.03 | 0 |
+| attributes of the first 50,000 | 0.08 / 1.26 | 0 |
+| removing them | 0.56 / 24.82 | 0.02 / 2.51 |
+
+Repeat them with
+`cargo test --release -p churnfs-core --test dir_scale -- --ignored --nocapture` and
+`cargo test --release -p churnfs-object --test listing_cost -- --ignored --nocapture`.
 
 ## Volumes in a bucket
 

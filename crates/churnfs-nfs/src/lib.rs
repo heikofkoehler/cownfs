@@ -4,6 +4,7 @@
 //! No external crates: the wire format is implemented from scratch so the
 //! protocol surface stays minimal and auditable.
 
+pub mod admin_client;
 pub mod backup_parse;
 pub mod cli;
 pub mod cluster;

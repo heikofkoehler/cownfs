@@ -23,12 +23,13 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
 use churnfs_object::manifest::LogMark;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, CreateError, ETag, Fetched, ManifestLog, MemObjectStore, ObjectMeta,
-    VolumeKeys,
+    create_volume, AcceptLoss, Bucket, CreateError, ETag, Fetched, Manifest, ManifestLog,
+    MemObjectStore, ObjectMeta, VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{config, locations, policy, read_file, rounds, setup, write_file, Node, ROOT};
@@ -42,11 +43,12 @@ fn fsid(attrs: &[(u32, Vec<u8>)]) -> Vec<u8> {
 #[test]
 fn half_applied_hook_survives_the_takeover() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (mut fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let snapshot = halfway::prepare(&mut fs);
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     let failed = Arc::new(Mutex::new(Vec::new()));
     let f = Arc::clone(&failed);
@@ -63,16 +65,8 @@ fn half_applied_hook_survives_the_takeover() {
     n1.stop();
 }
 
-/// The log of this node has changes of the volume, and this build cannot replay
-/// them. The node says so once and leaves the volume to another one.
-#[test]
-fn a_node_says_once_that_it_cannot_replay() {
-    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    drop(create_volume(Arc::clone(&bucket), ROOT, "va", "n1", 4096).unwrap());
-    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
-    let keys = VolumeKeys::new(ROOT, "va").unwrap();
-    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+/// As if the last owner had a log that may hold more.
+fn mark(log: &ManifestLog) -> Manifest {
     let head = log.head(0).unwrap().unwrap();
     let mut marked = head.next();
     marked.log = Some(LogMark {
@@ -83,6 +77,43 @@ fn a_node_says_once_that_it_cannot_replay() {
         time: 1_700_000_000,
     });
     log.commit(&head, &marked).unwrap();
+    marked
+}
+
+/// What the admin port of a node says.
+fn admin(node: &Node, path: &str) -> String {
+    use std::io::{Read, Write};
+    let (addr, stop) = (common::free_port(), AtomicBool::new(false));
+    let addr = format!("127.0.0.1:{addr}");
+    let mut text = String::new();
+    std::thread::scope(|s| {
+        s.spawn(|| churnfs_nfs::server::serve_metrics_until(&addr, &node.shared, &stop));
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut conn = loop {
+            match std::net::TcpStream::connect(&addr) {
+                Ok(conn) => break conn,
+                Err(e) => assert!(Instant::now() < end, "{e}"),
+            }
+        };
+        write!(conn, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        conn.read_to_string(&mut text).unwrap();
+        stop.store(true, SeqCst);
+    });
+    text
+}
+
+/// This node has confirmed changes of the volume that are only in its log, and it
+/// was started without that. It says so once and leaves the volume to another one.
+/// The operator can find all of it, here and on the other node.
+#[test]
+fn a_node_says_once_that_its_log_is_away() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    drop(create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "n1", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    let marked = mark(&log);
 
     let n1 = Node::start(&bucket, "n1");
     let mut said = Vec::new();
@@ -95,22 +126,74 @@ fn a_node_says_once_that_it_cannot_replay() {
         }
         std::thread::sleep(policy().interval / 4);
     }
-    assert!(
-        said[0].contains("this build cannot replay them"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("mount or repair the disk"), "{said:?}");
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(log.head(0).unwrap().unwrap(), marked, "taken all the same");
+    let text = admin(&n1, "/status");
+    let refused = format!(
+        "\nrefused {}: this process was started without a log\n",
+        test_id("va")
+    );
+    assert!(text.contains(&refused), "{text}");
+    let text = admin(&n1, "/metrics");
+    assert!(
+        text.contains("\nchurnfs_log_replays_refused_total 1\n")
+            && text.contains("\nchurnfs_volume_losses_total 0\n"),
+        "{text}"
+    );
 
     let n2 = Node::start(&bucket, "n2");
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent
+        .request_move(&test_id("va").to_string(), "n2")
+        .unwrap();
     rounds(&[&n1, &n2], "va on n2", || {
         n2.agent.owned_volume().is_some()
     });
     let loss = log.head(0).unwrap().unwrap().loss.unwrap();
     assert_eq!((loss.open, &*loss.node), (true, "n1"));
+    let text = admin(&n2, "/metrics");
+    assert!(text.contains("\nchurnfs_volume_losses_total 1\n"), "{text}");
+    let text = admin(&n2, "/status");
+    let kept = "kept \"2023-11-14 22:13:20 UTC\", node n1, open 1\n";
+    let loss = format!("\nloss {}: at \"", test_id("va"));
+    assert!(text.contains(&loss) && text.contains(kept), "{text}");
     n1.stop();
     n2.stop();
+}
+
+/// The operator gives the log up, and says for which volume: by its junction.
+#[test]
+fn a_node_gives_up_what_it_is_told_to() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    drop(create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "n1", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    let marked = mark(&log);
+    let start = |vol: &str| {
+        let accept = AcceptLoss {
+            all: false,
+            volumes: vec![vol.into()],
+        };
+        Node::accepting(config(&bucket, "n1"), accept)
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    let n1 = start("b");
+    let said = loop {
+        match n1.agent.round() {
+            Err(e) => break e.to_string(),
+            Ok(()) => assert!(Instant::now() < end),
+        }
+    };
+    assert!(said.contains("start with --accept-log-loss"), "{said}");
+    assert_eq!(log.head(0).unwrap().unwrap(), marked);
+    n1.stop();
+
+    let n1 = start("a");
+    rounds(&[&n1], "va on n1", || n1.agent.owned_volume().is_some());
+    assert!(log.head(0).unwrap().unwrap().loss.is_some());
+    n1.stop();
 }
 
 #[test]
@@ -126,8 +209,8 @@ fn namespace_root_referrals_move_and_restart() {
     n1.agent.round().unwrap();
     n2.agent.round().unwrap();
     // Sorted placement: va on n1, vb on n2.
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
-    assert_eq!(n2.agent.owned_volume().as_deref(), Some("vb"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
+    assert_eq!(n2.agent.owned_volume(), Some(test_id("vb")));
 
     // The root lists both junctions, each its own filesystem.
     let mut c = NfsClient::connect(&n1.addr);
@@ -291,9 +374,11 @@ fn namespace_root_referrals_move_and_restart() {
     assert_ne!(own_client, held_client);
     drop(holder);
     let moved = Instant::now();
-    n1.agent.request_move("va", "n3").unwrap();
+    n1.agent
+        .request_move(&test_id("va").to_string(), "n3")
+        .unwrap();
     rounds(&[&n1, &n2, &n3], "va moved to n3", || {
-        n1.released() && n3.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n3.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(
         moved.elapsed() < policy().takeover_wait() * 3,
@@ -360,7 +445,7 @@ fn namespace_root_referrals_move_and_restart() {
     rounds(&[&m3, &m2], "both volumes back", || {
         m3.agent.owned_volume().is_some() && m2.agent.owned_volume().is_some()
     });
-    let (va_node, vb_node) = if m3.agent.owned_volume().as_deref() == Some("va") {
+    let (va_node, vb_node) = if m3.agent.owned_volume() == Some(test_id("va")) {
         (&m3, &m2)
     } else {
         (&m2, &m3)
@@ -371,6 +456,104 @@ fn namespace_root_referrals_move_and_restart() {
     let _ = (va_node.name.clone(), vb_node.name.clone());
     m2.stop();
     m3.stop();
+}
+
+/// A planned move takes the locks along: two ranges, and a file whose lock has
+/// no range any more. Their owner goes on with its state IDs and numbers, and
+/// repeats a LOCK whose reply was lost in the move.
+#[test]
+fn locks_move_with_their_volume() {
+    let (bucket, ua, _) = setup();
+    let (n1, n2) = (Node::start(&bucket, "n1"), Node::start(&bucket, "n2"));
+    rounds(&[&n1, &n2], "both volumes placed", || {
+        n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
+    });
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
+    let n3 = Node::start(&bucket, "n3");
+    n3.agent.round().unwrap();
+
+    type Sid = [u8; 16];
+    let lock = |c: &mut NfsClient, ino, op: &dyn Fn(&mut Ops)| -> Result<Sid, u32> {
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ino);
+        op(&mut ops);
+        match c.call(b"lock", ops) {
+            (_, res) => match res.last().unwrap() {
+                Reply::Lock { stateid } => Ok(*stateid),
+                r => Err(r.status()),
+            },
+        }
+    };
+    let open = |c: &mut NfsClient, n, id, name: &[u8]| {
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ROOT_INO);
+        ops.open_step(n, id, b"o", 3, nfs4::OPEN4_NOCREATE, 0, &[], 0, name);
+        ops.getfh();
+        match &c.check_ok(b"open", ops)[1..] {
+            [Reply::Open { stateid }, Reply::Fh(fh)] => (*stateid, fh.inode),
+            r => panic!("{r:?}"),
+        }
+    };
+    let next = |sid: &Sid| {
+        let mut sid = *sid;
+        sid[3] += 1;
+        sid
+    };
+    const W: u32 = nfs4::WRITE_LT;
+    write_file(&n1.addr, &ua, b"f", b"data");
+    write_file(&n1.addr, &ua, b"g", b"data");
+    let mut c = NfsClient::connect(&n1.addr);
+    let id = establish_client(&mut c, b"c");
+    let (f, in_f) = open(&mut c, 1, id, b"f");
+    let (g, in_g) = open(&mut c, 2, id, b"g");
+    let one = lock(&mut c, in_f, &|o| o.lock_new(3, id, W, 0, 10, &f, b"lf")).unwrap();
+    let two = lock(&mut c, in_f, &|o| o.lock_owned(1, W, 20, 10, &one, false)).unwrap();
+    let idle = lock(&mut c, in_g, &|o| o.lock_new(4, id, W, 0, 10, &g, b"lg")).unwrap();
+    let idle = lock(&mut c, in_g, &|o| o.locku(W, 1, &idle, 0, u64::MAX)).unwrap();
+    drop(c);
+
+    n1.agent
+        .request_move(&test_id("va").to_string(), "n3")
+        .unwrap();
+    rounds(&[&n1, &n2, &n3], "va moved to n3", || {
+        n1.released() && n3.agent.owned_volume() == Some(test_id("va"))
+    });
+    assert!(n3.noted("state records, no grace period"));
+    let mut c = NfsClient::connect(&n3.addr);
+    // The client has not heard of `two`.
+    let again = lock(&mut c, in_f, &|o| o.lock_owned(1, W, 20, 10, &one, false));
+    assert_eq!(again, Ok(next(&two)));
+    let less = lock(&mut c, in_f, &|o| o.locku(W, 2, &next(&two), 25, 5)).unwrap();
+    assert_eq!(less, next(&next(&two)));
+    let used = lock(&mut c, in_g, &|o| o.lock_owned(2, W, 5, 5, &idle, false));
+    assert_eq!(used, Ok(next(&idle)));
+
+    let other = establish_client(&mut c, b"other");
+    let (f2, _) = open(&mut c, 1, other, b"f");
+    let (g2, _) = open(&mut c, 2, other, b"g");
+    let mut n = 2;
+    for (file, sid, at, free) in [
+        (in_f, &f2, 9, false),
+        (in_f, &f2, 24, false),
+        (in_f, &f2, 25, true),
+        (in_g, &g2, 4, true),
+        (in_g, &g2, 5, false),
+    ] {
+        n += 1;
+        let got = lock(&mut c, file, &|o| {
+            o.lock_new(n, other, W, at, 1, sid, &file.to_be_bytes())
+        });
+        let want = if free {
+            None
+        } else {
+            Some(nfs4::NFS4ERR_DENIED)
+        };
+        assert_eq!(got.err(), want, "{at}");
+    }
+    drop(c);
+    for n in [n1, n2, n3] {
+        n.stop();
+    }
 }
 
 /// The owner dies. The one that takes over tells its clients that their IDs
@@ -391,7 +574,7 @@ fn clients_reclaim_after_a_takeover() {
     let net = Arc::new(churnfs_object::FaultBucket::new(Arc::clone(&bucket)));
     let n1 = start(&(Arc::clone(&net) as Arc<dyn Bucket>), "n1");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     n1.shared.exit_grace_period();
     let other = start(&bucket, "other");
     rounds(&[&n1, &other], "vb placed", || {
@@ -413,11 +596,12 @@ fn clients_reclaim_after_a_takeover() {
     net.set_down(true);
     let n2 = start(&bucket, "n2");
     rounds(&[&other, &n2], "va taken over", || {
-        n2.agent.owned_volume().as_deref() == Some("va")
+        n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(!n2.noted("no grace period"));
     let mut c = NfsClient::connect(&n2.addr);
-    assert_ne!(establish_client(&mut c, b"d"), old);
+    let here = establish_client(&mut c, b"d");
+    assert_ne!(here, old);
     let status = |c: &mut NfsClient, op: &dyn Fn(&mut Ops)| {
         let mut ops = Ops::new();
         ops.putfh(&ua, ino);
@@ -428,7 +612,25 @@ fn clients_reclaim_after_a_takeover() {
         status(&mut c, &|o| o.renew(old)),
         nfs4::NFS4ERR_STALE_CLIENTID
     );
-    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023); // STALE_STATEID
+    // STALE_STATEID says that the server started again. Node n2 did not, for a
+    // client that is known there: EXPIRED, and its other files go on.
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10011);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ino);
+    ops.open_reclaim(here, b"o", 1);
+    let Reply::Open { stateid: of_here } = c.check_ok(b"open", ops)[1] else {
+        panic!("no open");
+    };
+    // Who registered on another connection is not known on this one, until it
+    // names something it has here.
+    drop(c);
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023);
+    assert_eq!(status(&mut c, &|o| o.read_as(&of_here, 0, 1)), 0);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10011);
+    drop(c);
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023);
     let new = establish_client(&mut c, b"c");
     assert_eq!(
         status(&mut c, &|o| o.open_reclaim(new, b"o", 3)),
@@ -456,7 +658,7 @@ fn clients_reclaim_after_a_move_from_another_version() {
     rounds(&[&n1, &n2], "both volumes placed", || {
         n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
     });
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     n1.shared.exit_grace_period();
     let mut c = NfsClient::connect(&n1.addr);
     let old = establish_client(&mut c, b"c");
@@ -464,21 +666,25 @@ fn clients_reclaim_after_a_move_from_another_version() {
     drop(c);
     let n3 = start("n3");
     n3.agent.round().unwrap();
-    n1.agent.request_move("va", "n3").unwrap();
+    for unknown in ["va", &test_id("vx").to_string()] {
+        let e = n1.agent.request_move(unknown, "n3").unwrap_err();
+        assert_eq!(e, format!("no volume {unknown} in the namespace"));
+    }
+    n1.agent.request_move("a", "n3").unwrap();
     rounds(&[&n1], "va released", || n1.released());
 
-    let dir = format!("{ROOT}/vol/va/state");
+    let dir = format!("{ROOT}/vol/{}/state", test_id("va"));
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x04"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x07"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
-        n3.agent.owned_volume().as_deref() == Some("va")
+        n3.agent.owned_volume() == Some(test_id("va"))
     });
-    assert!(n3.noted("open state of version 1, this build reads 4); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 7); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");
@@ -547,7 +753,7 @@ fn rename_and_link_across_volumes_are_refused() {
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     // One more round: the node knows both junctions.
     n1.agent.round().unwrap();
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     write_file(&n1.addr, &ua, b"x", b"data");
 
     // Handles for the saved and the current directory; None is the
@@ -625,7 +831,7 @@ fn export_rules_apply_to_the_owned_volume() {
     let n1 = node("n1", "127.0.0.1/32:ro,root_squash");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     n1.agent.round().unwrap();
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     assert_eq!(mkdir(&n1, b"d").0, 30); // ROFS
     n1.stop();
 
@@ -650,11 +856,12 @@ fn export_rules_apply_to_the_owned_volume() {
 fn move_after_a_failed_upload(newer_file: bool) {
     let store = Arc::new(MemObjectStore::new());
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     // The test plays the background sync thread; stop that one.
     n1.shared.set_txg_interval_ms(PARKED);
@@ -662,7 +869,7 @@ fn move_after_a_failed_upload(newer_file: bool) {
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     let n2 = Node::start(&bucket, "n2");
     n2.agent.round().unwrap();
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
 
     let create = |name: &[u8]| {
         let slot = n1.shared.slot();
@@ -687,13 +894,16 @@ fn move_after_a_failed_upload(newer_file: bool) {
 
     // The store is still down: no move, and n1 goes on serving.
     n1.agent.round().unwrap();
-    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(
+        n1.noted(&format!("hand off {} to n2", test_id("va"))),
+        "no move was tried"
+    );
     assert!(!n1.released());
     assert_eq!(read_file(&n1.addr, &uuid, b"early"), b"early");
 
     store.heal_creates();
     rounds(&[&n1, &n2], "va moved to n2", || {
-        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert_eq!(read_file(&n2.addr, &uuid, b"early"), b"early");
     if newer_file {
@@ -773,7 +983,7 @@ impl Bucket for LostHandoff {
 /// serve again, and once it learns the outcome it is released, not fenced.
 /// Either the background sync or the agent's next round finds out.
 fn move_with_an_unknown_outcome(background: bool) {
-    let keys = VolumeKeys::new(ROOT, "va").unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
     let store = Arc::new(LostHandoff {
         inner: MemObjectStore::new(),
         dir: keys.manifest_dir(),
@@ -781,11 +991,12 @@ fn move_with_an_unknown_outcome(background: bool) {
         lost: Mutex::new(None),
     });
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     if !background {
         n1.shared.set_txg_interval_ms(PARKED);
@@ -806,11 +1017,14 @@ fn move_with_an_unknown_outcome(background: bool) {
         }
     }
 
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     store.armed.store(true, SeqCst);
     // The round also reads the manifest that cannot be read now.
     let _ = n1.agent.round();
-    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(
+        n1.noted(&format!("hand off {} to n2", test_id("va"))),
+        "no move was tried"
+    );
     assert!(store.lost.lock().unwrap().is_some());
     assert!(!n1.released() && !n1.fenced());
     let root_status = || {
@@ -831,10 +1045,10 @@ fn move_with_an_unknown_outcome(background: bool) {
     }
     rounds(&[&n1, &n2], "va moved to n2", || {
         assert!(!n1.fenced(), "n1 fenced itself");
-        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(n1
-        .saw(|e| matches!(e, AgentEvent::Released { volume, to } if volume == "va" && to == "n2")));
+        .saw(|e| matches!(e, AgentEvent::Released { volume, to } if *volume == test_id("va") && to == "n2")));
     assert_eq!(read_file(&n2.addr, &uuid, b"f3"), b"moved");
     assert!(n2.noted("state records, no grace period"));
     n1.stop();

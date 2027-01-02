@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use super::record::{ChangeLog, LogPosition, Op, Record};
-use super::tests::{fill, give_back, test_volume, CLOCK};
+use super::tests::{fill, give_back, test_volume, with_key, CLOCK};
 use super::*;
+use crate::siphash::Hashes;
 use crate::volume::{SinkError, VolumeCommit, VolumeSink, VolumeState, CHANGE_STEP};
 
 const B: usize = BLOCK_SIZE;
 const SEGMENT: u64 = 16;
 /// Blocks of a volume that is often full.
-const SMALL: u64 = 80;
+const SMALL: u64 = 64;
 
 /// The blocks and commits of a volume, all that there ever were. One with a
 /// `base` reads what it does not have from there, as a next owner does.
@@ -116,15 +117,25 @@ impl Log {
 #[derive(PartialEq, Debug)]
 struct Dump {
     inodes: Vec<(u64, Inode)>,
-    names: Vec<(u64, Vec<u8>, DirEnt)>,
+    /// With its directory, and where it is in there.
+    names: Vec<(u64, Listed)>,
     data: Vec<((u64, u64), u32)>,
     usage: BTreeMap<u32, u64>,
     change_counter: u64,
     next_inode: u64,
 }
 
+fn all_names(fs: &Fs) -> Vec<(u64, Listed)> {
+    let mut names = Vec::new();
+    let mut add = |dir, e: &Listed, _: &[Vec<u8>]| {
+        names.push((dir, e.clone()));
+        Ok(())
+    };
+    fs.each_name(&fs.dirs, &mut add).unwrap();
+    names
+}
+
 fn dump(fs: &Fs) -> Dump {
-    let names = fs.dirs.to_sorted_vec().unwrap();
     let data = fs
         .extents
         .to_sorted_vec()
@@ -139,9 +150,7 @@ fn dump(fs: &Fs) -> Dump {
         });
     Dump {
         inodes: fs.inodes.to_sorted_vec().unwrap(),
-        names: (names.into_iter())
-            .map(|(k, e)| (k.parent, k.name_bytes().to_vec(), e))
-            .collect(),
+        names: all_names(fs),
         data: data.collect(),
         usage: fs.quota_usage.iter().map(|(u, b)| (*u, *b)).collect(),
         change_counter: fs.change_counter(),
@@ -150,8 +159,14 @@ fn dump(fs: &Fs) -> Dump {
 }
 
 fn new_volume(blocks: u64) -> (Arc<Store>, Arc<Log>, Fs) {
+    new_volume_with(blocks, 1)
+}
+
+/// `key`: of the hash of names.
+fn new_volume_with(blocks: u64, key: u8) -> (Arc<Store>, Arc<Log>, Fs) {
     let store = Arc::new(Store::default());
-    let mut fs = Fs::format_volume(store.clone(), store.clone(), [1; 16], SEGMENT, blocks).unwrap();
+    let fs = Fs::format_volume(store.clone(), store.clone(), [1; 16], SEGMENT, blocks).unwrap();
+    let mut fs = with_key(fs, key);
     assert_eq!(store.last().seq, None);
     let log = Arc::new(Log::default());
     fs.set_change_log(log.clone()).unwrap();
@@ -217,22 +232,22 @@ fn step(fs: &mut Fs, rnd: &mut impl FnMut(u64) -> u64, barriers: bool) {
     // Most steps mean something that is there.
     let name = |rnd: &mut dyn FnMut(u64) -> u64| {
         let n = rnd(8);
-        let long = if n == 7 { 200 } else { 0 };
+        // Of two records, of four, and of as many as there can be.
+        let long = [0, 0, 0, 0, 0, 45, 199, 254][n as usize];
         (
             dirs[rnd(4) as usize],
             format!("{n}{}", "x".repeat(long)).into_bytes(),
         )
     };
     let found = |fs: &Fs, rnd: &mut dyn FnMut(u64) -> u64| {
-        let all = fs.dirs.to_sorted_vec().unwrap();
-        let named: Vec<_> = (all.into_iter())
-            .filter(|(k, e)| !k.name_bytes().starts_with(b".") && e.typ == FTYPE_FILE)
+        let named: Vec<_> = (all_names(fs).into_iter())
+            .filter(|(_, e)| !e.name.starts_with(b".") && e.typ == FTYPE_FILE)
             .collect();
         match named.is_empty() || rnd(20) == 0 {
             true => (any(rnd), name(rnd)),
             false => {
-                let (k, e) = &named[rnd(named.len() as u64) as usize];
-                (e.ino, (k.parent, k.name_bytes().to_vec()))
+                let (dir, e) = &named[rnd(named.len() as u64) as usize];
+                (e.ino, (*dir, e.name.clone()))
             }
         }
     };
@@ -405,7 +420,9 @@ fn replay_all(store: &Arc<Store>, h: &History, rnd: &mut impl FnMut(u64) -> u64)
 fn random_steps(seed: u64, steps: usize, blocks: u64, barriers: bool) -> [u64; 4] {
     let mut rnd = rng(seed);
     CLOCK.set(Some(1_000_000 + seed));
-    let (store, log, mut fs) = new_volume(blocks);
+    // Half of them with names that collide.
+    let _few = Hashes::only((seed % 2 == 1).then_some(2));
+    let (store, log, mut fs) = new_volume_with(blocks, (seed % 255) as u8 + 1);
     let mut h = History::default();
     h.note(&fs, &log);
     for _ in 0..steps {
@@ -508,6 +525,53 @@ fn a_replay_from_every_commit_ends_the_same_nightly() {
 }
 
 // -- single rules ------------------------------------------------------------
+
+/// Names with one hash get the same numbers again, also if the lower ones were
+/// free for a while, and after a crash at any point.
+#[test]
+fn a_replay_finds_the_same_place_for_each_name() {
+    let _one = Hashes::only(Some(1));
+    let (store, log, mut fs) = new_volume(1 << 20);
+    let mut h = History::default();
+    let long = [b'l'; 255];
+    fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+    fs.create(ROOT_INO, b"b", 0o644, 0, 0).unwrap();
+    fs.create(ROOT_INO, b"c", 0o644, 0, 0).unwrap();
+    fs.unlink(ROOT_INO, b"b").unwrap();
+    h.note(&fs, &log);
+    fs.commit().unwrap();
+    let c = store.last();
+    let steps: [fn(&mut Fs) -> Result<(), FsError>; 7] = [
+        |fs| fs.unlink(ROOT_INO, b"a"),
+        |fs| fs.create(ROOT_INO, b"new", 0o644, 0, 0).map(drop),
+        |fs| fs.rename(ROOT_INO, b"c", ROOT_INO, b"d"),
+        |fs| fs.mkdir(ROOT_INO, b"dir", 0o755, 0, 0).map(drop),
+        |fs| fs.rename(ROOT_INO, b"new", ROOT_INO, &[b'l'; 255]),
+        |fs| fs.symlink(ROOT_INO, b"s", b"to", 0, 0).map(drop),
+        |fs| fs.rename(ROOT_INO, b"s", ROOT_INO, b"d"),
+    ];
+    for step in steps {
+        step(&mut fs).unwrap();
+        h.note(&fs, &log);
+    }
+    let number = |name: &[u8]| {
+        let found = all_names(&fs).into_iter().find(|(_, e)| e.name == name);
+        found.unwrap().1.cookie - 256
+    };
+    let numbers = [&b"d"[..], &long, b"dir"].map(number);
+    assert_eq!(numbers, [1, 3, 2]);
+    let from = position(&c);
+    for crash in 0..=steps.len() {
+        let (mut next, _) = store.open(&c, true);
+        next.begin_replay(from).unwrap();
+        for (seq, record) in h.after(from.seq).take(crash) {
+            next.replay(seq, record).unwrap();
+            assert_eq!(dump(&next).names, h.dumps[&seq].names, "change {seq}");
+        }
+        assert_eq!(next.end_replay().unwrap(), crash as u64);
+        next.check().unwrap();
+    }
+}
 
 fn decoded(entry: &Entry) -> Record<'_> {
     Record::decode(entry.1.as_ref().expect("a record")).unwrap()

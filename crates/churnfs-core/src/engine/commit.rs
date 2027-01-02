@@ -122,7 +122,7 @@ impl Fs {
         sink.wants_commit(deferred_pending)
     }
 
-    /// Close the current segment and capture what commit `generation`
+    /// Close the open segments and capture what commit `generation`
     /// persists: the flushed roots, the deferred-free queues and the change
     /// of the space map, all as of this instant. Called right after a flush,
     /// with the inflight lock held. After an error the change is still in
@@ -210,6 +210,7 @@ impl Fs {
             meta: VolumeMeta {
                 generation,
                 uuid: self.sb.uuid,
+                name_key: self.sb.name_key,
                 roots,
                 next_inode: self.next_inode,
                 next_snap: self.next_snap,
@@ -398,7 +399,8 @@ impl Fs {
         // the previous slot (which may still reference it) is dead after
         // the flip. In-memory bits stay set (E1 two-generation safety:
         // clearing them in memory would make the block reallocatable
-        // while the previous generation still references it).
+        // while the previous generation still references it). The bitmap
+        // knows these blocks, for pages that it has to read again.
         let bitmap_bytes = ((block_count + 63) / 64) as usize * 8;
         let off_in_block = bitmap_bytes % BLOCK_SIZE;
         let pad = if off_in_block == 0 {
@@ -422,6 +424,7 @@ impl Fs {
             (take, dropped)
         };
         let dropped_count = dropped.len() as u64;
+        sh.bitmap().writing_as_free(&dropped);
         // S4: materialize the bitmap to the target slot's area.
         // R1 fix: write to the *target superblock slot's* bitmap area.
         // Slot s owns area s (bitmap_start + s*blocks). The currently-active
@@ -490,6 +493,7 @@ impl Fs {
         }
         // Update the bitmap's area to the target (slot flip).
         sh.bitmap().set_area_start(write_start);
+        sh.bitmap().written_as_free(dropped);
         // P1: sb.bitmap_full_gen/delta_gen no longer updated here (they're
         // legacy from the delta scheme; with per-slot areas and no deltas,
         // they're not needed for correctness).
@@ -816,6 +820,36 @@ impl Fs {
             });
         }
         inflight.as_ref().map(|p| p.txg)
+    }
+
+    /// The same for the snapshots alone: which there are, their names and what
+    /// is stored about them. Changes of files do not count, so who asks again
+    /// and again does not wait for one commit after the other while others write.
+    pub fn ticket_for_snapshots(&self) -> Option<u64> {
+        if self.read_only {
+            return None;
+        }
+        if self.failed.is_some() {
+            return Some(self.txg.mark_dirty()); // it never settles
+        }
+        let inflight = self.commit_parts.inflight.lock().unwrap();
+        let id = self.snaps_txg;
+        if self.txg.synced() >= id {
+            return None;
+        }
+        // Ask for the commit, unless it is being written. After an error
+        // nobody does that, see above.
+        let staged = inflight.as_ref().is_some_and(|p| p.txg >= id);
+        if !staged || self.txg.has_error() {
+            self.txg.mark_dirty();
+        }
+        Some(id)
+    }
+
+    /// The snapshots have changed, and the next stage takes that up. It closes
+    /// the txg that is open now, or a later one if tickets are taken before.
+    pub(super) fn snapshots_changed(&mut self) {
+        self.snaps_txg = self.txg.current();
     }
 
     /// Checks before any commit phase that may stage.

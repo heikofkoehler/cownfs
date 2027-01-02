@@ -35,6 +35,7 @@ use churnfs_nfs::nfs4::{
     FATTR4_SIZE, FILE_SYNC4, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
 };
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
 use churnfs_object::{Bucket, BucketOp, Fault, FaultBucket, NodeLog};
 use common::{establish_client, NfsClient, Ops, Reply, TestServer};
@@ -589,7 +590,7 @@ fn local_scenario(ctx: &Arc<Ctx>) {
         let name = format!("n{}", n + 1);
         let lease = NodeLease::start(bucket.clone(), "r", &name, LivenessPolicy::default());
         let lease = lease.expect("a session");
-        let taken = acquire_volume(&bucket, "r", "v", &lease, |_| {});
+        let taken = acquire_volume(&bucket, "r", test_id("v"), &lease, |_| {});
         let (fs, sink, _) = taken.expect("the next owner cannot open");
         let lost = sink.loss().is_some();
         ctx.event(n, "main", format!("{name} took over, lost some: {lost}"));

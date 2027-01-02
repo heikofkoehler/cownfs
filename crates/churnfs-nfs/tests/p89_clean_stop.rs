@@ -22,6 +22,7 @@ use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::rpc;
 use churnfs_nfs::server::{serve_concurrent_until, ConnStats, ServerError, Shared, PARKED};
 use churnfs_nfs::xdr::Writer;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, FaultBucket,
@@ -107,11 +108,12 @@ fn end_process(mut server: Kill) {
 fn an_image_skips_file_numbers_after_a_kill() {
     let img = std::env::temp_dir().join(format!("p89-numbers-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    drop(Fs::format(&img, 4096).unwrap());
+    common::close_image(Fs::format(&img, 4096).unwrap(), &img);
     let next = |name: &[u8]| {
         let mut fs = Fs::open(&img).unwrap();
         let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
+        common::close_image(fs, &img);
         ino
     };
     let first = next(b"a");
@@ -130,7 +132,7 @@ fn an_image_skips_file_numbers_after_a_kill() {
 fn an_idle_client_does_not_delay_the_stop() {
     let img = std::env::temp_dir().join(format!("p89-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    drop(Fs::format(&img, 4096).unwrap());
+    common::close_image(Fs::format(&img, 4096).unwrap(), &img);
     let (server, addr) = serve_image(&img);
     let mut idle: Vec<_> = (0..3).map(|_| NfsClient::connect(&addr)).collect();
     idle.iter_mut().for_each(|c| c.rpc_null());
@@ -264,7 +266,8 @@ fn a_client_that_streams_through_the_stop() {
     let mut confirmed = 0;
     for round in 0..20u64 {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let uuid = fs.uuid();
         let mut file = |w| {
             let name = format!("f{w}");
@@ -289,7 +292,7 @@ fn a_client_that_streams_through_the_stop() {
         assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
         assert_eq!(connections.active(), 0);
 
-        let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         for (c, file) in clients.into_iter().zip(files) {
             let told = c.join().unwrap();
@@ -313,7 +316,7 @@ fn a_client_that_streams_through_the_stop() {
 fn a_write_that_waits_for_its_commit_is_answered() {
     let store = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
     fs.commit().unwrap();
     let uuid = fs.uuid();
@@ -330,7 +333,7 @@ fn a_write_that_waits_for_its_commit_is_answered() {
     assert_eq!(status, NFS4_OK);
     assert!(c.receive().is_none(), "the connection stays open");
     server.end().unwrap();
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert_eq!(fs.read(ino, 0, 4).unwrap(), b"data");
 }
 
@@ -342,7 +345,7 @@ fn replies_that_wait_are_sent_before_the_end() {
     for away in [false, true] {
         let store = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
         fs.commit().unwrap();
         let uuid = fs.uuid();
@@ -377,7 +380,7 @@ fn replies_that_wait_are_sent_before_the_end() {
         assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
         assert_eq!((connections.active(), connections.waiting()), (0, 0));
         if !away {
-            let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+            let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
             for i in 0..20u64 {
                 assert_eq!(fs.read(ino, i * 8, 8).unwrap(), i.to_be_bytes());
             }
@@ -392,7 +395,7 @@ fn a_repeated_request_does_not_delay_the_stop() {
     for away in [false, true] {
         let store = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
         fs.commit().unwrap();
         let uuid = fs.uuid();
@@ -426,7 +429,7 @@ fn a_repeated_request_does_not_delay_the_stop() {
             assert_eq!(got.is_empty(), away, "{got:?}");
         }
         net.heal();
-        let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
         assert_eq!(fs.read(ino, 0, 4).unwrap().starts_with(b"data"), !away);
     }
 }
@@ -436,7 +439,7 @@ fn a_repeated_request_does_not_delay_the_stop() {
 #[test]
 fn a_broken_listener_loses_nothing() {
     let store = Arc::new(MemObjectStore::new());
-    let (fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let uuid = fs.uuid();
     let shared = Shared::new_volume(fs, sink);
     // The last commit is the only one, and no reply waits for it.
@@ -460,7 +463,7 @@ fn a_broken_listener_loses_nothing() {
     let begin = Instant::now();
     assert!(server.join().unwrap().is_err());
     assert!(begin.elapsed() < SOON);
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert!(fs.lookup(ROOT_INO, b"d").unwrap().is_some());
 }
 
@@ -506,7 +509,7 @@ impl Node {
     }
 
     fn owns(&self, vol: &str) -> bool {
-        self.agent.owned_volume().as_deref() == Some(vol)
+        self.agent.owned_volume() == Some(test_id(vol))
     }
 }
 
@@ -514,9 +517,10 @@ fn cluster(bucket: &Arc<dyn Bucket>, volumes: &[(&str, &str)]) -> Vec<[u8; 16]> 
     let ns = NamespaceLog::new(Arc::clone(bucket), ROOT).unwrap();
     let mut uuids = Vec::new();
     for (name, vol) in volumes {
-        let (fs, _) = create_volume(Arc::clone(bucket), ROOT, vol, "mkfs", 1 << 16).unwrap();
+        let (fs, _) =
+            create_volume(Arc::clone(bucket), ROOT, test_id(vol), "mkfs", 1 << 16).unwrap();
         uuids.push(fs.uuid());
-        ns.add(bucket, ROOT, name, vol).unwrap();
+        ns.add(bucket, ROOT, name, test_id(vol)).unwrap();
     }
     uuids
 }
@@ -578,7 +582,7 @@ fn a_leftover_request_confirms_nothing() {
     let reply = c.receive();
 
     let vol = ["va", "vb"][own];
-    let (fs, _) = open_volume_read_only(store, ROOT, vol, None).unwrap();
+    let (fs, _) = open_volume_read_only(store, ROOT, test_id(vol), None).unwrap();
     let there = |name: &[u8]| fs.lookup(ROOT_INO, name).unwrap().is_some();
     assert!(there(b"before"), "the test did not get to its point");
     assert!(!there(b"after"), "the test did not get to its point");
@@ -633,7 +637,7 @@ fn a_takeover_during_the_stop_is_not_served() {
     });
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
     cluster(&bucket, &[("a", "va")]);
-    let head = VolumeKeys::new(ROOT, "va").unwrap().manifest(2);
+    let head = VolumeKeys::new(ROOT, test_id("va")).unwrap().manifest(2);
     let n1 = Node::plain(&bucket, "n1");
     let server = Server::start(n1.shared.clone());
     let (held, wait_held) = mpsc::channel();
@@ -686,7 +690,7 @@ fn a_move_during_the_stop_loses_nothing() {
         wait_connected(&connections, 1);
         std::thread::sleep(Duration::from_millis(50));
 
-        n1.agent.request_move("va", "n2").unwrap();
+        n1.agent.request_move("a", "n2").unwrap();
         let agent = Arc::clone(&n1.agent);
         let mover = std::thread::spawn(move || agent.round());
         std::thread::sleep(Duration::from_millis(round * 2));

@@ -19,6 +19,7 @@ use churnfs_nfs::nfs4::{
     UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, BucketOp, FaultBucket, MemObjectStore};
 use common::{establish_client, NfsClient, Ops, Reply, TestServer};
 
@@ -51,7 +52,7 @@ fn serve() -> (TestServer, u64) {
 /// For a server of a volume in a bucket, with a file of 1 MiB.
 fn in_a_bucket() -> (Arc<FaultBucket>, Shared, [u8; 16], u64) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 15).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 15).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
     fs.write(ino, 0, &vec![7; MB]).unwrap();
     fs.commit().unwrap();

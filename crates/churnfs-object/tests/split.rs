@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use churnfs_core::engine::{FsError, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::split::{resolve_dir, split_volume};
 use churnfs_object::{create_volume, open_volume, Bucket, MemObjectStore};
 
@@ -18,7 +19,8 @@ fn pattern(len: usize, salt: u8) -> Vec<u8> {
 #[test]
 fn split_copies_a_subtree_into_a_new_volume() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _sink) = create_volume(Arc::clone(&bucket), "r", "src", "n1", SIZE).unwrap();
+    let (mut fs, _sink) =
+        create_volume(Arc::clone(&bucket), "r", test_id("src"), "n1", SIZE).unwrap();
     let data = fs.mkdir(ROOT_INO, b"data", 0o750, 10, 20).unwrap();
     let other = fs.create(ROOT_INO, b"stays", 0o644, 0, 0).unwrap();
     fs.write(other, 0, b"not split").unwrap();
@@ -37,9 +39,9 @@ fn split_copies_a_subtree_into_a_new_volume() {
     let (new, sink, stats) = split_volume(
         Arc::clone(&bucket),
         "r",
-        "src",
+        test_id("src"),
         "/data",
-        "dst",
+        test_id("dst"),
         "splitter",
         SIZE,
     )
@@ -52,7 +54,7 @@ fn split_copies_a_subtree_into_a_new_volume() {
     drop(new);
 
     // Read it back as another node would serve it.
-    let (dst, _) = open_volume(Arc::clone(&bucket), "r", "dst", "n2").unwrap();
+    let (dst, _) = open_volume(Arc::clone(&bucket), "r", test_id("dst"), "n2").unwrap();
     assert_ne!(dst.uuid(), fs.uuid(), "a volume of its own");
     let names: Vec<Vec<u8>> = dst
         .readdir(ROOT_INO)
@@ -96,12 +98,21 @@ fn split_copies_a_subtree_into_a_new_volume() {
 #[test]
 fn split_refuses_missing_paths_and_existing_volumes() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _) = create_volume(Arc::clone(&bucket), "r", "src", "n1", SIZE).unwrap();
+    let (mut fs, _) = create_volume(Arc::clone(&bucket), "r", test_id("src"), "n1", SIZE).unwrap();
     let f = fs.create(ROOT_INO, b"file", 0o644, 0, 0).unwrap();
     fs.write(f, 0, b"x").unwrap();
     fs.commit().unwrap();
     let split = |path: &str, to: &str| {
-        split_volume(Arc::clone(&bucket), "r", "src", path, to, "s", SIZE).map(|_| ())
+        split_volume(
+            Arc::clone(&bucket),
+            "r",
+            test_id("src"),
+            path,
+            test_id(to),
+            "s",
+            SIZE,
+        )
+        .map(|_| ())
     };
     assert!(matches!(split("/nope", "d1"), Err(FsError::NotFound)));
     assert!(matches!(split("/file", "d2"), Err(FsError::NotDir)));

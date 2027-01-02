@@ -46,7 +46,9 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_RESTOREFH, 10030);
     assert_eq!(NFS4ERR_ATTRNOTSUPP, 10032);
     assert_eq!(NFS4ERR_NO_GRACE, 10033);
+    assert_eq!(NFS4ERR_RECLAIM_BAD, 10034);
     assert_eq!(NFS4ERR_BADXDR, 10036);
+    assert_eq!(NFS4ERR_LOCKS_HELD, 10037);
     assert_eq!(NFS4ERR_OPENMODE, 10038);
     assert_eq!(NFS4ERR_BADOWNER, 10039);
     assert_eq!(NFS4ERR_BADNAME, 10041);

@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::{Block, BLOCK_SIZE};
+use churnfs_object::keys::test_id;
 use churnfs_object::segment::{decode_segment, encode_segment};
+use churnfs_object::segtable::Location;
 use churnfs_object::sparse_mem::{fill_block, generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched,
@@ -58,7 +60,7 @@ struct Built {
 /// multiples of [`WRITE`].
 fn build(store: &Arc<SparseMemStore>, extents: u64, per_txg: u64) -> Built {
     assert!(extents % WRITE == 0 && per_txg % WRITE == 0);
-    let (fs, volume) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     // The cache holds real blocks: 32 MiB of them are enough here.
     volume.device().set_cache_segments(16);
     // Many commits in a short time: do not keep each one's manifest. No
@@ -124,7 +126,7 @@ fn stored_bytes_per_extent_do_not_grow() {
         per_extent.push(store.stored_bytes() as f64 / extents as f64);
         let files = b.files;
         drop(b.fs);
-        let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let (fs, _) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         check_blocks(&fs, &files, extents, 1000);
     }
     println!("stored bytes per extent: {per_extent:?}");
@@ -143,7 +145,7 @@ fn measure_a_large_volume() {
     let t = Instant::now();
     let b = build(&store, extents, 64 * 1024);
     let total = t.elapsed();
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let manifest = b.volume.last_manifest().encode().len();
     println!("extents            {extents}");
     println!("build              {total:.1?}");
@@ -160,7 +162,7 @@ fn measure_a_large_volume() {
     let files = b.files;
     drop((b.fs, b.volume));
     let t = Instant::now();
-    let (fs, volume) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (fs, volume) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     println!("open               {:.1?}", t.elapsed());
     volume.device().set_cache_segments(16);
     let t = Instant::now();
@@ -267,7 +269,7 @@ fn settle(fs: &mut Fs, volume: &ObjectVolume) {
 fn a_volume_is_the_same_on_both_stores() {
     const BLOCKS: usize = 1024;
     let both = Arc::new(Both::default());
-    let (mut fs, volume) = create_volume(both.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, volume) = create_volume(both.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     volume.device().set_cache_segments(2); // read much from the store
     let compacting = GcPolicy {
         compact_live_percent: 60,
@@ -313,13 +315,13 @@ fn a_volume_is_the_same_on_both_stores() {
     settle(&mut fs, &volume);
     volume.compact().unwrap();
     settle(&mut fs, &volume);
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let table = Table::read(both.as_ref(), &keys, &volume.last_manifest());
     assert!(!table.moved().is_empty(), "nothing was compacted");
     fs.check().unwrap();
     drop((fs, volume));
 
-    let (mut fs, volume) = open_volume(both.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, volume) = open_volume(both.clone(), "r", test_id("v"), "n2").unwrap();
     volume.device().set_cache_segments(2);
     volume.set_gc_policy(compacting);
     files[1].1.extend(generated(seed(9, 0), 10));
@@ -336,7 +338,7 @@ fn a_volume_is_the_same_on_both_stores() {
         let same = both.plain.get(key).unwrap() == both.sparse.get(key).unwrap();
         assert!(same, "{key}");
     }
-    let (fs, _) = open_volume_read_only(both.clone(), "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(both.clone(), "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     for (ino, data) in &files {
         assert!(&fs.read(*ino, 0, data.len()).unwrap() == data);
@@ -353,30 +355,34 @@ fn a_damaged_block_is_found() {
     let m = b.volume.last_manifest();
     let blk = b.fs.debug_extent_blocks(ino).unwrap()[100];
     drop((b.fs, b.volume));
-    let (segno, at) = (blk / 512, (blk % 512) as usize * BLOCK_SIZE);
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let segno = blk / 512;
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let dev = SegmentDevice::read_only(store.clone(), keys.clone(), &m).unwrap();
     let place = m.table.locate(&dev, segno).unwrap().unwrap();
     let key = keys.location(segno, &place);
-    assert_eq!(key, keys.segment(1, segno));
+    let good = store.get(&key).unwrap().unwrap();
+    let (from, len) = match place {
+        Location::Pack { offset, len, .. } => (offset as usize, len as usize),
+        Location::Own { .. } => (0, good.len()),
+    };
+    let (part, at) = (from..from + len, (blk % 512) as usize * BLOCK_SIZE);
     let read = || -> Result<Vec<u8>, FsError> {
-        let (fs, _) = open_volume_read_only(store.clone(), "r", "v", None)?;
+        let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), None)?;
         fs.read(ino, 100 * BLOCK_SIZE as u64, BLOCK_SIZE)
     };
     assert!(read().unwrap() == generated(seed(0, 100), 1));
 
-    let good = store.get(&key).unwrap().unwrap();
     let mut bad = good.clone();
-    bad[at + 3000] ^= 1;
+    bad[from + at + 3000] ^= 1;
     store.put(&key, bad.clone()).unwrap();
     let e = read().unwrap_err();
     println!("{e:?}");
     assert!(!matches!(e, FsError::Corrupt(_)), "{e:?}");
 
-    let mut blocks = decode_segment(&good, segno, None).unwrap();
+    let mut blocks = decode_segment(&good[part.clone()], segno, None).unwrap();
     blocks[at + 3000] ^= 1;
-    let fitting = encode_segment(segno, 1, &blocks);
-    store.put(&key, fitting).unwrap();
+    bad[part].copy_from_slice(&encode_segment(segno, 1, &blocks));
+    store.put(&key, bad).unwrap();
     let e = read().unwrap_err();
     assert!(matches!(e, FsError::Corrupt(_)), "{e:?}");
 

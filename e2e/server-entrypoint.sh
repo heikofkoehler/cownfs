@@ -6,10 +6,10 @@
 # is created if it does not exist yet.
 # No log on the disk of the container, so a bucket is used at the level s3: the
 # steps that kill a node expect every confirmed write at the next one. A
-# --log-dir in the extra args counts instead.
+# --log-dir in the extra args counts instead (churnfs-obj).
 set -euo pipefail
 # Cluster mode (plan phase 4): CHURNFS_CLUSTER=s3://bucket/root; volumes
-# and junctions are made beforehand (churnfs-mkfs --junction). The node id
+# and junctions are made beforehand (churnfs-mkfs --cluster). The node id
 # must be the name under which the other containers find this one.
 if [[ -n "${CHURNFS_CLUSTER:-}" ]]; then
   exec churnfs-server --log-dir none --cluster --node-id "${CHURNFS_NODE_ID:-$(hostname)}" "$@" \

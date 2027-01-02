@@ -1,6 +1,6 @@
 //! The changes of a volume in the log of a node (`local_log`), and repeated by
-//! the next owner of the volume, which takes it over in the bucket. The server
-//! does this from item 3.36 on; here the test is the server.
+//! the next owner of the volume, which takes it over in the bucket. Here the
+//! test is the server.
 
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use churnfs_core::engine::{
     Fs, FsError, Inode, LogPosition, SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO,
 };
+use churnfs_object::keys::test_id;
 use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{
     LastBeat, LocalLog, LogDir, LogNotify, LogOptions, Outcome, Recovered, Verdict, VolumeId,
@@ -97,7 +98,7 @@ fn nodes_die(seed: u64) {
     let (log, found) = start(&disk, None, heard);
     assert_eq!(found.verdict, Verdict::New);
     let mut log = Arc::new(log);
-    let (mut fs, _sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, _sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let volume = fs.uuid();
     let mut repeated = 0;
     for epoch in 1..=4 {
@@ -134,11 +135,7 @@ fn nodes_die(seed: u64) {
             }
         }
         let want = all(&fs);
-        let beat = LastBeat {
-            log: log.id(),
-            synced: log.synced(),
-            crc: 0,
-        };
+        let beat = log.end_for_test();
         drop((fs, hook, log));
         disk.power_cut();
 
@@ -164,10 +161,10 @@ fn nodes_die(seed: u64) {
         };
         let after = last - from.seq;
         if after > 1 {
-            let (mut dies, _sink) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+            let (mut dies, _sink) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
             replay(&mut dies, 1 + rnd(after - 1));
         }
-        let (mut next, _sink) = open_volume(net.clone(), "r", "v", "n3").unwrap();
+        let (mut next, _sink) = open_volume(net.clone(), "r", test_id("v"), "n3").unwrap();
         assert!(next.change_counter() > from.change + (1 << 29));
         assert_eq!(replay(&mut next, u64::MAX), after);
         assert_eq!(next.end_replay().unwrap(), after);

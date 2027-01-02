@@ -106,7 +106,8 @@ fn readdir_paged_large_dir() {
         assert!(seen.contains(&name), "missing file f{i:05}");
     }
 
-    // Verify cookies are strictly increasing and 3-based (1 and 2 reserved).
+    // Verify cookies are strictly increasing, at least 3 (1 and 2 are
+    // reserved), and no negative number for a client.
     let mut cookie2 = 0u64;
     let mut prev_cookie = 0u64;
     let mut count = 0usize;
@@ -123,6 +124,7 @@ fn readdir_paged_large_dir() {
                 prev_cookie
             );
             assert!(*ck >= 3, "cookie {} < 3 (reserved)", ck);
+            assert!(*ck < 1 << 63, "cookie {} is negative for Linux", ck);
             prev_cookie = *ck;
         }
         count += entries.len();

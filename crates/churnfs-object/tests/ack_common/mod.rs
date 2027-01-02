@@ -26,6 +26,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, FaultBucket, GcPolicy, ManifestLog,
     MemObjectDevice, MemObjectStore, ObjectVolume, VolumeKeys,
@@ -525,7 +526,8 @@ type Seen = (u64, Vec<State>);
 /// Whether the newest manifest says that changes of `epoch` may be missing.
 fn may_lack(base: &Arc<MemObjectStore>, epoch: u64) -> bool {
     let bucket = Arc::clone(base) as Arc<dyn Bucket>;
-    let (_, m) = open_volume_read_only(bucket, "r", "v", None).expect("the newest manifest");
+    let (_, m) =
+        open_volume_read_only(bucket, "r", test_id("v"), None).expect("the newest manifest");
     m.log.is_some_and(|l| l.epoch == epoch) || m.loss.is_some_and(|l| l.epoch == epoch)
 }
 
@@ -549,7 +551,7 @@ fn read_dirs(fs: &Fs, dirs: &[u64], fsck: bool) -> Result<Seen, FsError> {
 }
 
 fn head(base: &Arc<MemObjectStore>) -> Result<u64, String> {
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     match ManifestLog::in_bucket(Arc::clone(base) as Arc<dyn Bucket>, &keys).head(0) {
         Ok(Some(m)) => Ok(m.generation),
         other => Err(format!("no newest manifest: {:?}", other.err())),
@@ -566,7 +568,7 @@ impl Store {
                 for _ in 0..20 {
                     let before = head(base)?;
                     let bucket = Arc::clone(base) as Arc<dyn Bucket>;
-                    let r = open_volume_read_only(bucket, "r", "v", None)
+                    let r = open_volume_read_only(bucket, "r", test_id("v"), None)
                         .and_then(|(fs, _)| read_dirs(&fs, dirs, fsck));
                     match r {
                         Ok(seen) => return Ok(Some(seen)),
@@ -634,7 +636,7 @@ impl World {
         let base = Arc::new(MemObjectStore::new());
         let net = faulty(&base);
         let bucket = Arc::clone(&net) as Arc<dyn Bucket>;
-        let (mut fs, sink) = create_volume(bucket, "r", "v", "n0", 1 << 16).unwrap();
+        let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n0", 1 << 16).unwrap();
         let dirs = Self::populate(&mut fs);
         let world = World::new(Store::Volume(base), dirs);
         (world, Owner { fs, net, sink })
@@ -740,7 +742,7 @@ impl Owner {
         let net = faulty(base);
         for _ in 0..1000 {
             let bucket = Arc::clone(&net) as Arc<dyn Bucket>;
-            match open_volume(bucket, "r", "v", node) {
+            match open_volume(bucket, "r", test_id("v"), node) {
                 Ok((fs, sink)) => return Ok(Owner { fs, net, sink }),
                 Err(FsError::Fenced) => {}
                 Err(e) => return Err(e),

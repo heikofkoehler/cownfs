@@ -49,8 +49,6 @@ jobs:
       # Some tests spawn other packages' binaries (churnfs-mkfs, ...);
       # cargo test only builds a package's binaries for its own tests.
       - run: cargo build --workspace --exclude churnfs-bench --bins
-      # P4 scaling gate requires 16 cores (GitHub runners have 4).
-      # The test is RED by design on smaller machines; do not weaken.
       - env:
           PART: ${{ matrix.part }}
         shell: bash # with pipefail
@@ -62,7 +60,7 @@ jobs:
           case $PART in
             core)
               cargo test --workspace --exclude churnfs-bench --exclude churnfs-nfs \
-                --exclude churnfs-object -- --skip p4_parallel_reads_scale ;;
+                --exclude churnfs-object ;;
             nfs) cargo test -p churnfs-nfs ;;
             object-unit)
               cargo test -p churnfs-object --lib --bins
@@ -115,7 +113,7 @@ jobs:
           cargo test -p churnfs-object --test conformance --test manifest_log
           --test segment_device --test volume --test e2e
           --test gc --test replica --test compaction
-          --test ownership --test sparse_files --test housekeeping
+          --test ownership --test sparse_files --test housekeeping --test names
       # Single node on a bucket + commit race, through the binaries.
       - run: cargo test -p churnfs-nfs --test p70_object_volume_server
 

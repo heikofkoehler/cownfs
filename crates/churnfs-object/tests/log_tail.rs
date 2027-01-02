@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{Control, ControlLog, Junction, NamespaceLog};
 use churnfs_object::{Bucket, BucketOp, CasLog, ClusterKeys, Fault, FaultBucket, MemObjectStore};
 
@@ -16,12 +17,9 @@ fn store() -> (Arc<FaultBucket>, Arc<dyn Bucket>) {
 }
 
 fn junction(n: &str) -> Junction {
-    let mut uuid = [0; 16];
-    uuid[..n.len()].copy_from_slice(n.as_bytes());
     Junction {
         name: n.into(),
-        volume: format!("vol-{n}"),
-        uuid,
+        uuid: test_id(n),
         number: 0,
     }
 }
@@ -146,11 +144,17 @@ fn a_damaged_read_is_repeated() {
 fn a_move_needs_a_controller() {
     let (_, bucket) = store();
     let ctl = ControlLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    let e = ctl.reassign("vol-a", "n1").unwrap_err().to_string();
+    let e = ctl
+        .reassign(test_id("vol-a"), "n1")
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("no controller yet"), "{e}");
     assert_eq!(ctl.head().unwrap(), None);
     assert!(ctl.append(&control(1, "n1")).unwrap());
-    let c = ctl.reassign("vol-a", "n1").unwrap();
-    assert_eq!((c.generation, c.volume_of("n1")), (2, Some("vol-a")));
+    let c = ctl.reassign(test_id("vol-a"), "n1").unwrap();
+    assert_eq!(
+        (c.generation, c.volume_of("n1")),
+        (2, Some(test_id("vol-a")))
+    );
     assert_eq!(ctl.head().unwrap(), Some(c));
 }

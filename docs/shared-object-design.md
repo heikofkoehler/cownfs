@@ -73,7 +73,7 @@ The keys of all objects are listed in
   needed, and tree pointers stay plain `u64` block numbers.
 - The allocator is a bump pointer. An object volume has no free-space
   bitmap; image files keep theirs.
-- A commit closes its last segment, however few blocks it holds, and the next
+- A commit closes its open segments, however few blocks they hold, and the next
   one starts at the next multiple of 512. Going on with an open segment would
   mean uploading it again, and no key is written twice. Numbers are plentiful:
   the limit is 2^50 blocks.
@@ -81,14 +81,12 @@ The keys of all objects are listed in
   is still uploading can never collide with the new owner's segments.
   The manifest holds a short range table (`first segno → epoch`) so a
   reader can derive any segment's key.
-- Short segments of one commit share an object, a
+- Segments of one commit that are not full share an object, a
   [pack](storage-layout.md#segments).
 - A read that misses the cache fetches the whole segment, out of a pack with a
   range GET. The cache is in memory ([architecture](architecture.md#storage-backends)).
-  Metadata and file data share segments.
-- Planned: separate segments for metadata and file data, because their lifetimes
-  differ and metadata is read far more often (item 5.6 of the
-  [plan](plan-items.md)).
+- Tree nodes and file data have separate segments, because their lifetimes
+  differ and tree nodes are read far more often.
 
 ### Manifest
 
@@ -194,7 +192,7 @@ GC rule.
 ## Global namespace and routing
 
 - **Namespace map**: `cluster/ns/<gen>` is a write-once log of the
-  junction table (path → volume id). It is small and changes rarely.
+  junction table (path → [uuid of the volume](storage-layout.md#the-junction-table)). It is small and changes rarely.
   Nodes poll it. It takes the place of the static `--referrals` file and the
   `churnfs-shard` map file, which remain for shards of image files.
 - **Routing**: every node serves the namespace root and all junctions.
@@ -386,9 +384,10 @@ Optional, for deployments that want more:
 3. **Versioning or Object Lock** on the manifest prefix, so a bad
    commit or a wrongful delete can be rolled back.
 4. **Validation on takeover.** Before a new owner writes its first
-   manifest, it checks the one it inherits: the volume id and the uuid, that
-   it can write the format, and that the root directory can be read. It
-   does not read the other trees.
+   manifest, it checks the one it inherits: that it is of this volume
+   ([its uuid is that of the key](architecture.md#names-and-uuids)), that it
+   can write the format, and that the root directory can be read. It does not
+   read the other trees.
 
 ### Out of scope
 

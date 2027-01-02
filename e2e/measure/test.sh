@@ -11,7 +11,7 @@ LOG=$(mktemp) || exit 1
 FAILED=0; RUN=""; ADDR=""
 
 pass() { echo "PASS  $*"; }
-fail() { echo "FAIL  $*"; FAILED=1; sed 's/^/      /' "$LOG" | tail -n 40; }
+fail() { echo "FAIL  $*"; FAILED=1; sed 's/^/      /' "$LOG" | tail -n 200; }
 cleanup() {
   [[ -z "$RUN" ]] || { kill "$RUN"; wait "$RUN"; } 2>/dev/null
   ../measure.sh --down > /dev/null 2>&1

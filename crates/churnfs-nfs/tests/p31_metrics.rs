@@ -5,6 +5,7 @@ mod common;
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::server::{serve_metrics_until, Shared};
+use churnfs_object::keys::test_id;
 use churnfs_object::metered::{Handle, CALLS, HANDLES, KINDS, OUTCOMES};
 use churnfs_object::{
     create_volume, BucketOp, FaultBucket, GcPolicy, MemObjectStore, MeteredBucket, StoreStats,
@@ -139,7 +140,8 @@ fn check_labels(samples: &BTreeMap<(String, Labels), f64>) {
                 ]
                 .contains(&v),
                 "by" => ["log", "bucket"].contains(&v),
-                "volume" => v == "v",
+                "state" => ["used", "free"].contains(&v),
+                "volume" => v == test_id("v").to_string(),
                 _ => false,
             };
             assert!(known, "{name}: {label}={value}");
@@ -198,7 +200,7 @@ fn an_object_volume_shows_its_numbers() {
     // As `uri::connect` does.
     let stats = Arc::clone(StoreStats::global());
     let bucket = Arc::new(MeteredBucket::new(store.clone(), stats, Handle::Data));
-    let (mut fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 18).unwrap();
     // No commits but those of the test.
     sink.set_gc_policy(GcPolicy {
         idle_commit_interval: Duration::from_secs(3600),
@@ -235,7 +237,8 @@ fn an_object_volume_shows_its_numbers() {
     }
 
     let before = scrape();
-    let volume = |name: &str| value(&before, &format!("churnfs_volume_{name}"), &["v"]);
+    let id = test_id("v").to_string();
+    let volume = |name: &str| value(&before, &format!("churnfs_volume_{name}"), &[&id]);
     let m = sink.last_manifest();
     assert_eq!(volume("generation"), m.generation as f64);
     assert_eq!(volume("commits_total"), 2.0);
@@ -282,7 +285,7 @@ fn an_object_volume_shows_its_numbers() {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(calls(&scrape()), calls(&now), "a scrape sent a request");
         assert_eq!(store.calls(BucketOp::PutCreate), sent);
-        let volume = |name: &str| value(&now, &format!("churnfs_volume_{name}"), &["v"]);
+        let volume = |name: &str| value(&now, &format!("churnfs_volume_{name}"), &[&id]);
         // The upload failed, before the manifest was tried.
         assert_eq!(volume("commit_errors_total"), 1.0);
         assert_eq!(volume("commits_total"), 2.0);
@@ -295,7 +298,7 @@ fn an_object_volume_shows_its_numbers() {
         fs.commit().unwrap();
     }
     assert_eq!(
-        value(&scrape(), "churnfs_volume_commits_total", &["v"]),
+        value(&scrape(), "churnfs_volume_commits_total", &[&id]),
         3.0
     );
 

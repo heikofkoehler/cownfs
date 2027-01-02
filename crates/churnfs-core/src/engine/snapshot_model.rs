@@ -211,6 +211,10 @@ fn counted(fs: &Fs, boundary: u64) -> SnapInfo {
         next_inode: fs.next_inode,
         change_counter: fs.change_counter(),
         time_high_water: fs.timestamp_high_water(),
+        // The first that it takes.
+        branches_change: fs.change_counter(),
+        origin: Default::default(),
+        forks: 0,
         usage: usage.into_iter().collect(),
     }
 }
@@ -558,10 +562,15 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
             }
             // What is removed here goes on one list, and the boundary of the
             // snapshot before is in the middle of it.
-            (38 | 39, _) if snaps.len() < 6 => {
+            (38 | 39, _) if snaps.len() < 5 => {
+                // The trees of the snapshots are changed already, so the next
+                // one takes no block in front of the data of `z`.
+                m.snapshot();
                 m.write(b"y", 0, &[1; B]);
-                let at = m.fs.volume_space().unwrap().next_block() % SEGMENT;
-                m.write(b"y", B, &vec![2; (SEGMENT - at) as usize * B]);
+                m.write(b"z", 0, &[2; B]);
+                // The last segment gets full, and its blocks are all data.
+                let left = m.fs.volume_space().unwrap().left_for_data();
+                m.write(b"y", B, &vec![2; (left + SEGMENT) as usize * B]);
                 m.snapshot();
                 m.write(b"z", 0, &[3; 5 * B]);
                 m.snapshot();
@@ -850,6 +859,41 @@ fn snapshot_numbers_wait_for_a_commit() {
     assert_eq!(names(&fs), crate::volume::SNAP_STEP + 1);
     drop(fs);
     assert_eq!(names(&store.open()), crate::volume::SNAP_STEP + 1);
+}
+
+/// The change value of `.branches/<snapshot>` rises from one snapshot to the
+/// next, and the next owner finds it with everything else.
+#[test]
+fn what_is_known_of_a_snapshot_is_stored() {
+    let (store, mut fs) = volume();
+    let origin = |n: u8| SnapOrigin {
+        by: MadeBy::Mkdir,
+        uid: n as u32,
+        call: [n; 16],
+        made: 100 + n as u64,
+        expiry: 200,
+    };
+    let mut last = 0;
+    for n in 1..=10 {
+        let name = [b'a' + n];
+        let made = fs.snapshot_make(&name, &origin(n)).unwrap();
+        let info = fs.snapshot_info(made.id).unwrap();
+        assert_eq!(info.origin, origin(n));
+        assert!(info.branches_change > last);
+        last = info.branches_change;
+    }
+    fs.set_snapshot_forks(3, 2).unwrap();
+    fs.commit().unwrap();
+    let all = |fs: &Fs| (1..=10).map(|id| fs.snapshot_info(id).unwrap()).collect();
+    let before: Vec<SnapInfo> = all(&fs);
+    let page = fs.snapshot_page(0, 100).unwrap();
+    drop(fs);
+    let mut fs = store.open();
+    assert_eq!(all(&fs), before);
+    assert_eq!(fs.snapshot_page(0, 100).unwrap(), page);
+    assert_eq!((page.len(), page[2].forks), (10, 2));
+    assert!(!fs.snapshot_make(b"b", &origin(1)).unwrap().new);
+    fs.check().unwrap();
 }
 
 /// Whoever does not know the work that is left must not change the volume.

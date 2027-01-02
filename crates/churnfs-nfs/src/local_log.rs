@@ -22,10 +22,8 @@ pub enum Durability {
     S3,
 }
 
-/// How long the end of the log may take at a clean stop ([`LocalReplies::close`]).
-pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
-
-/// How often [`LocalReplies::watch`] looks whether the log is ready.
+/// How often [`LocalReplies::watch`] looks whether the log is ready, and whether
+/// its disk has failed.
 const LOOK: Duration = Duration::from_secs(1);
 
 /// Only tests have others than the default.
@@ -90,6 +88,15 @@ struct Seat {
     coord: Weak<TxgCoord>,
     seq: u64,
     id: u64,
+}
+
+impl Seat {
+    /// A commit has to answer.
+    fn ask(&self) {
+        if let Some(coord) = self.coord.upgrade() {
+            coord.ask(self.id);
+        }
+    }
 }
 
 impl Default for LocalReplies {
@@ -170,14 +177,15 @@ impl LocalReplies {
         }
         std::thread::spawn(move || {
             while used != Some(false) {
-                // The bell rings if the log fails. Nothing tells when it is ready.
-                let wait = used.map_or(LOOK, |_| Duration::MAX);
-                if rings.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                // The bell rings if the log refuses a change for that. Nothing tells
+                // when it is ready, or has failed while nobody waited.
+                if rings.recv_timeout(LOOK) == Err(mpsc::RecvTimeoutError::Disconnected) {
                     return;
                 }
                 let Some(local) = weak.upgrade() else {
                     return;
                 };
+                local.look_at_disk();
                 used = look(&local);
             }
         });
@@ -197,8 +205,9 @@ impl LocalReplies {
         self.bell.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Also one that may not confirm anything.
     fn opened(&self) -> Option<Arc<LocalLog>> {
-        self.node.get()?.0.ready()
+        self.node.get()?.0.current()
     }
 
     /// The log, if it may confirm changes now.
@@ -206,7 +215,16 @@ impl LocalReplies {
         if self.level == Durability::S3 || self.has_given_up() {
             return None;
         }
-        self.opened()
+        self.node.get()?.0.ready()
+    }
+
+    /// Has the log given up? It tells only who asks it for a change. Not after
+    /// [`Self::ends`]: then it is closed.
+    fn look_at_disk(&self) {
+        let asks = !self.has_given_up() && self.bell().is_some();
+        if asks && self.opened().is_some_and(|log| log.given_up().is_some()) {
+            self.give_up();
+        }
     }
 
     pub fn in_use(&self) -> bool {
@@ -227,7 +245,8 @@ impl LocalReplies {
             return true;
         };
         let why = format!("{e}");
-        let fields = [("volume", v.vol_id()), ("why", &*why)];
+        let volume = v.vol_id().to_string();
+        let fields = [("volume", &*volume), ("why", &*why)];
         crate::log::warn("the changes of the volume do not go to the log", &fields);
         false
     }
@@ -287,26 +306,28 @@ impl LocalReplies {
 
     fn refuse(&self, key: (VolumeId, u64), why: Why) {
         self.refused[number(why)].fetch_add(1, Relaxed);
+        if why == Why::GivenUp {
+            return self.give_up();
+        }
+        let seat = {
+            let mut seats = self.seats();
+            let seat = seats.remove(&key);
+            shrink(&mut seats);
+            seat
+        };
+        seat.iter().for_each(Seat::ask);
+    }
+
+    /// The log confirms nothing more, so nobody gets an answer from it.
+    fn give_up(&self) {
         let all = {
             let mut seats = self.seats();
-            if why == Why::GivenUp {
-                self.given_up.store(true, SeqCst);
-                // Nobody gets an answer any more.
-                std::mem::take(&mut *seats).into_values().collect()
-            } else {
-                let seat = seats.remove(&key);
-                shrink(&mut seats);
-                Vec::from_iter(seat)
-            }
+            self.given_up.store(true, SeqCst);
+            std::mem::take(&mut *seats)
         };
-        for seat in all {
-            if let Some(coord) = seat.coord.upgrade() {
-                coord.ask(seat.id);
-            }
-        }
+        all.values().for_each(Seat::ask);
         // Taken, since the log can fail only once.
-        let bell = (why == Why::GivenUp).then(|| self.bell().take()).flatten();
-        if let Some(bell) = bell {
+        if let Some(bell) = self.bell().take() {
             let _ = bell.send(());
         }
     }
@@ -348,27 +369,22 @@ impl LocalReplies {
         Some((log.status(), log.sync_running().unwrap_or_default()))
     }
 
-    /// Write what is left, and end the log. False if that failed or takes longer
-    /// than `limit`, because the disk hangs. Nothing is lost by that.
-    pub fn close(&self, limit: Duration) -> bool {
-        // That it is not used any more then is no news.
+    /// The server stops, and closes the log. That it is not used any more then is
+    /// no news.
+    pub fn ends(&self) {
         *self.bell() = None;
-        let Some(log) = self.opened() else {
-            return true;
-        };
-        let (done, closed) = mpsc::channel();
-        std::thread::spawn(move || done.send(log.close()));
-        match closed.recv_timeout(limit) {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                eprintln!("shutdown: the local log: {e}");
-                false
-            }
-            Err(_) => {
-                eprintln!("shutdown: the disk of the local log does not answer");
-                false
-            }
+    }
+
+    /// Write what is left, and end the log. False if that failed or takes longer
+    /// than `limit`, because the disk hangs. Nothing is lost by that. Not before
+    /// [`churnfs_object::NodeLease::stop_clean`], which does it itself.
+    pub fn close(&self, limit: Duration) -> bool {
+        self.ends();
+        let closed = self.opened().map_or(Ok(()), |log| log.close_within(limit));
+        if let Err(e) = &closed {
+            eprintln!("shutdown: the log was not closed: {e}");
         }
+        closed.is_ok()
     }
 
     /// Why changes wait for the bucket although they should not. None: they do not,
@@ -379,7 +395,11 @@ impl LocalReplies {
     }
 
     fn without_log(&self) -> Option<(String, bool)> {
-        if self.level == Durability::S3 || self.in_use() {
+        if self.level == Durability::S3 {
+            return None;
+        }
+        self.look_at_disk();
+        if self.in_use() {
             return None;
         }
         if self.has_given_up() {

@@ -10,13 +10,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::checksum::checksum32;
-use churnfs_core::engine::ROOT_INO;
+use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::txg::Synced;
 use churnfs_nfs::nfs4::{
     FATTR4_CHANGE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED,
     NFS4ERR_EXIST, NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
     GcPolicy, MemObjectStore, ObjectVolume,
@@ -48,7 +49,8 @@ impl Rig {
 
     fn with(n: usize, cold: bool) -> Rig {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let mut inos = Vec::new();
         for i in 0..n {
             let name = format!("f{i}");
@@ -66,7 +68,7 @@ impl Rig {
         drop((fs, sink));
 
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+        let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
             compact_live_percent: 0,
@@ -168,7 +170,7 @@ impl Rig {
         self.net.heal();
         drop(self.srv);
         assert_eq!(self.halves.load(SeqCst), 0, "a change stopped halfway");
-        let (fs, _) = open_volume_read_only(self.store, "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(self.store, "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -480,7 +482,7 @@ fn a_lost_reply_and_an_outage_make_one_generation() {
     r.net.fail_nth(BucketOp::Get, MANIFEST, 1, Fault::Before);
     let ops = r.write(0, b"data");
     let answer = r.start(move |c| c.call(b"write", ops).0);
-    let stored = format!("r/vol/v/manifest/{:020}", before + 1);
+    let stored = format!("r/vol/{}/manifest/{:020}", test_id("v"), before + 1);
     let begin = Instant::now();
     while r.store.get(&stored).unwrap().is_none() {
         assert!(begin.elapsed() < TIMEOUT);
@@ -547,7 +549,7 @@ fn a_new_owner_ends_the_wait() {
     for k in r.store.object_keys() {
         copy.put(&k, r.store.get(&k).unwrap().unwrap()).unwrap();
     }
-    let (other, sink) = open_volume(Arc::new(copy), "r", "v", "n2").unwrap();
+    let (other, sink) = open_volume(Arc::new(copy), "r", test_id("v"), "n2").unwrap();
     let taken = sink.last_manifest();
     drop(other);
 
@@ -558,7 +560,7 @@ fn a_new_owner_ends_the_wait() {
     commit.commit();
     let commit = r.start(move |c| c.call(b"commit", commit));
     assert!(write.recv_timeout(Duration::from_millis(1500)).is_err());
-    let key = format!("r/vol/v/manifest/{:020}", taken.generation);
+    let key = format!("r/vol/{}/manifest/{:020}", test_id("v"), taken.generation);
     r.store.put_create(&key, taken.encode()).unwrap();
     r.net.set_down(false);
     // The commit is tried again after at most 3.2 s, then 2 s.
@@ -738,20 +740,26 @@ fn with_checksum_0() -> Vec<u8> {
     block
 }
 
+/// Write so much that the next data begins a segment of its own. What fills that
+/// is in an object of its own, and the nodes are in another one.
+fn fill_up(fs: &mut Fs) {
+    fs.debug_close_segment();
+    let other = fs.create(ROOT_INO, b"other", 0o644, 0, 0).unwrap();
+    fs.write(other, 0, &[1; 8 * 4096]).unwrap();
+}
+
 /// A file whose object is missing cannot be read, at once. It never reads as
 /// zeros, all else goes on, and the operator sees it.
 #[test]
 fn a_missing_object_is_an_error() {
     let r = Rig::new(2);
     let mut c = r.client();
-    let big = with_checksum_0().repeat(100);
+    let big = with_checksum_0().repeat(512);
     let key = {
         let slot = r.srv.shared.slot();
         let mut fs = slot.fs.write().unwrap();
-        // Too much for a pack, and the nodes are in another object.
-        fs.debug_close_segment();
+        fill_up(&mut fs);
         fs.write(r.inos[0], 0, &big).unwrap();
-        fs.debug_close_segment();
         fs.commit().unwrap();
         let last = fs.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
         fs.write(last, 0, b"new").unwrap();
@@ -794,22 +802,20 @@ fn a_missing_object_is_an_error() {
 /// not asked for, so nobody gets an error for it.
 #[test]
 fn a_missing_object_ahead_of_a_reader() {
-    const PART: usize = 25 * 4096;
+    const PART: usize = 32 * 4096;
     let r = Rig::new(1);
     let mut c = r.client();
-    let content: Vec<u8> = (0..200 * 4096).map(|i| (i / 4096) as u8 + 1).collect();
+    let block = |i: usize| vec![(i % 255) as u8 + 1; 4096];
+    let content: Vec<u8> = (0..2 * 512).flat_map(block).collect();
     let (half, key) = {
         let slot = r.srv.shared.slot();
         let mut fs = slot.fs.write().unwrap();
         let half = content.len() / 2;
-        // Each half has an object of its own, and the nodes another one.
-        for (at, part) in [(0, &content[..half]), (half, &content[half..])] {
-            fs.debug_close_segment();
-            fs.write(r.inos[0], at as u64, part).unwrap();
-        }
-        fs.debug_close_segment();
+        // Each half fills a segment.
+        fill_up(&mut fs);
+        fs.write(r.inos[0], 0, &content).unwrap();
         fs.commit().unwrap();
-        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[150];
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[512 + 50];
         let name = format!("/{:016x}", block / 512);
         let found = r.objects().into_iter().find(|k| k.ends_with(&name));
         (half, found.expect("it has an object of its own"))
@@ -1123,7 +1129,7 @@ fn a_closed_connection_ends_at_once() {
 fn a_shutdown_in_an_outage_ends() {
     let store = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let mut shared = Shared::new_volume(fs, sink);
     shared.last_commit_limit = Duration::from_secs(1);
     let slot = shared.slot();
@@ -1137,7 +1143,7 @@ fn a_shutdown_in_an_outage_ends() {
     assert!(served.is_err(), "the lost change was not reported");
     let took = begin.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert!(fs.lookup(ROOT_INO, b"lost").unwrap().is_none());
 }
 
@@ -1209,9 +1215,10 @@ fn a_change_that_waits_during_a_move_is_refused() {
 #[test]
 fn busy_clients_lose_nothing_in_a_move() {
     let store = Arc::new(MemObjectStore::new());
-    drop(create_volume(store.clone(), "r", "v", "n0", 1 << 18).unwrap());
+    drop(create_volume(store.clone(), "r", test_id("v"), "n0", 1 << 18).unwrap());
     let serve = |node: usize| {
-        let (fs, sink) = open_volume(store.clone(), "r", "v", &format!("n{node}")).unwrap();
+        let (fs, sink) =
+            open_volume(store.clone(), "r", test_id("v"), &format!("n{node}")).unwrap();
         let uuid = fs.uuid();
         let shared = Shared::new_volume(fs, sink.clone());
         shared.set_txg_interval_ms(10);
@@ -1268,7 +1275,7 @@ fn busy_clients_lose_nothing_in_a_move() {
             .collect()
     });
     drop(nodes);
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     assert!(made.len() > 100, "{}", made.len());
     let there = |name: &&String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_none();

@@ -89,6 +89,7 @@ mount_at() {
 exit_code() { docker inspect -f '{{.State.ExitCode}}' "$1"; }
 # Not grep -q, which ends early: that would fail the pipe.
 logged() { docker logs "$1" 2>&1 | grep -F "$2" >/dev/null; }
+logged_line() { docker logs "$1" 2>&1 | grep -Fx "$2" >/dev/null; }
 # has_no_secret <name>: reads from stdin. The secret does not go to a command line.
 has_no_secret() {
   cat >"$tmp/seen"
@@ -139,7 +140,10 @@ begin "start the example"
   printf 'AWS_REGION=us-east-1\nAWS_ENDPOINT_URL=http://rustfs:9000\n' >>"$tmp/store.env"
 )
 compose up -d --no-build --wait --wait-timeout 600
-compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/ns/vol1 --junction vol1
+made=$(compose run --rm tools churnfs-mkfs --size 1G --cluster s3://churnfs/ns/vol1)
+echo "$made"
+uuid=$(sed -n 's/^created volume .* uuid=\([0-9a-f]*\),.*/\1/p' <<<"$made")
+[ -n "$uuid" ] || fail "churnfs-mkfs printed no uuid"
 compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/solo/vol
 
 # server <name> <arguments...>: one more, as README.md says without compose.
@@ -157,8 +161,7 @@ solo=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 begin "where the log of a server is"
 until_ok 300 logged "$p-solo" "durability: s3, because of --log-dir none"
 for n in n1 n2; do
-  until_ok 300 logged "$p-$n-1" "durability: "
-  if logged "$p-$n-1" "--log-dir none"; then fail "$n got no directory for its log"; fi
+  until_ok 300 logged_line "$p-$n-1" "durability: local, log in /var/lib/churnfs"
 done
 
 begin "mount: through both nodes, so once by a referral, and a server alone"
@@ -179,7 +182,7 @@ alone=$(written client)
 same "the file of the server alone" "$(sum client /mnt/solo/file)" "$alone"
 
 begin "a signal to a server that still waits for its volume"
-server waiting s3://churnfs/ns/vol1
+server waiting "s3://churnfs/ns/$uuid"
 until_ok 300 logged "$p-waiting" "waiting for its session to end"
 docker stop -t 90 "$p-waiting"
 same "exit code of a standby" "$(exit_code "$p-waiting")" 143
@@ -212,7 +215,7 @@ client umount -R /mnt/n1
 client umount -R /mnt/n2
 compose stop n1 n2
 docker stop -t 90 "$p-solo"
-compose run --rm tools churnfs-fsck s3://churnfs/ns/vol1
+compose run --rm tools churnfs-fsck --cluster s3://churnfs/ns/vol1
 compose run --rm tools churnfs-fsck s3://churnfs/solo/vol
 
 begin "the unit: start"

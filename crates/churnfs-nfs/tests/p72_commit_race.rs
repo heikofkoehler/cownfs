@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
 use churnfs_nfs::server::PARKED;
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 use common::{NfsClient, Ops, TestServer};
 
@@ -51,7 +52,7 @@ impl Storage {
     fn volume() -> (Storage, Fs) {
         let store = Arc::new(MemObjectStore::new());
         let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-        let (fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 16).unwrap();
+        let (fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 16).unwrap();
         // An idle GC commit could rescue data that a COMMIT lost.
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
@@ -74,7 +75,7 @@ impl Storage {
             }
             Storage::Volume(store) => {
                 let bucket = Arc::clone(store) as Arc<dyn Bucket>;
-                let (fs, _) = open_volume_read_only(bucket, "r", "v", None).unwrap();
+                let (fs, _) = open_volume_read_only(bucket, "r", test_id("v"), None).unwrap();
                 assert_content(&fs, files);
             }
         }

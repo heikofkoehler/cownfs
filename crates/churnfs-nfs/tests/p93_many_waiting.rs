@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::server::{raise_open_files, Shared};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, FaultBucket, MemObjectStore};
 use common::{NfsClient, Ops};
 
@@ -43,7 +44,7 @@ fn waiting_costs_no_threads() {
     let files = raise_open_files().unwrap_or(1 << 20) as usize;
     let connections = 2000.min(files.saturating_sub(300) / 2);
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
     fs.commit().unwrap();
     sink.wait_gc();

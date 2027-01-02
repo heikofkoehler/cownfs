@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use churnfs_nfs::local_log::CLOSE_LIMIT;
 use churnfs_nfs::server::Shared;
+use churnfs_object::liveness::CLOSE_LIMIT;
 use churnfs_object::LivenessPolicy;
 
 /// The value of every line `key` + seconds + `end` in a file of deploy/.

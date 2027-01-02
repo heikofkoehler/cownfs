@@ -24,7 +24,7 @@ use crate::drc::Claim;
 use crate::metrics::Metrics;
 use crate::nfs4::{OpResult, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
 use crate::slot::VolumeSlot;
-use crate::state::{Opened, StateManager};
+use crate::state::{InUse, Opened, StateManager};
 
 /// How often a wait looks whether it still has a purpose.
 const SLICE: Duration = Duration::from_secs(1);
@@ -104,16 +104,31 @@ impl Ticket {
         self.opened.extend(later.opened);
     }
 
-    /// The operation has an error, so its client does not know what it
-    /// opened and would never close it.
-    pub(super) fn take_opens_back(&self) {
-        for (state, opened) in &self.opened {
-            state.take_back(opened);
+    /// The one way to act on a fate: asks `decide` for it, and takes the opens
+    /// back if the operation has an error by that, because its client does not
+    /// know what it opened and would never close it. A planned move does not
+    /// copy the opens in between ([`VolumeSlot::settling`]).
+    fn decided<T>(&self, decide: impl FnOnce() -> T, failed: impl FnOnce(&T) -> bool) -> T {
+        let _settling = (!self.opened.is_empty()).then(|| self.slot.settling());
+        let decision = decide();
+        if failed(&decision) {
+            for (state, opened) in &self.opened {
+                state.take_back(opened);
+            }
         }
+        decision
     }
 
-    /// Wait on this thread until the fate is known, or for a while.
+    /// Wait on this thread until the fate is known, or for a while. If it is
+    /// lost, its opens are taken back.
     pub(super) fn wait(&self) -> Fate {
+        self.sleep();
+        self.decided(|| self.fate(), |fate| matches!(fate, Fate::Lost(_)))
+    }
+
+    /// The wait alone: until the log or a commit has answered, or for a while.
+    fn sleep(&self) {
+        self.ask_if_slow();
         match self.log.filter(|_| !self.is_logged()) {
             Some(seq) => {
                 let slice = SLICE.min(self.slot.local.limits.slow);
@@ -123,11 +138,6 @@ impl Ticket {
                 self.coord.wait_for(self.id, SLICE);
             }
         }
-        let fate = self.fate();
-        if fate == Fate::Open {
-            self.ask_if_slow();
-        }
-        fate
     }
 
     /// The ticket may have asked for no commit, because the log was to answer. If
@@ -152,10 +162,13 @@ pub(super) struct Unsettled {
     pub(super) ticket: Option<Ticket>,
     /// The volumes it used.
     pub(super) used: Vec<Arc<VolumeSlot>>,
-    /// It changed opens or locks. They are not in the commits of a volume.
+    /// It changed opens or locks, or asked for them. They are not in the commits of
+    /// a volume.
     pub(super) locks: bool,
     since: Instant,
     hold: Option<Hold>,
+    /// Of `Session::in_use`: the client waits too, so its lease does not end.
+    _in_use: Vec<InUse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,21 +188,37 @@ pub(super) enum Verdict {
 }
 
 impl Unsettled {
-    pub(super) fn new(ticket: Option<Ticket>, used: Vec<Arc<VolumeSlot>>, locks: bool) -> Self {
+    pub(super) fn new(
+        ticket: Option<Ticket>,
+        used: Vec<Arc<VolumeSlot>>,
+        locks: bool,
+        in_use: Vec<InUse>,
+    ) -> Self {
         Unsettled {
             ticket,
             used,
             locks,
             since: Instant::now(),
             hold: None,
+            _in_use: in_use,
         }
     }
 
     /// May the results be sent? The one place that decides it. Asked only
     /// after the change was made, and again each time it said to wait: so a
     /// stop or a lost volume that the change came too late for is seen.
-    /// `give_up`: the server stops, or nobody needs the answer.
+    /// `give_up`: the server stops, or nobody needs the answer. If the operation
+    /// with the ticket has failed, its opens are taken back.
     pub(super) fn verdict(&self, give_up: bool) -> Verdict {
+        let decide = || self.decide(give_up);
+        let failed = |v: &Verdict| matches!(v, Verdict::Send(Some(_)) | Verdict::Delay);
+        match &self.ticket {
+            Some(t) => t.decided(decide, failed),
+            None => decide(),
+        }
+    }
+
+    fn decide(&self, give_up: bool) -> Verdict {
         let wait = |why| if give_up { Verdict::Close } else { why };
         let (mut durable, mut cut) = (None, None);
         if let Some(t) = &self.ticket {
@@ -230,8 +259,9 @@ impl Unsettled {
         Verdict::Send(cut)
     }
 
-    /// While the store does not answer, the client keeps its leases. A commit
-    /// that is only slow must not keep those of clients that are gone.
+    /// While the store does not answer, all clients keep their leases. A commit
+    /// that is only slow must not keep those of clients that are gone: it keeps
+    /// that of its own client, see `_in_use`.
     fn keep_leases(&mut self, why: Verdict, health: &Arc<StoreHealth>) {
         let away = match (&self.ticket, why) {
             (Some(t), Verdict::Wait) => t.slot.store_is_away(),
@@ -251,9 +281,7 @@ impl Unsettled {
         loop {
             let verdict = self.verdict(give_up());
             match (verdict, &self.ticket) {
-                (Verdict::Wait, Some(t)) => {
-                    t.wait();
-                }
+                (Verdict::Wait, Some(t)) => t.sleep(),
                 (Verdict::Wait | Verdict::WaitForOwner, _) => std::thread::sleep(OWNER_SLICE),
                 _ => return verdict,
             }
@@ -264,17 +292,8 @@ impl Unsettled {
     /// The operation with the ticket failed: the results end with it.
     pub(super) fn cut(&self, status: u32, results: &mut Vec<OpResult>) {
         let t = self.ticket.as_ref().expect("its error is the reason");
-        t.take_opens_back();
         results.truncate(t.at);
         results.push(OpResult::err(t.opnum, status));
-    }
-
-    /// Nothing that counts was done: the client sends the request again, or
-    /// gives up and never closes what it opened.
-    pub(super) fn refuse(&self) {
-        if let Some(t) = &self.ticket {
-            t.take_opens_back();
-        }
     }
 
     /// Count the operation with the ticket, which ends only now.
@@ -324,7 +343,6 @@ impl Reply {
                 Some(reply)
             }
             Verdict::Delay => {
-                self.what.refuse();
                 let first = OpResult::err(self.results[0].opnum, NFS4ERR_DELAY);
                 debug_assert_eq!(self.results[0].status, NFS4_OK);
                 // Forgotten before it is sent: the repeated request has to run.
@@ -733,6 +751,49 @@ mod tests {
     use super::super::budget::STALL;
     use super::super::outbox::{pair, Room};
     use super::*;
+    use crate::state::{Claim, OpenAnswer, OpenArgs};
+
+    /// From the look at the commit to the end of its open, a planned move has
+    /// to wait.
+    #[test]
+    fn a_failed_open_is_taken_back_before_a_move() {
+        let fs = crate::cluster::placeholder_fs();
+        let (id, coord) = (fs.mark_txg_dirty(), fs.txg());
+        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default(), Arc::default()));
+        let state = Arc::new(StateManager::new());
+        let (client, confirm) = state.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+        state.confirm(client, confirm, 0).unwrap();
+        let args = OpenArgs {
+            client,
+            owner: b"o",
+            file: slot.key(1),
+            access: 3,
+            deny: 0,
+            claim: Claim::Created,
+        };
+        let open = state.reserve(None, args).unwrap();
+        let opened = open.confirm(None, OpenAnswer::default()).unwrap();
+        let mut ticket = Ticket {
+            slot: Arc::clone(&slot),
+            coord: Arc::clone(&coord),
+            id,
+            log: None,
+            only: true,
+            names: true,
+            opened: Vec::new(),
+            opnum: 0,
+            at: 0,
+            start: Instant::now(),
+        };
+        assert!(!ticket.decided(|| slot.is_settling(), |_| false));
+        ticket.opened.push((Arc::clone(&state), opened));
+        assert!(ticket.decided(|| slot.is_settling(), |_| false));
+        assert!(!slot.is_settling() && state.has_opens(&slot.uuid()));
+        coord.set_error("broken".into());
+        let still_there = ticket.decided(|| state.has_opens(&slot.uuid()), |there| *there);
+        assert!(still_there && !state.has_opens(&slot.uuid()));
+        assert_eq!(ticket.wait(), Fate::Lost(NFS4ERR_IO));
+    }
 
     /// A client that takes none of its replies keeps them waiting, until
     /// others need the room.

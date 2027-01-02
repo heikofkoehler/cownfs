@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, FsError};
 use churnfs_core::store::StoreError;
 
-use crate::keys::VolumeKeys;
+use crate::keys::{VolumeId, VolumeKeys};
 use crate::manifest::ManifestLog;
 use crate::pins::PinGuard;
 use crate::volume::open_volume_read_only;
@@ -30,7 +30,7 @@ fn io_err(e: std::io::Error) -> FsError {
 pub struct ReadReplica {
     bucket: Arc<dyn Bucket>,
     root: String,
-    vol: String,
+    vol: VolumeId,
     log: ManifestLog,
     pin: PinGuard,
     ttl: Duration,
@@ -43,7 +43,7 @@ pub struct ReadReplica {
 pub fn open_replica(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol: &str,
+    vol: VolumeId,
     node: &str,
 ) -> Result<(Fs, Arc<ReadReplica>), FsError> {
     open_replica_with_ttl(bucket, root, vol, node, DEFAULT_PIN_TTL)
@@ -52,7 +52,7 @@ pub fn open_replica(
 pub fn open_replica_with_ttl(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol: &str,
+    vol: VolumeId,
     node: &str,
     ttl: Duration,
 ) -> Result<(Fs, Arc<ReadReplica>), FsError> {
@@ -69,7 +69,7 @@ pub fn open_replica_with_ttl(
                 let r = Arc::new(ReadReplica {
                     bucket,
                     root: root.to_string(),
-                    vol: vol.to_string(),
+                    vol,
                     log,
                     pin,
                     ttl,
@@ -110,7 +110,7 @@ impl ReadReplica {
         let (fs, _) = open_volume_read_only(
             Arc::clone(&self.bucket),
             &self.root,
-            &self.vol,
+            self.vol,
             Some(m.generation),
         )?;
         swap(fs);

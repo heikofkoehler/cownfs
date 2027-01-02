@@ -1,12 +1,13 @@
 //! The mark in the manifest that the log of the node may hold more changes of
 //! the volume, and what a takeover may have lost: which commit sets and clears
-//! them, and when the log may confirm a change. The server does not use this
-//! yet (3.36b, 3.37); here the test is the server.
+//! them, and when the log may confirm a change. Here the test is the server.
 
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
 use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId};
@@ -48,7 +49,10 @@ impl Volume {
     /// A volume of node n1 that gives its changes to the log.
     fn new() -> Volume {
         let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+        // All of them are in one log, which tells them apart by their uuid.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = test_id(&format!("v{}", NEXT.fetch_add(1, SeqCst)));
+        let (mut fs, sink) = create_volume(net.clone(), "r", id, "n1", 1 << 20).unwrap();
         fs.commit().unwrap();
         sink.wait_gc();
         sink.attach_log(&mut fs, log()).unwrap();
@@ -83,7 +87,9 @@ impl Volume {
     /// As everybody else sees it.
     fn newest(&self) -> Manifest {
         let bucket = Arc::clone(&self.net) as Arc<dyn Bucket>;
-        open_volume_read_only(bucket, "r", "v", None).unwrap().1
+        open_volume_read_only(bucket, "r", self.sink.vol_id(), None)
+            .unwrap()
+            .1
     }
 
     /// The mark that a commit made now would have.
@@ -343,7 +349,7 @@ fn the_end_of_a_loss_is_one_commit() {
         let kept = v.newest().log.unwrap().time;
         let bucket = v.net.clone() as Arc<dyn Bucket>;
         let lease = NodeLease::start(bucket.clone(), "r", "n2", policy.clone()).unwrap();
-        let (fs, sink, _) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
+        let (fs, sink, _) = acquire_volume(&bucket, "r", v.sink.vol_id(), &lease, |_| {}).unwrap();
         sink.wait_gc();
         (v.fs, v.sink) = (fs, sink);
         let loss = v.sink.loss().unwrap();
@@ -380,7 +386,7 @@ fn the_end_of_a_loss_is_one_commit() {
 fn a_volume_that_is_only_read_gets_no_log() {
     let v = Volume::new();
     let bucket = v.net.clone() as Arc<dyn Bucket>;
-    let (mut fs, _) = open_volume_read_only(bucket, "r", "v", None).unwrap();
+    let (mut fs, _) = open_volume_read_only(bucket, "r", v.sink.vol_id(), None).unwrap();
     let e = v.sink.attach_log(&mut fs, log()).unwrap_err();
     assert!(matches!(e, FsError::Invalid(_) | FsError::ReadOnly), "{e}");
 }

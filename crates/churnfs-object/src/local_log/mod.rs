@@ -1,8 +1,7 @@
 //! The log of a node on its own disk: one file after the other with the
 //! changes of all its volumes, so that many replies share one sync.
 //!
-//! No server uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
-//! is built like this is in `docs/local-log-design.md`, the layout of its files
+//! Why it is built like this is in `docs/local-log-design.md`, the layout of its files
 //! in `docs/storage-layout.md`.
 //!
 //! It knows volumes, epochs, `seq` and bytes, not what the bytes mean. Each
@@ -23,7 +22,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -65,7 +64,7 @@ pub struct LastBeat {
     /// Where the last synced frame ended.
     pub synced: Place,
     /// The checksum of that frame: two copies of a directory can reach the same
-    /// place with different ones. Recovery does not look at it yet (3.36b).
+    /// place with different ones.
     pub crc: u32,
 }
 
@@ -171,6 +170,8 @@ pub struct LogStatus {
     /// Files of the log, and how many of them hold something that is needed.
     pub segments: usize,
     pub needed: usize,
+    /// The most files that it may have.
+    pub most: usize,
     pub bytes_on_disk: u64,
     /// Since the start.
     pub records: u64,
@@ -234,6 +235,12 @@ pub struct LogDir {
     /// The file `id` was made just now, so nobody has used this ID.
     fresh: bool,
     sizes: Sizes,
+    may_vanish: bool,
+}
+
+/// See [`LogDir::held`].
+pub struct LogLock {
+    _disk: Arc<dyn Disk>,
 }
 
 impl LogDir {
@@ -248,13 +255,27 @@ impl LogDir {
             ids,
             fresh,
             sizes: Sizes::real(options.size),
+            may_vanish: options.may_vanish,
         })
     }
 
-    /// On a disk of a test.
+    /// On a disk of a test. The segments are small: each start fills one.
     #[cfg(any(test, feature = "sparse-mem"))]
     pub fn on(disk: Arc<dyn Disk>, options: &LogOptions) -> Result<LogDir, OpenError> {
-        Self::with_sizes(disk, Sizes::real(options.size))
+        const KIB: usize = 1 << 10;
+        let segment = 2048 * KIB as u32;
+        let sizes = Sizes {
+            segment,
+            frame: 512 * KIB,
+            share: 128 * KIB,
+            record: 256 * KIB,
+            idle: 128 * KIB,
+            files: (options.size / u64::from(segment)).clamp(4, 1 << 20) as usize,
+            ..Sizes::real(options.size)
+        };
+        let mut dir = Self::with_sizes(disk, sizes)?;
+        dir.may_vanish = options.may_vanish;
+        Ok(dir)
     }
 
     #[cfg(any(test, feature = "sparse-mem"))]
@@ -272,7 +293,15 @@ impl LogDir {
             ids,
             fresh,
             sizes,
+            may_vanish: false,
         })
+    }
+
+    /// As if the machine had been started again, or were another one.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn on_boot(mut self, boot: &str) -> LogDir {
+        self.identity.boot = boot.into();
+        self
     }
 
     /// Reads the file `id`, and writes one if there is none that can be read.
@@ -320,8 +349,26 @@ impl LogDir {
         Ok((ids, true))
     }
 
+    /// See [`LogOptions::may_vanish`].
+    pub fn may_vanish(&self) -> bool {
+        self.may_vanish
+    }
+
     pub fn identity(&self) -> &LockIdentity {
         &self.identity
+    }
+
+    /// The lock, for as long as this lives, whatever becomes of the log.
+    pub fn held(&self) -> LogLock {
+        LogLock {
+            _disk: Arc::clone(&self.disk),
+        }
+    }
+
+    /// Is or was `id` the ID of this log? If the file `id` was damaged, this reads
+    /// the start of each segment.
+    pub fn has(&self, id: &LogId) -> io::Result<bool> {
+        recover::has(self, id)
     }
 
     /// Reads the log and starts its writer. `last` is the last beat of the
@@ -363,6 +410,14 @@ fn segment_name(segno: u64) -> String {
 fn segment_of(name: &str) -> Option<u64> {
     let segno = u64::from_str_radix(name.strip_prefix("log-")?, 16).ok()?;
     (segno < 1 << 62 && segment_name(segno) == name).then_some(segno)
+}
+
+/// Does `dir` have a log? This changes nothing. False if it cannot be read.
+pub fn is_there(dir: &Path) -> bool {
+    let is_ours = |name: &str| name == ID || segment_of(name).is_some();
+    std::fs::read_dir(dir).is_ok_and(|mut files| {
+        files.any(|f| f.is_ok_and(|f| f.file_name().to_str().is_some_and(is_ours)))
+    })
 }
 
 /// Replaces the file `id`. A crash leaves the old or the new one.
@@ -449,16 +504,110 @@ impl LocalLog {
     /// nothing about the older ones, which may be needed.
     pub fn release(&self, volume: VolumeId) {
         self.core.with(|st| {
-            if let Some(epoch) = st.volumes.get(&volume).and_then(|v| v.recovered) {
+            let Some(v) = st.volumes.get(&volume) else {
+                return;
+            };
+            if let Some(epoch) = v.recovered {
                 st.cover(&volume, epoch, u64::MAX);
             }
         });
     }
 
-    /// The place up to which everything is synced, for the beat of the session.
-    /// Right after a start it is the end that was found.
+    /// Writes the first frame since the start. It has a random number, so from
+    /// then on no other copy of this directory has the same frames, and a beat may
+    /// name this log. False: there is no space now, ask again later. This waits
+    /// for the disk.
+    pub fn start_frame(&self) -> io::Result<bool> {
+        let number = disk::random_id()?;
+        let now = self.core.disk.now();
+        let mut st = self.core.state();
+        if !st.started && st.out.is_none() {
+            if st.is_full(now) {
+                return Ok(false);
+            }
+            (st.start, st.full, st.work) = (Some(number), None, true);
+            self.core.wake.notify_one();
+        }
+        while !st.started && st.full.is_none() {
+            if let Some(why) = &st.out {
+                return Err(io::Error::other(why.clone()));
+            }
+            st = self.core.tried.wait(st).unwrap();
+        }
+        Ok(st.started)
+    }
+
+    /// What the next beat says of this log: ask before the beat is sent, since it
+    /// must not say more than is on the disk. None before the
+    /// [first frame](Self::start_frame). The segment of this place stays until
+    /// [`beat_stored`](Self::beat_stored) is called for a later one.
+    pub fn place_for_beat(&self) -> Option<LastBeat> {
+        let mut st = self.core.state();
+        if !st.started {
+            return None;
+        }
+        let beat = LastBeat {
+            log: st.id,
+            synced: st.synced,
+            crc: st.crc,
+        };
+        st.named.insert(beat.synced.segno);
+        Some(beat)
+    }
+
+    /// A beat with `place` is known to be stored, so no earlier one is the last
+    /// one any more.
+    pub fn beat_stored(&self, place: &LastBeat) {
+        self.core.with(|st| {
+            let later = st.named.split_off(&place.synced.segno);
+            if !st.named.is_empty() {
+                st.try_again();
+            }
+            st.named = later;
+        });
+    }
+
+    /// Was `id` the ID of this log before this start? It says so for an ID with
+    /// which something was written. The answer does not change.
+    pub fn had(&self, id: &LogId) -> bool {
+        self.core.state().had.contains(id)
+    }
+
+    /// The volumes with records that are not known to be in the bucket, and the
+    /// oldest segment that each needs. The one that holds the most comes first.
+    pub fn held(&self) -> Vec<(VolumeId, u64)> {
+        let st = self.core.state();
+        let oldest = |v: &state::Volume| v.pins.iter().map(|p| p.segno).min();
+        let needs = |v: &state::Volume| !v.pins.is_empty() || v.waiting() > 0 || v.writing;
+        let volumes = st.volumes.iter().filter(|(_, v)| needs(v));
+        let mut held: Vec<(VolumeId, u64)> = volumes
+            .map(|(id, v)| (*id, oldest(v).unwrap_or(st.segno)))
+            .collect();
+        held.sort_unstable_by_key(|(id, segno)| (*segno, *id));
+        held
+    }
+
+    /// What is left of the records that recovery has found.
+    pub fn old_records(&self) -> Vec<Found> {
+        recover::old_records(&self.core.state())
+    }
+
+    /// The place up to which everything is synced. Right after a start it is the
+    /// end that was found.
     pub fn synced(&self) -> Place {
         self.core.state().synced
+    }
+
+    /// As [`place_for_beat`](Self::place_for_beat), but also without a first
+    /// frame, and nothing is kept for it.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn end_for_test(&self) -> LastBeat {
+        let st = self.core.state();
+        LastBeat {
+            log: st.id,
+            synced: st.synced,
+            crc: st.crc,
+        }
     }
 
     /// For how long the disk has been busy with what somebody waits for.
@@ -471,6 +620,7 @@ impl LocalLog {
         let st = self.core.state();
         LogStatus {
             needed: st.need.len(),
+            most: self.core.sizes.files,
             bytes_waiting: st.waiting,
             volumes: st.volumes.len(),
             not_used: st
@@ -481,10 +631,20 @@ impl LocalLog {
         }
     }
 
+    /// The same for one volume.
+    pub fn old_records_of(&self, volume: &VolumeId) -> Vec<Found> {
+        recover::old_records_of(&self.core.state(), volume)
+    }
+
+    /// Why the log confirms nothing until the next start: its disk has failed, or it
+    /// is closed.
+    pub fn given_up(&self) -> Option<String> {
+        self.core.state().out.clone()
+    }
+
     /// Hands over the records that recovery has found, in order, from `from_seq`
     /// on and up to the first gap, or until `each` returns false. Returns the
-    /// last `seq` that `each` got. An error means that the disk does not give
-    /// back any more what it gave at the start.
+    /// last `seq` that `each` got.
     pub fn read(
         &self,
         volume: VolumeId,
@@ -492,7 +652,7 @@ impl LocalLog {
         epoch: u64,
         from_seq: u64,
         each: &mut dyn FnMut(u64, &[u8]) -> bool,
-    ) -> io::Result<Option<u64>> {
+    ) -> Result<Option<u64>, ReadError> {
         recover::read(&self.core, volume, log, epoch, from_seq, each)
     }
 
@@ -501,6 +661,23 @@ impl LocalLog {
     /// take the directory. The lock is free once this is dropped.
     pub fn close(&self) -> io::Result<()> {
         self.end(Stop::Close)
+    }
+
+    /// The same, but it waits at most `limit`, since the disk may hang. Nothing that
+    /// was confirmed is lost by that.
+    pub fn close_within(self: &Arc<Self>, limit: Duration) -> io::Result<()> {
+        let (log, (done, closed)) = (Arc::clone(self), mpsc::channel());
+        let close = move || {
+            let result = log.close();
+            // The caller may be the last who has the lock.
+            drop(log);
+            let _ = done.send(result);
+        };
+        std::thread::Builder::new()
+            .name("log-close".into())
+            .spawn(close)?;
+        let hangs = || io::Error::new(io::ErrorKind::TimedOut, "its disk does not answer");
+        closed.recv_timeout(limit).unwrap_or_else(|_| Err(hangs()))
     }
 
     fn end(&self, how: Stop) -> io::Result<()> {
@@ -521,6 +698,35 @@ impl Drop for LocalLog {
     }
 }
 
+/// Why [`LocalLog::read`] cannot say what the log has.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The records were released in this run, or a commit has them, so nobody can read
+    /// them any more.
+    Released,
+    /// This process has written records of this epoch itself. They are not among
+    /// those that recovery has found.
+    WrittenHere,
+    /// The disk does not give back any more what it gave at the start.
+    Disk(io::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Released => write!(f, "the log has released these records"),
+            ReadError::WrittenHere => write!(f, "these records were written since the start"),
+            ReadError::Disk(e) => write!(f, "reading the log: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        ReadError::Disk(e)
+    }
+}
+
 /// Shared by the callers and the writer.
 struct Core {
     /// Holds the lock on the directory: so it is held until the writer and its
@@ -530,6 +736,8 @@ struct Core {
     sizes: Sizes,
     state: Mutex<State>,
     wake: Condvar,
+    /// The writer has done what it can, or has ended.
+    tried: Condvar,
 }
 
 impl Core {
@@ -568,6 +776,10 @@ enum Wrong {
     IdFirst,
     /// Nobody looks for frames behind an invalid one.
     NoSearch,
+    /// The place of the last beat is enough, whatever frame is there.
+    NoChecksum,
+    /// The segment that the last beat names is used again.
+    ReuseNamed,
 }
 
 #[cfg(not(test))]

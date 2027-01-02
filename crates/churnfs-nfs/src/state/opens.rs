@@ -9,7 +9,7 @@
 //! so that one that is refused has changed nothing. Nobody hears of the entry
 //! until [`Reserved::confirm`], but it is in the way of others from the start.
 
-use super::clients::{Bucket, Held};
+use super::clients::{Bucket, Held, Kind};
 use super::steps::{ahead, Last};
 use super::table::{next_seqid, of_file, of_volume, ByFile, ById, Key, Other};
 use super::*;
@@ -167,6 +167,28 @@ impl Opens {
         held.has(owner, *other).then_some((named, owner))
     }
 
+    /// What LOCK asks about an open: its file, the number of its owner, that of
+    /// its state ID, and the modes that the client knows of. None also if the
+    /// client knows of none.
+    pub(super) fn for_lock(
+        &self,
+        held: &Held,
+        other: &Other,
+    ) -> Option<(FileKey, u32, u32, Modes)> {
+        let Named::Open { file, .. } = self.named_in(held, other)? else {
+            return None;
+        };
+        let open = *self.files.part(&file.volume).get(&Key::new(file, *other))?;
+        (open.told != Modes(0)).then_some((file, open.owner, open.seqid, open.told))
+    }
+
+    /// The opens of a volume: client, number of the owner, and state ID.
+    pub(super) fn held_in(&self, volume: &[u8; 16]) -> Vec<(u64, u32, Other)> {
+        let files = self.files.part(volume);
+        let opens = of_volume(&files, volume);
+        opens.map(|(k, o)| (o.client, o.owner, k.other)).collect()
+    }
+
     /// Takes a state ID and its open, if it has one, out of both tables.
     /// Called with the bucket of its client locked.
     pub(super) fn forget(&self, other: &Other) {
@@ -237,20 +259,22 @@ pub struct Reserved<'a> {
 }
 
 impl StateManager {
-    /// Whether an OPEN of this client can succeed now: the client is known
-    /// and, for all but a reclaim, the grace period is over. The server asks
-    /// before it creates or truncates a file for an OPEN.
-    pub fn check_open(&self, clientid: u64, reclaim: bool) -> Result<(), NfsError> {
+    /// Whether an OPEN of this client in this volume can succeed now: the
+    /// client is known and, for all but a reclaim, the grace period is over. The
+    /// server asks before it creates or truncates a file for an OPEN.
+    pub fn check_open(
+        &self,
+        clientid: u64,
+        volume: &[u8; 16],
+        reclaim: bool,
+    ) -> Result<(), NfsError> {
         self.check_client(clientid)?;
-        self.check_grace(reclaim)
-    }
-
-    pub(super) fn check_grace(&self, reclaim: bool) -> Result<(), NfsError> {
-        match (reclaim, self.in_grace()) {
-            (true, false) => Err(NfsError::Status(NFS4ERR_NO_GRACE)),
-            (false, true) => Err(NfsError::Status(NFS4ERR_GRACE)),
-            _ => Ok(()),
-        }
+        let asks = if reclaim {
+            Asks::ReclaimOpen
+        } else {
+            Asks::New
+        };
+        self.check_grace(volume, asks)
     }
 
     /// Looks through the opens of a file: the one of this owner, and one that
@@ -304,9 +328,14 @@ impl StateManager {
             claim,
             ..
         } = args;
-        if claim != Claim::Created {
-            self.check_grace(claim == Claim::Previous)?;
-        }
+        let check_grace = || match claim {
+            Claim::Name => self.check_grace(&file.volume, Asks::New),
+            Claim::Previous => self.check_grace(&file.volume, Asks::ReclaimOpen),
+            Claim::Created => Ok(()),
+        };
+        check_grace()?;
+        #[cfg(test)]
+        self.graces.pause();
         let modes = Modes::of(args.access, args.deny);
         loop {
             let mut b = self.bucket(clientid);
@@ -315,7 +344,10 @@ impl StateManager {
                 return Err(NfsError::Status(NFS4ERR_EXPIRED));
             }
             let mut files = self.opens.files.part(&file.volume);
-            let no = client.held.find(args.owner);
+            // Again: with the file locked, no reclaim comes after the first new
+            // open.
+            check_grace()?;
+            let no = client.held.find(Kind::Open, args.owner);
             let (own, rival) = Self::meet(&files, file, clientid, no, modes);
             if let (Some(rival), true) = (rival, claim != Claim::Previous) {
                 drop((files, b));
@@ -328,7 +360,7 @@ impl StateManager {
                 std::thread::yield_now();
                 files = self.opens.files.part(&file.volume);
             }
-            let no = client.held.find_or_add(args.owner);
+            let no = client.held.find_or_add(Kind::Open, args.owner);
             // The same owner opens the same file again: one open, with the
             // modes of both.
             let own = own.filter(|key| client.held.has(no, key.other));
@@ -403,7 +435,7 @@ impl StateManager {
         step: Option<&Step>,
         stateid: &StateId,
     ) -> Result<(MutexGuard<'_, Bucket>, MutexGuard<'_, Files>, Key), NfsError> {
-        let missing = || NfsError::Status(self.missing_state(stateid));
+        let missing = || NfsError::Status(self.missing_state(None, stateid));
         let other = stateid.other;
         let clientid = self.opens.client_of(&other).ok_or_else(missing)?;
         let b = self.bucket(clientid);
@@ -428,7 +460,8 @@ impl StateManager {
         }
     }
 
-    /// CLOSE: release open state. Byte-range locks are separate and stay.
+    /// CLOSE. The locks whose last LOCK named this open go with it: RFC 7530
+    /// §16.2.4 allows that or an error, with which clients do nothing useful.
     pub fn do_close(&self, mut step: Option<Step>, stateid: &StateId) -> Result<(), NfsError> {
         let (mut b, mut files, key) = self.current_open(step.as_ref(), stateid)?;
         let open = files[&key];
@@ -437,12 +470,15 @@ impl StateManager {
         self.drop_open(&mut client.held, key.other, open, step.is_some());
         let last = |_: &Step| Last::Close(key.other);
         self.end_step(&mut client.held, open.owner, step.as_mut(), last);
-        client.lease_expiry = Instant::now() + self.lease();
+        client.lease.renew(self.lease());
         let logged = self.log_append(StateLogRecord::Close {
             stateid: stateid.clone(),
             seqid: client.held.owner(open.owner).seqid,
         });
-        drop((files, b));
+        drop(files);
+        // After the record: whoever gets the bytes now has a later one.
+        self.free_locks_of(&mut client.held, open.client, key.file(), key.other);
+        drop(b);
         logged.wait();
         Ok(())
     }
@@ -492,7 +528,7 @@ impl StateManager {
         if before.is_none() && id.seqid != 0 {
             return false;
         }
-        let take_back = |client: &mut ClientRecord, files: &mut Files, key| {
+        let take_back = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key| {
             let open = files[&key];
             if (open.seqid, open.round) != (id.seqid, opened.round) || open.reserved {
                 return false;
@@ -503,7 +539,7 @@ impl StateManager {
                 owner.last = Last::Failed;
             }
             let owner = owner.name.to_vec();
-            self.undo(held, files, key, before);
+            self.undo(held, &mut files, key, before);
             // With the number of the OPEN, so that a replay does not take it
             // for another step.
             let _ = self.log_append(match before {
@@ -524,17 +560,22 @@ impl StateManager {
                     answer: None,
                 },
             });
+            drop(files);
+            if before.is_none() {
+                // As whoever reads the record does.
+                self.free_locks_of(held, open.client, key.file(), key.other);
+            }
             true
         };
         self.with_open(&id.other, take_back).unwrap_or(false)
     }
 
     /// Runs `f` on an open with all that is locked to change it: its client
-    /// and its file. None if there is no such open.
+    /// and its file, which `f` may release first. None if there is no such open.
     fn with_open<R>(
         &self,
         other: &Other,
-        f: impl FnOnce(&mut ClientRecord, &mut Files, Key) -> R,
+        f: impl FnOnce(&mut ClientRecord, MutexGuard<Files>, Key) -> R,
     ) -> Option<R> {
         let clientid = self.opens.client_of(other)?;
         let mut b = self.bucket(clientid);
@@ -543,8 +584,47 @@ impl StateManager {
         let Some(Named::Open { file, .. }) = self.opens.named_in(&client.held, other) else {
             return None;
         };
-        let mut files = self.opens.files.part(&file.volume);
-        Some(f(client, &mut files, Key::new(file, *other)))
+        let files = self.opens.files.part(&file.volume);
+        Some(f(client, files, Key::new(file, *other)))
+    }
+
+    /// The volume of an open is gone from here, and with it the open and its
+    /// locks. Its owner may go on in other volumes, with any number: it makes
+    /// the steps in this one elsewhere.
+    pub(super) fn drop_open_of(&self, clientid: u64, other: &Other) {
+        let drop_it = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key: Key| {
+            let Some(open) = files.remove(&key) else {
+                return;
+            };
+            let held = &mut client.held;
+            let owner = held.owner_mut(open.owner);
+            owner.loose = true;
+            let of_it = match &owner.last {
+                Last::Downgrade(id, ..) => id.other == key.other,
+                last => last.opened(&key.other),
+            };
+            if of_it {
+                owner.last = Last::Failed;
+            }
+            let _ = self.log_append(StateLogRecord::Close {
+                stateid: StateId {
+                    seqid: open.seqid,
+                    other: key.other,
+                },
+                seqid: owner.seqid,
+            });
+            self.drop_open(held, key.other, open, false);
+            drop(files);
+            self.free_locks_of(held, clientid, key.file(), key.other);
+        };
+        if self.with_open(other, drop_it).is_none() {
+            // Of a client that is gone, see `sweep`.
+            let b = self.bucket(clientid);
+            let client = b.clients.get(&clientid);
+            if client.is_none_or(|c| self.opens.named_in(&c.held, other).is_none()) {
+                self.opens.forget(other);
+            }
+        }
     }
 
     /// Find an open by stateid.
@@ -651,7 +731,7 @@ impl StateManager {
         };
         let last = |_: &Step| Last::Downgrade(stateid.clone(), share_access, share_deny);
         self.end_step(&mut client.held, o.owner, step.as_mut(), last);
-        client.lease_expiry = Instant::now() + self.lease();
+        client.lease.renew(self.lease());
         let logged = self.log_append(StateLogRecord::OpenDowngrade {
             stateid: stateid.clone(),
             share_access,
@@ -692,7 +772,7 @@ impl StateManager {
         let held = &mut client.held;
         let open = Open {
             client: clientid,
-            owner: held.find_or_add(owner),
+            owner: held.find_or_add(Kind::Open, owner),
             seqid: stateid.seqid,
             modes,
             told: modes,
@@ -724,13 +804,13 @@ impl StateManager {
     }
 
     /// A step that an owner made in another process.
-    fn apply_step(&self, held: &mut Held, no: u32, seqid: u32, last: Last) {
+    pub(super) fn apply_step(&self, held: &mut Held, no: u32, seqid: u32, last: Last) {
         self.end_repeat(held.set_last(no, seqid, last));
         held.came_from_elsewhere(no);
     }
 
     pub(super) fn apply_downgrade(&self, stateid: &StateId, access: u32, deny: u32, seqid: u32) {
-        self.with_open(&stateid.other, |client, files, key| {
+        self.with_open(&stateid.other, |client, mut files, key| {
             let o = files.get_mut(&key).expect("its ID names it");
             let left = o.modes.down_to(access, deny);
             o.modes = left.unwrap_or(Modes::of(access, deny));
@@ -741,7 +821,7 @@ impl StateManager {
     }
 
     pub(super) fn apply_close(&self, stateid: &StateId, seqid: u32) {
-        self.with_open(&stateid.other, |client, files, key| {
+        self.with_open(&stateid.other, |client, mut files, key| {
             let open = files.remove(&key).expect("its ID names it");
             let (held, no, other) = (&mut client.held, open.owner, key.other);
             let owner = held.owner(no);
@@ -759,6 +839,8 @@ impl StateManager {
                 self.apply_step(held, no, seqid, last);
             }
             self.drop_open(held, other, open, closed);
+            drop(files);
+            self.free_locks_of(held, open.client, key.file(), other);
         });
     }
 }
@@ -779,7 +861,7 @@ impl<'a> Reserved<'a> {
         self.ended = true;
         let (state, mut opened) = (self.state, self.opened.clone());
         opened.step = step.as_ref().map_or(0, |step| step.seqid);
-        let confirm = |client: &mut ClientRecord, files: &mut Files, key| {
+        let confirm = |client: &mut ClientRecord, mut files: MutexGuard<Files>, key| {
             let o = files.get_mut(&key).expect("its ID names it");
             if !o.reserved {
                 return None;
@@ -788,7 +870,7 @@ impl<'a> Reserved<'a> {
             answer.request = step.as_ref().map_or(0, |step| step.request);
             let last = |_: &Step| Last::Open(Box::new((opened.clone(), answer.clone())));
             state.end_step(&mut client.held, o.owner, step.as_mut(), last);
-            client.lease_expiry = Instant::now() + state.lease();
+            client.lease.renew(state.lease());
             let owner = client.held.owner(o.owner);
             // Before anybody can see the open: the log has the order in which
             // things happened to the file.
@@ -815,11 +897,11 @@ impl Drop for Reserved<'_> {
             return;
         }
         self.state
-            .with_open(&self.opened.id.other, |client, files, key| {
+            .with_open(&self.opened.id.other, |client, mut files, key| {
                 // Else the client was removed, and came back with an import.
                 if files[&key].reserved {
                     let before = self.opened.before;
-                    self.state.undo(&mut client.held, files, key, before);
+                    self.state.undo(&mut client.held, &mut files, key, before);
                 }
             });
     }

@@ -2,16 +2,18 @@
 //! (`docs/shared-object-design.md`, "Object layout"):
 //!
 //! ```text
-//! <root>/vol/<vol-id>/manifest/<gen:020>             write-once; the commit point
-//! <root>/vol/<vol-id>/seg/<epoch:08x>/<segno:016x>   write-once; segment of 4 KiB blocks
-//! <root>/vol/<vol-id>/page/<epoch:08x>/<gen:016x>-<n:08x>
+//! <root>/vol/<uuid>/manifest/<gen:020>               write-once; the commit point
+//! <root>/vol/<uuid>/seg/<epoch:08x>/<segno:016x>     write-once; segment of 4 KiB blocks
+//! <root>/vol/<uuid>/page/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; page of the segment table
-//! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
+//! <root>/vol/<uuid>/pack/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; several segments of one commit
-//! <root>/vol/<vol-id>/cpack/<epoch:08x>/<gen:016x>-<n:08x>
+//! <root>/vol/<uuid>/cpack/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; segments moved by the compaction
-//! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
-//! <root>/vol/<vol-id>/state/<gen:020>                NFS state for a planned move
+//! <root>/vol/<uuid>/pins/<node-id>                   reader pin
+//! <root>/vol/<uuid>/state/<gen:020>                  NFS state for a planned move
+//! <root>/vol/<uuid>/forks/                           reserved for the list of forks
+//! <root>/names/<name>                                the uuid of a volume outside a cluster
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
 //! <root>/cluster/session/<node-id>/<session:016x>    lease of a process
@@ -22,6 +24,10 @@
 //!
 //! Numbers are zero-padded so lexicographic order (the order S3 lists
 //! in) equals numeric order.
+//!
+//! A volume is named by its uuid, 32 lowercase hex digits, and no key of it
+//! holds a name. So a filehandle, which has the uuid, leads to its volume, and
+//! the load spreads over the keys of the bucket from the first digit on.
 //!
 //! Every kind of data object has its own directory per epoch and sorts by
 //! what a commit moves forward: segments by number, the others by `gen`,
@@ -36,11 +42,98 @@
 //! `n` counts up while a volume is open, and every open has its own epoch: no
 //! name is used twice, and a late delete cannot hit a newer object.
 
+use std::fmt;
 use std::io;
 
 use crate::segtable::{Location, Object, ObjectName};
 
-/// Check an identifier used as one key component (volume id, node id):
+/// Which volume: its uuid. In keys and texts it is 32 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolumeId(pub [u8; 16]);
+
+impl VolumeId {
+    /// The ID of a new volume.
+    pub fn random() -> io::Result<Self> {
+        use std::io::Read;
+        let mut from = std::fs::File::open("/dev/urandom")?;
+        loop {
+            let mut uuid = [0u8; 16];
+            from.read_exact(&mut uuid)?;
+            if uuid != [0; 16] {
+                return Ok(Self(uuid));
+            }
+        }
+    }
+
+    /// Exactly as it is printed, so that a volume has one directory.
+    pub fn parse(s: &str) -> io::Result<Self> {
+        let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let number = match s.len() == 32 && s.bytes().all(digit) {
+            true => u128::from_str_radix(s, 16).unwrap_or(0),
+            false => 0,
+        };
+        if number == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{s:?} is not the uuid of a volume (32 hex digits). An earlier version of \
+                     ChurnFS used names here; its volumes have to be made anew"
+                ),
+            ));
+        }
+        Ok(Self(number.to_be_bytes()))
+    }
+}
+
+impl fmt::Display for VolumeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", u128::from_be_bytes(self.0))
+    }
+}
+
+impl fmt::Debug for VolumeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// For tests: the ID that stands for a short label. They sort alike.
+#[doc(hidden)]
+pub fn test_id(label: &str) -> VolumeId {
+    assert!(!label.is_empty() && label.len() <= 16, "{label:?}");
+    let mut uuid = [0; 16];
+    uuid[..label.len()].copy_from_slice(label.as_bytes());
+    VolumeId(uuid)
+}
+
+/// Does a name look like the uuid of a volume, also in capitals or with
+/// hyphens? Then it is none: whoever reads it must know which of the two it is.
+pub fn looks_like_id(s: &str) -> bool {
+    let digits = s.bytes().filter(|b| *b != b'-');
+    digits.clone().count() == 32 && digits.clone().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Check the name of a volume or a junction.
+pub fn validate_name(name: &str) -> io::Result<()> {
+    validate_id("name", name)?;
+    if looks_like_id(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid name {name:?}: it looks like the uuid of a volume"),
+        ));
+    }
+    Ok(())
+}
+
+/// The object that holds the uuid of a volume with this name, outside a
+/// cluster ([`crate::names`]).
+pub fn name_key(root: &str, name: &str) -> io::Result<String> {
+    validate_root(root)?;
+    validate_name(name)?;
+    Ok(join(root, &format!("names/{name}")))
+}
+
+/// Check an identifier used as one key component (name, node id):
 /// 1–64 bytes of `[A-Za-z0-9._-]`, not `.` or `..`.
 pub fn validate_id(kind: &str, id: &str) -> io::Result<()> {
     let ok = !id.is_empty()
@@ -116,25 +209,25 @@ fn parse_hex(s: &str, len: usize) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeKeys {
     base: String,
+    id: VolumeId,
 }
 
 impl VolumeKeys {
-    pub fn new(root: &str, vol_id: &str) -> io::Result<Self> {
+    pub fn new(root: &str, id: VolumeId) -> io::Result<Self> {
         validate_root(root)?;
-        validate_id("volume id", vol_id)?;
         Ok(Self {
-            base: join(root, &format!("vol/{vol_id}")),
+            base: join(root, &format!("vol/{id}")),
+            id,
         })
     }
 
-    /// `<root>/vol/<vol-id>`.
+    /// `<root>/vol/<uuid>`.
     pub fn base(&self) -> &str {
         &self.base
     }
 
-    /// The id of the volume, which is the last component of the base.
-    pub fn volume(&self) -> &str {
-        self.base.rsplit('/').next().unwrap_or(&self.base)
+    pub fn id(&self) -> VolumeId {
+        self.id
     }
 
     /// Directory of the manifest log.
@@ -355,27 +448,83 @@ mod tests {
 
     #[test]
     fn volume_layout() {
-        let k = VolumeKeys::new("churnfs/prod", "vol-1").unwrap();
+        const ID: &str = "0123456789abcdef00000000000000ff";
+        let id = VolumeId::parse(ID).unwrap();
+        let k = VolumeKeys::new("churnfs/prod", id).unwrap();
+        assert_eq!((k.id(), k.base()), (id, &*format!("churnfs/prod/vol/{ID}")));
         assert_eq!(
             k.manifest(7),
-            "churnfs/prod/vol/vol-1/manifest/00000000000000000007"
+            format!("churnfs/prod/vol/{ID}/manifest/00000000000000000007")
         );
-        assert_eq!(k.manifest_dir(), "churnfs/prod/vol/vol-1/manifest");
+        assert_eq!(k.manifest_dir(), format!("{}/manifest", k.base()));
         assert_eq!(
             k.segment(0x2a, 0x1234),
-            "churnfs/prod/vol/vol-1/seg/0000002a/0000000000001234"
+            format!("churnfs/prod/vol/{ID}/seg/0000002a/0000000000001234")
         );
         assert_eq!(
             k.pin("node-a").unwrap(),
-            "churnfs/prod/vol/vol-1/pins/node-a"
+            format!("churnfs/prod/vol/{ID}/pins/node-a")
         );
-        let bare = VolumeKeys::new("", "v").unwrap();
-        assert_eq!(bare.manifest(0), "vol/v/manifest/00000000000000000000");
+        let bare = VolumeKeys::new("", id).unwrap();
+        let first = format!("vol/{ID}/manifest/00000000000000000000");
+        assert_eq!(bare.manifest(0), first);
+    }
+
+    /// One volume has one form, and a name is never taken for one.
+    #[test]
+    fn a_volume_is_its_uuid() {
+        let id = VolumeId([
+            0, 1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0, 0, 0, 0, 0xff,
+        ]);
+        let text = "000123456789abcdef000000000000ff";
+        assert_eq!(
+            (id.to_string(), format!("{id:?}")),
+            (text.into(), text.into())
+        );
+        assert_eq!(VolumeId::parse(text).unwrap(), id);
+        assert_ne!(VolumeId::random().unwrap(), VolumeId::random().unwrap());
+        let hyphens = "00012345-6789-abcd-ef00-0000000000ff";
+        for bad in [
+            "vol1",
+            "",
+            &text[1..],
+            &format!("{text}0"),
+            &text.to_uppercase(),
+            hyphens,
+            &"0".repeat(32),
+            &format!("+{}", &text[1..]),
+        ] {
+            let e = VolumeId::parse(bad).unwrap_err().to_string();
+            assert!(e.contains("earlier version of ChurnFS used names"), "{e}");
+        }
+        for like in [text, &text.to_uppercase(), hyphens, &"0".repeat(32)] {
+            assert!(
+                looks_like_id(like) && validate_name(like).is_err(),
+                "{like}"
+            );
+            assert!(name_key("r", like).is_err());
+        }
+        for name in [
+            "vol1",
+            "a",
+            "-",
+            &text[1..],
+            &format!("{text}0"),
+            "z".repeat(32).as_str(),
+        ] {
+            assert!(
+                !looks_like_id(name) && validate_name(name).is_ok(),
+                "{name}"
+            );
+        }
+        assert_eq!(name_key("r/s", "vol1").unwrap(), "r/s/names/vol1");
+        assert_eq!(name_key("", "vol1").unwrap(), "names/vol1");
+        assert!(test_id("va") < test_id("vb") && test_id("v1") < test_id("v10"));
     }
 
     #[test]
     fn segments_have_a_directory_per_epoch() {
-        let k = VolumeKeys::new("r", "v").unwrap();
+        let k = VolumeKeys::new("r", test_id("v")).unwrap();
         let key = k.segment(2, 7);
         assert_eq!(k.location(7, &Location::Own { epoch: 2 }), key);
         assert_eq!(k.object(&Object::Segment { segno: 7, epoch: 2 }), key);
@@ -391,7 +540,7 @@ mod tests {
     /// Each kind of pack has its directory, and a name counts only in its own.
     #[test]
     fn packs_are_named_like_pages() {
-        let k = VolumeKeys::new("r", "v").unwrap();
+        let k = VolumeKeys::new("r", test_id("v")).unwrap();
         let name = |epoch, gen, n| ObjectName { epoch, gen, n };
         for (one, dir) in [
             (name(2, 0x1f, 3), "pack"),
@@ -424,7 +573,7 @@ mod tests {
                 format!("{key}0"),
                 format!("{key}-00000001"),
                 format!("{key}/0"),
-                key.replace("vol/v/", "vol/w/"),
+                key.replace("vol/76", "vol/77"),
                 key[..key.len() - 9].to_string(),
             ] {
                 assert_eq!(k.parse_pack(&bad), None, "{bad}");
@@ -440,11 +589,12 @@ mod tests {
 
     #[test]
     fn pages_sort_by_generation() {
-        let k = VolumeKeys::new("r", "v").unwrap();
+        let k = VolumeKeys::new("r", test_id("v")).unwrap();
         let name = |epoch, gen, n| ObjectName { epoch, gen, n };
         let one = name(2, 0x1f, 3);
         let key = k.page(&one);
-        assert_eq!(key, "r/vol/v/page/00000002/000000000000001f-00000003");
+        let tail = "page/00000002/000000000000001f-00000003";
+        assert_eq!(key, format!("{}/{tail}", k.base()));
         assert_eq!(k.object(&Object::Page(one)), key);
         assert_eq!(k.parse_page(&key), Some(one));
         let end = name(u32::MAX, u64::MAX, u32::MAX);
@@ -496,17 +646,17 @@ mod tests {
         names.sort();
         let gens: Vec<u64> = names.iter().map(|n| parse_gen_name(n).unwrap()).collect();
         assert_eq!(gens, vec![0, 9, 10, 100, u64::MAX]);
-        let k = VolumeKeys::new("", "v").unwrap();
+        let k = VolumeKeys::new("", test_id("v")).unwrap();
         assert!(k.segment(1, 0xf) < k.segment(1, 0x10));
     }
 
     #[test]
     fn rejects_bad_ids_and_roots() {
         for bad in ["", ".", "..", "a/b", "a b", &"x".repeat(65)] {
-            assert!(VolumeKeys::new("", bad).is_err(), "{bad:?}");
+            assert!(validate_name(bad).is_err(), "{bad:?}");
         }
         for bad in ["/a", "a/", "a//b", "a/../b"] {
-            assert!(VolumeKeys::new(bad, "v").is_err(), "{bad:?}");
+            assert!(VolumeKeys::new(bad, test_id("v")).is_err(), "{bad:?}");
         }
         assert!(parse_gen_name("123").is_none());
         assert!(parse_gen_name("0000000000000000000x").is_none());

@@ -40,7 +40,8 @@ impl Options {
     /// `valued` are the flags that take a value, `switches` those that do not.
     /// Only the values of `repeated` are a list. Of `last_wins` the last value
     /// counts, so that an image can have a default. Another flag that is given
-    /// twice is an error, since one of its values would be ignored.
+    /// twice is an error, since one of its values would be ignored. A switch that
+    /// is in `repeated` too may have a value, but only behind a `=`.
     pub fn parse(
         args: &[String],
         valued: &[&str],
@@ -63,6 +64,14 @@ impl Options {
                     Some(v) => o.given.push((a.clone(), Some(v.clone()))),
                     None => o.errors.push(format!("{a}: needs a value")),
                 }
+            } else if let Some((name, v)) = a
+                .split_once('=')
+                .filter(|(name, _)| switches.contains(name) && repeated.contains(name))
+            {
+                match v.is_empty() {
+                    true => o.errors.push(format!("{name}=: needs a value")),
+                    false => o.given.push((name.into(), Some(v.into()))),
+                }
             } else {
                 o.rest.push(a.clone());
             }
@@ -77,6 +86,11 @@ impl Options {
 
     pub fn has(&self, flag: &str) -> bool {
         self.names().any(|name| name == flag)
+    }
+
+    /// Was it given without a value?
+    pub fn is_bare(&self, flag: &str) -> bool {
+        (self.given.iter()).any(|(name, value)| name == flag && value.is_none())
     }
 
     /// The values of a flag that may be repeated, in order.
@@ -156,7 +170,8 @@ mod tests {
     fn parse(line: &str) -> Options {
         let args: Vec<String> = line.split_whitespace().map(String::from).collect();
         let valued = ["--n", "--at", "--rule", "--dir"];
-        Options::parse(&args, &valued, &["--on"], &["--rule"], &["--dir"])
+        let (switches, repeated) = (["--on", "--lose"], ["--rule", "--lose"]);
+        Options::parse(&args, &valued, &switches, &repeated, &["--dir"])
     }
 
     #[test]
@@ -179,6 +194,18 @@ mod tests {
         assert_eq!(o.names().filter(|n| *n == "--dir").count(), 1);
         // The last one is not taken for one that was not given.
         assert_eq!(parse("--dir /a --dir").errors, ["--dir: needs a value"]);
+    }
+
+    #[test]
+    fn a_switch_may_have_values() {
+        let o = parse("--lose=a img --lose=b=c");
+        assert_eq!(o.values("--lose").collect::<Vec<_>>(), ["a", "b=c"]);
+        assert!(!o.is_bare("--lose") && o.rest == ["img"]);
+        let o = parse("--lose img --lose=a");
+        assert!(o.is_bare("--lose") && o.has("--lose") && o.rest == ["img"]);
+        assert_eq!(parse("--lose= img").errors, ["--lose=: needs a value"]);
+        // Of no other one.
+        assert_eq!(parse("--on=1 --n=1").rest, ["--on=1", "--n=1"]);
     }
 
     #[test]

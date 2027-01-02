@@ -23,12 +23,17 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::health::unavailable;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use churnfs_nfs::local_log::{Durability, Limits, LocalReplies};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
+use churnfs_object::local_log::sim::SimDisk;
+use churnfs_object::local_log::{LogDir, LogOptions};
 use churnfs_object::namespace::{ControlLog, MembersTable, NamespaceLog};
 use churnfs_object::{
-    create_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched, GcPolicy,
-    LivenessPolicy, Manifest, ManifestLog, MemObjectStore, ObjectMeta, ReplaceError, VolumeKeys,
+    create_volume, open_volume_read_only, AcceptLoss, Bucket, CreateError, ETag, Fetched, GcPolicy,
+    LivenessPolicy, Manifest, ManifestLog, MemObjectStore, ObjectMeta, ReplaceError, VolumeId,
+    VolumeKeys,
 };
 
 use crate::common::{self, establish_client, NfsClient, Ops, Reply};
@@ -88,12 +93,20 @@ impl Node {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_listener_until(listener, &shared, &stop);
         };
-        Node::launch(cfg, setup, serve).0
+        Node::launch(cfg, None, AcceptLoss::default(), setup, serve).0
     }
 
-    /// Also returns the thread that runs `serve`.
+    /// The operator gives up changes that are only in a log that is gone.
+    pub fn accepting(cfg: ClusterConfig, accept: AcceptLoss) -> Node {
+        Node::launch(cfg, None, accept, |_| {}, |_, _, _| {}).0
+    }
+
+    /// Also returns the thread that runs `serve`. With `log` the changes of each
+    /// volume go there, but no client gets an answer from it.
     fn launch(
         cfg: ClusterConfig,
+        log: Option<&SimDisk>,
+        accept: AcceptLoss,
         setup: impl FnOnce(&mut Shared),
         serve: impl FnOnce(TcpListener, Shared, Arc<AtomicBool>) + Send + 'static,
     ) -> (Node, JoinHandle<()>) {
@@ -103,7 +116,25 @@ impl Node {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
         let report = move |e| ev.lock().unwrap().push((Instant::now(), e));
-        let agent = ClusterAgent::new(cfg, &mut shared, report).expect("start node");
+        let agent = match log {
+            None => ClusterAgent::accepting(cfg, accept, &mut shared, report),
+            Some(disk) => {
+                let options = LogOptions {
+                    size: 64 << 20,
+                    may_vanish: false,
+                };
+                let dir = LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
+                let local = LocalReplies::new(Durability::Local, Limits::default());
+                shared.set_local_replies(Arc::clone(&local));
+                let notify = Arc::clone(&local);
+                let agent = ClusterAgent::with_log(cfg, dir, notify, accept, &mut shared, report);
+                if let Ok(agent) = &agent {
+                    local.use_log(Arc::clone(agent.lease().log()), "a disk in memory");
+                }
+                agent
+            }
+        };
+        let agent = agent.expect("start node");
         let listener = common::bind_free();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -158,7 +189,9 @@ impl Node {
     pub fn acquired(&self, vol: &str) -> Option<(Instant, String)> {
         let events = self.events.lock().unwrap();
         events.iter().rev().find_map(|(at, e)| match e {
-            AgentEvent::Acquired { volume, why, .. } if volume == vol => Some((*at, why.clone())),
+            AgentEvent::Acquired { volume, why, .. } if *volume == test_id(vol) => {
+                Some((*at, why.clone()))
+            }
             _ => None,
         })
     }
@@ -188,12 +221,13 @@ pub fn setup() -> (Arc<dyn Bucket>, [u8; 16], [u8; 16]) {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let mut uuids = Vec::new();
     for v in ["va", "vb"] {
-        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, v, "mkfs", 4096).unwrap();
+        let (fs, _sink) =
+            create_volume(Arc::clone(&bucket), ROOT, test_id(v), "mkfs", 4096).unwrap();
         uuids.push(fs.uuid());
     }
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
-    ns.add(&bucket, ROOT, "b", "vb").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
+    ns.add(&bucket, ROOT, "b", test_id("vb")).unwrap();
     (bucket, uuids[0], uuids[1])
 }
 
@@ -273,7 +307,7 @@ fn under(key: &str, dir: &str) -> bool {
 /// A manifest that was stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored {
-    pub vol: String,
+    pub vol: VolumeId,
     pub generation: u64,
     pub epoch: u64,
     pub owner: String,
@@ -417,7 +451,7 @@ impl Line {
             let done = put(&self.store, data)?;
             if let Some(m) = manifest.and_then(|raw| Manifest::decode(&raw).ok()) {
                 stored.push(Stored {
-                    vol: m.volume_id,
+                    vol: m.volume(),
                     generation: m.generation,
                     epoch: m.epoch,
                     owner: m.owner,
@@ -573,6 +607,8 @@ pub struct RigOptions {
     pub gc: GcPolicy,
     /// 1 until item 4.13.
     pub volumes_per_node: usize,
+    /// Each node has a log of its own.
+    pub logs: bool,
 }
 
 impl Default for RigOptions {
@@ -589,6 +625,7 @@ impl Default for RigOptions {
             },
             gc: GcPolicy::eager(),
             volumes_per_node: 1,
+            logs: false,
         }
     }
 }
@@ -625,6 +662,8 @@ pub struct Rig {
     /// Earlier processes of nodes that were started again.
     former: Vec<Member>,
     opts: RigOptions,
+    /// By node: the disk with its log.
+    pub disks: BTreeMap<String, SimDisk>,
     directory: Directory,
     stored: Arc<Mutex<Vec<Stored>>>,
 }
@@ -642,6 +681,7 @@ impl Rig {
             nodes: BTreeMap::new(),
             former: Vec::new(),
             opts,
+            disks: BTreeMap::new(),
             directory: Arc::default(),
             stored: Arc::default(),
         };
@@ -670,11 +710,12 @@ impl Rig {
         let junction = char::from(b'a' + self.vols.len() as u8).to_string();
         let id = format!("v{junction}");
         let bucket = Arc::clone(&self.store) as Arc<dyn Bucket>;
-        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, &id, "mkfs", 1 << 16).unwrap();
+        let (fs, _sink) =
+            create_volume(Arc::clone(&bucket), ROOT, test_id(&id), "mkfs", 1 << 16).unwrap();
         let uuid = fs.uuid();
         drop(fs);
         let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-        ns.add(&bucket, ROOT, &junction, &id).unwrap();
+        ns.add(&bucket, ROOT, &junction, test_id(&id)).unwrap();
         self.vols.push(Vol { id, junction, uuid });
         self.vols.len() - 1
     }
@@ -727,14 +768,14 @@ impl Rig {
     }
 
     fn manifest(&self, vol: &str) -> Manifest {
-        let keys = VolumeKeys::new(ROOT, vol).unwrap();
+        let keys = VolumeKeys::new(ROOT, test_id(vol)).unwrap();
         let log = ManifestLog::in_bucket(Arc::clone(&self.store) as _, &keys);
         log.head(0).unwrap().expect("a manifest")
     }
 
     /// The directory of the manifests of `vol`.
     pub fn manifests(&self, vol: &str) -> String {
-        VolumeKeys::new(ROOT, vol).unwrap().manifest_dir()
+        VolumeKeys::new(ROOT, test_id(vol)).unwrap().manifest_dir()
     }
 
     /// The objects in `dir`, from the store.
@@ -747,7 +788,11 @@ impl Rig {
     /// Every manifest of `vol` that a node has stored, in order.
     pub fn stored(&self, vol: &str) -> Vec<Stored> {
         let stored = self.stored.lock().unwrap();
-        stored.iter().filter(|s| s.vol == vol).cloned().collect()
+        stored
+            .iter()
+            .filter(|s| s.vol == test_id(vol))
+            .cloned()
+            .collect()
     }
 
     /// The nodes that answer for `vol` now, earlier processes included.
@@ -760,8 +805,13 @@ impl Rig {
 
     /// Is the node that serves `vol` in its grace period for it?
     pub fn in_grace(&self, vol: &str) -> bool {
-        // For the whole process until item 4.10.
-        self.node(&self.owner(vol)).shared.state.in_grace()
+        let uuid = self
+            .vols
+            .iter()
+            .find(|v| v.id == vol)
+            .expect("a volume")
+            .uuid;
+        self.node(&self.owner(vol)).shared.state.in_grace(&uuid)
     }
 
     /// The controller by the newest decision in the store.
@@ -811,6 +861,14 @@ impl Rig {
             assert!(m.hurt, "{name} runs");
             self.former.push(m);
         }
+        if self.opts.logs {
+            // What is left of the process before does not get at this one.
+            let disk = SimDisk::new(1);
+            if let Some(before) = self.disks.get(name) {
+                disk.put_back(&before.copy());
+            }
+            self.disks.insert(name.to_string(), disk);
+        }
         let line = Arc::new(Line {
             node: name.to_string(),
             store: Arc::clone(&self.store),
@@ -836,7 +894,13 @@ impl Rig {
         let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
             let _ = churnfs_nfs::server::serve_concurrent_until(listener, shared, stop);
         };
-        let (node, server) = Node::launch(cfg, setup, serve);
+        let (node, server) = Node::launch(
+            cfg,
+            self.disks.get(name),
+            AcceptLoss::default(),
+            setup,
+            serve,
+        );
         let rounds = node.agent.spawn();
         let mut directory = self.directory.lock().unwrap();
         directory.insert(name.to_string(), node.addr);
@@ -1124,7 +1188,8 @@ impl Ledger {
         let vols: Vec<String> = vols.iter().map(|v| v.id.clone()).collect();
         drop(rig);
         for (vol, id) in vols.iter().enumerate() {
-            let (fs, _) = open_volume_read_only(Arc::clone(&store) as _, ROOT, id, None).unwrap();
+            let (fs, _) =
+                open_volume_read_only(Arc::clone(&store) as _, ROOT, test_id(id), None).unwrap();
             fs.check()
                 .unwrap_or_else(|e| panic!("{id} is damaged: {e}"));
             for l in ledgers {

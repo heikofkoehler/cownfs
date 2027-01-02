@@ -35,7 +35,7 @@ use crate::nfs4::{
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
 use crate::slot::{FileKey, Slots, VolumeSlot};
-use crate::state::StateManager;
+use crate::state::{Ended, InUse, StateManager};
 use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
@@ -50,6 +50,7 @@ mod ops_read;
 mod ops_write;
 mod outbox;
 mod readdir;
+mod snapshots;
 mod waiting;
 
 pub use admin::{serve_metrics, serve_metrics_until};
@@ -242,6 +243,14 @@ pub struct Shared {
     /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
     /// reassigns a volume. None: the endpoint answers 404.
     pub admin_move: Option<MoveFn>,
+    /// The session of this node, for the admin port. None: it serves an image, or
+    /// only reads.
+    pub lease: Option<std::sync::Weak<churnfs_object::NodeLease>>,
+    /// Cluster mode: the admin port of the node that clients reach at this
+    /// address. None: no call is passed on to another node.
+    pub admin_at: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    /// Calls for snapshots that are running.
+    snapshot_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Called when the server begins to stop. Cluster mode: the node takes
     /// no volume any more.
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -363,6 +372,9 @@ impl Shared {
             admin_handoff: None,
             cluster: None,
             admin_move: None,
+            lease: None,
+            admin_at: None,
+            snapshot_calls: Arc::default(),
             on_stop: None,
             admin_token: None,
             exports: Arc::default(),
@@ -429,19 +441,45 @@ impl Shared {
         }
     }
 
-    /// Leave the grace period immediately (tests).
+    /// End the grace period of every volume served now (tests).
     pub fn exit_grace_period(&self) {
-        self.state.exit_grace_period();
+        for slot in self.slots.all() {
+            self.state.end_grace(&slot.uuid());
+        }
     }
 
-    /// Enter a grace period of custom length (tests).
+    /// Begin a grace period of this length for every volume served now.
     pub fn enter_grace_period_for(&self, d: std::time::Duration) {
-        self.state.enter_grace_period_for(d);
+        for slot in self.slots.all() {
+            self.state.begin_grace(&slot.uuid(), d, false, None);
+        }
     }
 
-    /// Enter the default (lease-length) grace period.
+    /// The same with the length of a lease.
     pub fn enter_grace_period(&self) {
-        self.state.enter_grace_period();
+        self.enter_grace_period_for(self.state.lease());
+    }
+
+    /// Begin the grace period of an object volume, before it is served.
+    /// `refuse_locks`: its takeover may have lost changes and no grace period is
+    /// complete since. Then locks are not given back, and the end of this one is
+    /// recorded in the volume.
+    pub fn begin_grace_of(
+        &self,
+        sink: &Arc<ObjectVolume>,
+        length: std::time::Duration,
+        refuse_locks: bool,
+    ) {
+        let weak = Arc::downgrade(sink);
+        let ended: Option<Ended> = refuse_locks.then(|| {
+            Box::new(move || {
+                if let Some(sink) = weak.upgrade() {
+                    sink.end_loss();
+                }
+            }) as Ended
+        });
+        let volume = sink.vol_id().0;
+        self.state.begin_grace(&volume, length, refuse_locks, ended);
     }
 
     /// Set the txg sync interval (milliseconds): the longest wait of a
@@ -562,6 +600,64 @@ impl Shared {
     }
 }
 
+/// Run `f`, which only reads, without making others wait for the object store:
+/// what is not in memory is fetched without the lock, and then `f` runs again
+/// from the start, `looks` times at most. `lost` makes the error if that fails.
+fn look_in<T, E>(
+    slot: &VolumeSlot,
+    metrics: &crate::metrics::Metrics,
+    looks: usize,
+    lost: impl Fn(FsError) -> E,
+    f: impl Fn(&Fs) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut wanted = Wanted::default();
+    for _ in 0..looks {
+        let fs = slot.fs.read().unwrap();
+        let found = wanted.without_store(|| f(&fs));
+        drop(fs);
+        if wanted.is_empty() {
+            return found;
+        }
+        metrics.read_again();
+        let fetched = wanted.fetch();
+        fetched.map_err(|e| lost(FsError::Store(StoreError::Io(e))))?;
+    }
+    metrics.read_under_lock();
+    f(&slot.fs.read().unwrap())
+}
+
+/// The same for `f` that makes one change. See [`Session::change`].
+fn change_in<T, E>(
+    slot: &VolumeSlot,
+    metrics: &crate::metrics::Metrics,
+    tries: usize,
+    lost: impl Fn(FsError) -> E,
+    mut f: impl FnMut(&mut Fs) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut wanted = Wanted::default();
+    let mut large = None;
+    for _ in 0..tries {
+        let done = slot.fs.write().unwrap().try_change(&mut wanted, &mut f);
+        if let Some(result) = done {
+            if wanted.late() > 0 {
+                metrics.change_under_lock();
+            }
+            return result;
+        }
+        if wanted.is_large() && large.is_none() {
+            large = Some(slot.large_change());
+        }
+        if wanted.is_full() {
+            break;
+        }
+        metrics.change_again();
+        let fetched = wanted.fetch();
+        fetched.map_err(|e| lost(FsError::Store(StoreError::Io(e))))?;
+    }
+    metrics.change_under_lock();
+    wanted.at_hand(|| f(&mut slot.fs.write().unwrap()))
+}
+
 /// Per-connection COMPOUND execution state.
 struct Session {
     shared: Shared,
@@ -614,6 +710,12 @@ struct Session {
     kept_out: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
+    /// The client that last registered on this connection, or named itself or
+    /// its state.
+    client: Option<u64>,
+    /// The clients that this compound has named. Their leases do not end before
+    /// its reply may be sent.
+    in_use: Vec<InUse>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
     /// Bytes that READ, READDIR and READLINK may still put into the reply to
@@ -683,6 +785,8 @@ impl Session {
             unsettled: None,
             kept_out: false,
             used: Vec::new(),
+            client: None,
+            in_use: Vec::new(),
             claim: None,
             room: Cell::new(usize::MAX),
         }
@@ -802,20 +906,7 @@ impl Session {
         slot: &VolumeSlot,
         f: impl Fn(&Fs) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        let mut wanted = Wanted::default();
-        for _ in 0..looks {
-            let fs = slot.fs.read().unwrap();
-            let found = wanted.without_store(|| f(&fs));
-            drop(fs);
-            if wanted.is_empty() {
-                return found;
-            }
-            self.shared.metrics.read_again();
-            let fetched = wanted.fetch();
-            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
-        }
-        self.shared.metrics.read_under_lock();
-        f(&slot.fs.read().unwrap())
+        look_in(slot, &self.shared.metrics, looks, fs_to_nfs, f)
     }
 
     /// Run `f`, which makes one change, without making others wait for the
@@ -833,30 +924,9 @@ impl Session {
     fn change_times<T>(
         &self,
         tries: usize,
-        mut f: impl FnMut(&mut Fs) -> Result<T, u32>,
+        f: impl FnMut(&mut Fs) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        let mut wanted = Wanted::default();
-        let mut large = None;
-        for _ in 0..tries {
-            let done = self.fs_mut().try_change(&mut wanted, &mut f);
-            if let Some(result) = done {
-                if wanted.late() > 0 {
-                    self.shared.metrics.change_under_lock();
-                }
-                return result;
-            }
-            if wanted.is_large() && large.is_none() {
-                large = Some(self.slot().large_change());
-            }
-            if wanted.is_full() {
-                break;
-            }
-            self.shared.metrics.change_again();
-            let fetched = wanted.fetch();
-            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
-        }
-        self.shared.metrics.change_under_lock();
-        wanted.at_hand(|| f(&mut self.fs_mut()))
+        change_in(self.slot(), &self.shared.metrics, tries, fs_to_nfs, f)
     }
 
     fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {
@@ -870,7 +940,7 @@ impl Session {
 
     /// Validate a filename: must be valid UTF-8 (pynfs expects NFS4ERR_INVAL
     /// for invalid UTF-8 in LOOKUP, OPEN, REMOVE, RENAME, LINK, SECINFO).
-    /// The engine's DirKey already rejects empty/overslong/slashed names.
+    /// The engine refuses empty, overlong and slashed names too.
     fn check_name(name: &[u8], opnum: u32) -> Result<(), OpResult> {
         if std::str::from_utf8(name).is_err() {
             return Err(OpResult::err(opnum, NFS4ERR_INVAL));

@@ -46,6 +46,51 @@ fn help_and_unknown_arguments() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Wrong names and options end the program before the store is asked: nobody
+/// listens there.
+#[test]
+fn what_a_new_volume_is_called() {
+    let dir = dir("names");
+    let id = "0123456789abcdef0123456789abcdef";
+    let uri = format!("s3://b/ns/{id}");
+    let hyphens = "s3://b/ns/01234567-89ab-cdef-0123-456789abcdef";
+    let cases = [
+        (
+            &["--junction", "vol1", "s3://b/ns/v1"][..],
+            "churnfs-mkfs --cluster s3://b/ns/NAME",
+        ),
+        (&["s3://b/ns/v1", "--junction=vol1"], "--junction is gone"),
+        (&[&uri], "a new volume gets its uuid by itself: give a name"),
+        (
+            &["--cluster", &uri],
+            "a new volume gets its uuid by itself: give a name",
+        ),
+        (&[hyphens], "32 lowercase hex digits without hyphens"),
+        (
+            &["--split-from", "a/b", "--path", "/", "s3://b/ns/v1"],
+            "a/b",
+        ),
+        (&["--cluster", "s3://b"], "s3://"),
+        (&["--cluster", "a.img"], "--cluster needs an s3:// volume"),
+    ];
+    for (args, want) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_churnfs-mkfs"))
+            .args(args)
+            .current_dir(&dir)
+            .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains(want), "{args:?}: {err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+    assert_eq!(files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Run it where no file can grow beyond a few KiB, so that formatting fails.
 fn run_without_room(dir: &PathBuf) -> Output {
     // The signal would end the program before it sees the error.

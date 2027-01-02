@@ -4,7 +4,8 @@
 //! can only come from the log.
 //!
 //! No test here starts a node again on its log, but the one that repeats the log
-//! itself: the server does that from item 3.36b on.
+//! itself. p99_log_replay.rs does that, and with the program and a real directory
+//! p70_object_volume_server.rs.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -25,14 +26,15 @@ use churnfs_nfs::nfs4::{
 };
 use churnfs_nfs::server::{serve_concurrent_until, serve_metrics_until, Shared, PARKED};
 use churnfs_nfs::slot::VolumeSlot;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
 use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{Found, LastBeat, LogDir, LogOptions};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, FaultBucket, GcPolicy,
-    Manifest, MemObjectStore, NodeLog, ObjectVolume,
+    Manifest, MemObjectStore, NodeLog, ObjectVolume, VolumeId,
 };
-use common::{establish_client, NfsClient, Ops, TestServer};
+use common::{establish_client, NfsClient, Ops, Reply, TestServer};
 use log_disk::LogDisk;
 
 /// Nothing here takes this long unless it hangs.
@@ -125,7 +127,7 @@ fn take_over(store: &Arc<MemObjectStore>, node: &str) -> (Fs, Arc<ObjectVolume>,
         margin: MS * 400,
     };
     let lease = NodeLease::start(bucket.clone(), "r", node, policy).unwrap();
-    let (fs, sink, _) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
+    let (fs, sink, _) = acquire_volume(&bucket, "r", test_id("v"), &lease, |_| {}).unwrap();
     (fs, sink, lease)
 }
 
@@ -144,9 +146,14 @@ fn shared(fs: Fs, sink: &Arc<ObjectVolume>, local: &Arc<LocalReplies>, interval:
 
 impl Rig {
     fn new(local: &Arc<LocalReplies>, interval: u64) -> Rig {
+        Rig::named("v", local, interval)
+    }
+
+    /// Volumes of one log need names of their own.
+    fn named(name: &str, local: &Arc<LocalReplies>, interval: u64) -> Rig {
         let store = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id(name), "n1", 1 << 18).unwrap();
         no_housekeeping(&sink);
         let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
@@ -248,7 +255,7 @@ impl Rig {
 
     /// As everybody else sees the volume.
     fn stored(&self) -> (Fs, Manifest) {
-        open_volume_read_only(self.store.clone(), "r", "v", None).unwrap()
+        open_volume_read_only(self.store.clone(), "r", VolumeId(self.srv.uuid), None).unwrap()
     }
 
     fn newest(&self) -> Manifest {
@@ -261,14 +268,17 @@ impl Rig {
     }
 }
 
-/// The answer of an admin port that serves one request.
 fn admin(r: &Rig, path: &str) -> String {
+    admin_call(&r.srv.shared, &format!("GET {path}"))
+}
+
+/// The answer of an admin port that serves one request.
+fn admin_call(shared: &Shared, request: &str) -> String {
     use std::io::{Read, Write};
     let addr = format!("127.0.0.1:{}", common::free_port());
     let stop = AtomicBool::new(false);
-    let shared = Shared::clone(&r.srv.shared);
     std::thread::scope(|scope| {
-        scope.spawn(|| serve_metrics_until(&addr, &shared, &stop));
+        scope.spawn(|| serve_metrics_until(&addr, shared, &stop));
         let begin = Instant::now();
         let mut s = loop {
             match std::net::TcpStream::connect(&addr) {
@@ -277,7 +287,7 @@ fn admin(r: &Rig, path: &str) -> String {
             }
             std::thread::sleep(MS);
         };
-        write!(s, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        write!(s, "{request} HTTP/1.1\r\n\r\n").unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
         stop.store(true, SeqCst);
@@ -411,8 +421,9 @@ fn the_numbers_of_the_log() {
             .parse()
             .unwrap()
     };
-    let age = "churnfs_volume_unsaved_seconds{volume=\"v\"}";
-    let bytes = "churnfs_volume_unsaved_bytes{volume=\"v\"}";
+    let id = test_id("v");
+    let age = &*format!("churnfs_volume_unsaved_seconds{{volume=\"{id}\"}}");
+    let bytes = &*format!("churnfs_volume_unsaved_bytes{{volume=\"{id}\"}}");
     let before = admin(&r, "/metrics");
     assert_eq!((value(&before, age), value(&before, bytes)), (0.0, 0.0));
     r.ask(r.mkdir("d")).is_ok();
@@ -461,7 +472,9 @@ fn the_numbers_of_the_log() {
 fn one_sync_for_all_volumes() {
     let disk = LogDisk::new();
     let local = node(&disk, patient());
-    let all: Vec<Rig> = (0..25).map(|_| Rig::new(&local, PARKED)).collect();
+    let all: Vec<Rig> = (0..25)
+        .map(|n| Rig::named(&format!("v{n}"), &local, PARKED))
+        .collect();
     all.iter().for_each(Rig::mark);
     disk.hold();
     let waits: Vec<Asked> = all.iter().map(|r| r.ask(r.mkdir("d"))).collect();
@@ -483,7 +496,7 @@ fn volumes_at_rest_cost_nothing() {
     let mut servers = Vec::new();
     for i in 0..1000 {
         let vol = format!("v{i}");
-        let (mut fs, sink) = create_volume(net.clone(), "r", &vol, "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id(&vol), "n1", 1 << 18).unwrap();
         no_housekeeping(&sink);
         fs.commit().unwrap();
         sink.wait_gc();
@@ -579,6 +592,49 @@ fn the_ownership_is_asked_after_the_sync() {
             let want = (!inline).then_some(NFS4ERR_DELAY);
             assert_eq!(asked.status(), want, "inline: {inline}");
         }
+    }
+}
+
+/// A request of an NFSv4.1 session waits on its own thread: a WRITE within the
+/// operation, a CREATE at the end. The log answers it too, and a commit if the log does
+/// not.
+#[test]
+fn a_request_of_a_session_waits_for_the_log() {
+    for (slow, names) in [(false, false), (false, true), (true, false), (true, true)] {
+        let limits = Limits {
+            slow: if slow { MS * 100 } else { HOUR },
+            ..patient()
+        };
+        let disk = LogDisk::new();
+        let r = Rig::marked(&disk, limits, if slow { ON_DEMAND } else { PARKED });
+        let mut c = r.client();
+        let mut ops = Ops::new();
+        ops.exchange_id(&[1; 8], b"c");
+        let Reply::ClientId(id) = c.check_ok(b"client", ops)[0] else {
+            panic!("no client");
+        };
+        let mut ops = Ops::new();
+        ops.create_session(id, 1, 1);
+        let Reply::Session(id) = c.check_ok(b"session", ops)[0] else {
+            panic!("no session");
+        };
+        let mut ops = Ops::new();
+        ops.sequence(&id, 1, 0, true);
+        ops.putfh(&r.srv.uuid, if names { ROOT_INO } else { r.f });
+        match names {
+            true => ops.create_dir(b"d", 0o755),
+            false => ops.write(0, FILE_SYNC4, b"data"),
+        }
+        disk.hold();
+        let asked = r.ask(ops);
+        if !slow {
+            until("it waits for the log", || r.local.waiting() == 1);
+            asked.is_silent();
+            disk.let_go();
+        }
+        asked.is_ok();
+        assert_eq!(r.by_log(), u64::from(!slow));
+        disk.let_go();
     }
 }
 
@@ -696,9 +752,9 @@ fn a_commit_answers_if_the_log_does_not() {
 fn a_full_disk_only_costs_time() {
     let disk = LogDisk::new();
     let r = Rig::marked(&disk, patient(), ON_DEMAND);
-    // The log has one segment, which 64 MiB fill up.
+    // The log has one segment of 2 MiB, and perhaps a second one is made already.
     disk.set_full(true);
-    let data = vec![7; 1 << 20];
+    let data = vec![7; 64 << 10];
     let mut c = r.client();
     for i in 0.. {
         assert!(i < 400, "the log is not full");
@@ -729,7 +785,7 @@ fn a_full_disk_only_costs_time() {
 fn a_broken_disk_ends_the_level_local() {
     let disk = LogDisk::new();
     let local = node(&disk, patient());
-    let all = [Rig::new(&local, ON_DEMAND), Rig::new(&local, ON_DEMAND)];
+    let all = ["v1", "v2"].map(|name| Rig::named(name, &local, ON_DEMAND));
     all.iter().for_each(Rig::mark);
     let levels = levels(&local);
     assert_eq!(
@@ -774,6 +830,35 @@ fn a_broken_disk_ends_the_level_local() {
     late.ask(late.mkdir("d")).is_ok();
     assert!(late.sink.log().is_none() && late.newest().log.is_none());
     assert!(!local.close(TIMEOUT));
+}
+
+/// The disk fails while no client waits for the log. The server says it all the same.
+#[test]
+fn a_disk_that_fails_in_silence_is_told() {
+    let disk = LogDisk::new();
+    let r = Rig::marked(&disk, patient(), PARKED);
+    let levels = levels(&r.local);
+    let used = levels.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(used, "local, log in /the/disk");
+    disk.break_down();
+    // Data that nobody waits for, until the log writes it on its own.
+    let data = vec![1; 64 << 10];
+    let mut c = r.client();
+    let begin = Instant::now();
+    let told = loop {
+        let mut ops = r.at(r.f);
+        ops.write(0, UNSTABLE4, &data);
+        c.check_ok(b"data", ops);
+        if let Ok(told) = levels.recv_timeout(MS * 20) {
+            break told;
+        }
+        assert!(begin.elapsed() < TIMEOUT, "nothing is told");
+    };
+    let want = "s3, because the disk of the log failed: ";
+    assert!(told.starts_with(want), "{told}");
+    no_more(&levels);
+    assert_eq!(r.local.confirmed(), [0, 0]);
+    assert!(admin(&r, "/status").contains("\nchurnfs_durability s3, because "));
 }
 
 /// The log is ready some time after the volume is served.
@@ -915,7 +1000,8 @@ fn a_clean_stop_leaves_no_mark() {
         let disk = LogDisk::new();
         let local = node(&disk, patient());
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         no_housekeeping(&sink);
         let uuid = fs.uuid();
         fs.commit().unwrap();
@@ -946,7 +1032,7 @@ fn a_clean_stop_leaves_no_mark() {
         server.join().unwrap().unwrap();
         assert!(local.close(TIMEOUT));
         drop(slot);
-        let (fs, next) = open_volume(store, "r", "v", "n2").unwrap();
+        let (fs, next) = open_volume(store, "r", test_id("v"), "n2").unwrap();
         assert_eq!(fs.lookup(ROOT_INO, b"d").unwrap().is_some(), change);
         assert_eq!((next.last_manifest().log, next.loss()), (None, None));
     }
@@ -994,7 +1080,7 @@ fn a_planned_move_leaves_no_mark() {
             fs.commit().unwrap();
         }
         assert!(r.newest().log.is_none());
-        let (fs, next) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (fs, next) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         assert_eq!(fs.lookup(ROOT_INO, b"d").unwrap().is_some(), change);
         assert_eq!(next.loss(), None);
         assert!(r.ask(r.mkdir("e")).status() != Some(NFS4_OK));
@@ -1002,6 +1088,44 @@ fn a_planned_move_leaves_no_mark() {
 }
 
 // -- the promise -------------------------------------------------------------
+
+/// The call that makes a snapshot is answered by the bucket, at every level. So the
+/// next owner has it, with what the log alone had confirmed before, although this
+/// node and its disk are gone right after the answer.
+#[test]
+fn a_snapshot_is_there_without_the_log() {
+    let disk = LogDisk::new();
+    let r = Rig::marked(&disk, patient(), ON_DEMAND);
+    r.ask(r.mkdir("d")).is_ok();
+    assert!(r.by_log() == 1 && !r.has("d"));
+    r.net.set_down(true);
+    let shared = Shared::clone(&r.srv.shared);
+    let (tx, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let call = format!("POST /snapshot/create?name=s&id={:032x}", 1);
+        let text = loop {
+            let text = admin_call(&shared, &call);
+            if !text.starts_with("HTTP/1.1 503 ") {
+                break text;
+            }
+        };
+        let _ = tx.send(text);
+    });
+    let slot = r.slot();
+    let snaps = || slot.fs.read().unwrap().snapshot_list().unwrap().len();
+    until("it is made", || snaps() == 1);
+    let early = answer.recv_timeout(MS * 200);
+    assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+    r.net.set_down(false);
+    let text = answer.recv_timeout(TIMEOUT).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    r.net.set_down(true);
+
+    let (fs, _sink, _lease) = take_over(&r.store, "n2");
+    let all = fs.snapshot_list().unwrap();
+    assert!(all.len() == 1 && all[0].1 == b"s");
+    assert!(fs.lookup(ROOT_INO, b"d").unwrap().is_some());
+}
 
 /// Clients make changes, some commits are stored, and the process dies. The
 /// next start, which the test plays, repeats the log: everything that was
@@ -1077,7 +1201,7 @@ fn what_was_confirmed_survives_a_crash() {
     let (log, found) = open(Some(beat), &next);
     let of_volume = |f: &&Found| f.volume == volume && f.epoch == mark.epoch;
     let f = found.volumes.iter().find(of_volume).expect("records");
-    // By another name: before item 3.36b a node refuses its own mark.
+    // By another name: this one has no log, and a node without its log is refused.
     let (mut fs, _sink, _lease) = take_over(&store, "n2");
     let there = |fs: &Fs| {
         let has = |n: &&String| fs.lookup(ROOT_INO, n.as_bytes()).unwrap().is_some();

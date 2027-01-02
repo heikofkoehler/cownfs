@@ -26,7 +26,7 @@ docker compose -f deploy/compose.yaml up -d --wait
 
 # A volume of 10 GiB, which appears at /vol1
 docker compose -f deploy/compose.yaml run --rm tools \
-    churnfs-mkfs --size 10G s3://churnfs/ns/vol1 --junction vol1
+    churnfs-mkfs --size 10G --cluster s3://churnfs/ns/vol1
 
 # On the same Linux machine. Either node will do, 10.213.78.12 too
 sudo mkdir -p /mnt/churn
@@ -69,7 +69,7 @@ sudo systemctl daemon-reload
 
 # Once for each volume, with the keys from the same file
 sudo systemd-run --pipe --wait -p User=churnfs -p EnvironmentFile=/etc/churnfs/n1.env \
-    /usr/local/bin/churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction vol1
+    /usr/local/bin/churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/vol1
 
 sudo systemctl enable --now churnfs@n1
 curl http://127.0.0.1:3049/healthz      # answers once the server serves
@@ -80,7 +80,7 @@ curl http://127.0.0.1:3049/healthz      # answers once the server serves
   reach. Without DNS, put a line for each node into `/etc/hosts` on all of them, like
   `10.0.0.11 n1`. `getent hosts n1` must not show a loopback address such as 127.0.1.1.
 - `systemctl start` returns before the server serves. After a crash it waits 15 s for the
-  session of the process before it. If `/healthz` does not answer after that,
+  session of the process before it, unless it has that one's log. If `/healthz` does not answer after that,
   `journalctl -u churnfs@n1` says why.
 - An image file has to be below `/var/lib/churnfs/<node ID>`, the only directory that the
   server may write to, and to belong to `churnfs`. This makes both, before the first start
@@ -126,7 +126,7 @@ docker run -d --name churnfs --network host --restart unless-stopped \
 | Signal | What happens |
 |---|---|
 | SIGTERM, SIGINT | A [clean stop](../docs/architecture.md#stopping-a-server). It may take up to 81 s if the store and the disk hang, so give it 90 s, as the unit and the example do. A server that does not serve yet, because it waits for its volume, ends at once. Nothing was confirmed then, but the next process with its node ID may wait 15 s |
-| SIGKILL, SIGHUP, SIGQUIT | A crash. Nothing that was confirmed is lost if this server is back on its disk before another has the volume, but it waits 15 s. Otherwise it depends on the [level](#what-is-on-the-servers-disk) |
+| SIGKILL, SIGHUP, SIGQUIT | A crash. Nothing that was confirmed is lost if this server is back on its disk before another has the volume. Without a log it waits 15 s. Otherwise it depends on the [level](#what-is-on-the-servers-disk) |
 
 | Status | Meaning | The unit | Docker |
 |---|---|---|---|

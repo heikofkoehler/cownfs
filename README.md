@@ -24,7 +24,7 @@ goal, not a measurement:
 |---|---|---|
 | Volumes | Millions, then billions, in one namespace | One volume per node |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
-| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. Not available in a cluster yet |
+| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. In a cluster by [a call](#snapshots-of-a-served-volume) to any node; schedules not yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
 
 [Website](https://heikofkoehler.github.io/churnfs/) ·
@@ -75,7 +75,8 @@ milestones, the order of work and what is done: [docs/plan.md](docs/plan.md).
 ## Storage backends
 
 `churnfs-mkfs`, `churnfs-server` and `churnfs-fsck` take either an image path or
-an `s3://bucket/[root/]volume` URI.
+an `s3://bucket/[root/]volume` URI. The last part is the name of the volume or its
+uuid, which `churnfs-mkfs` prints. A new volume needs a name and gets a random uuid.
 
 | | File | Object |
 |---|---|---|
@@ -143,8 +144,9 @@ object. What to know when running it:
   process with the ID of a running one, on the same bucket and root, exits with
   status 1. So give each server its own ID if several run on one host. After a
   crash the node's next process waits `T` + 5 s (see below) before it serves,
-  because it cannot tell a dead process from a paused one. After a clean stop
-  it does not wait.
+  because it cannot tell a dead process from a paused one. It does not wait after a
+  clean stop, or on the same machine with the [log](#what-fsync-promises) of the process
+  before: the lock on that directory proves that it is dead.
 - **Standby and takeover**: each node writes a sign of life every 2 s, one for
   all its volumes. It serves only within `T` (10 s) of the last one that
   succeeded and answers `NFS4ERR_DELAY` otherwise. A second server on the same
@@ -154,6 +156,10 @@ object. What to know when running it:
   ([what it risks](docs/architecture.md#who-owns-a-volume)), but not the wait for
   an earlier process with the same node ID: a node that crashed is not back
   sooner with it.
+  `--accept-log-loss`, or `--accept-log-loss=<volume or uuid>`, opens volumes
+  whose last changes are only in a local log that is gone, and loses those
+  changes ([when it is needed](docs/architecture.md#a-server-without-its-log)).
+  Remove it again after that start.
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
   the old owner exits 0. From another machine this needs a token, as shown
@@ -187,24 +193,29 @@ also which replies wait for the bucket at `local`.
 | Option | Default | |
 |---|---|---|
 | `--durability local\|s3` | `local` | To change it, stop the server cleanly and start it with the other value |
-| `--log-dir <dir>\|none` | `/var/lib/churnfs/<node id>` | The directory of the log, for one server only. `none`: no log, so `s3`. If it is given more than once, the last one counts |
+| `--log-dir <dir>\|none` | `/var/lib/churnfs/<node id>` | The directory of the log, for one server only: a second one ends with status 1. `none`: no log, so `s3`. If it is given more than once, the last one counts |
 | `--log-size <n>` | `8G` | The most that the log takes, at least `256M`. If that or the disk is full, clients wait for the bucket |
 | `--log-dir-may-vanish` | | Use a directory also if it may be gone after a restart (tmpfs, the inside of a container). For tests |
 
 - **The last line `durability:` in the log of the server** says which level holds, and why.
-  It is printed once that is known after the start, and again if the log fails later. A
+  It is printed once that is known after the start, and again if the log fails later, within
+  a second and also while no client waits. A
   server that cannot use the directory runs at `s3`, which is safe and slower. `/healthz`
   and `/status` say so too.
 - **Give it a disk that lasts.** The server refuses what it knows to vanish. It cannot tell
   an anonymous volume of Docker or an `emptyDir` of Kubernetes from a disk. Therefore the
   [server image](deploy/README.md) starts with `--log-dir none`.
 - **The log holds the contents of files**, [not encrypted](docs/security-decisions.md#the-local-log).
-- **A server that lost its disk** has to get a new node ID, or another node has to take the
-  volume over first, if the volume has changes that were only in the lost log. The server
-  refuses such a volume, since it cannot tell a lost disk from one that is not mounted.
+- **A server that lost its disk** refuses the volumes that changed last, since it cannot tell
+  a lost disk from one that is not mounted. Let another node take them, or start it once with
+  [`--accept-log-loss`](docs/architecture.md#a-server-without-its-log).
+- **An update changes the level by itself.** Before this option every server waited for the
+  bucket. One that can write to `/var/lib/churnfs` now runs at `local`. Give it
+  `--durability s3` if a takeover must not lose anything.
 - **Update all servers of a bucket before the first one gets a log.** A build from before
-  [item 3.36a](docs/plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) does not
-  know what a log is, and volumes would report losses that were none.
+  [item 3.36](docs/plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) does not
+  know what a log is, and volumes would report losses that were none. Start the new build with
+  `--durability s3` until all have it.
 
 `--metadata-sync off` is for image files only: changes of names and attributes are then
 confirmed before they are stored, and a crash can take back those of the last
@@ -253,8 +264,14 @@ life of a node have shorter ones of their own:
 ### Cluster namespace
 
 `--cluster` serves many object volumes as one namespace from a set of
-nodes. Each volume is made with `churnfs-mkfs --junction NAME`, which puts it
-at `/NAME` in the shared root.
+nodes. Each volume is made with `churnfs-mkfs --cluster s3://BUCKET/ROOT/NAME`, which
+puts it at `/NAME` in the shared root. `churnfs-fsck` needs `--cluster` too for such a
+name. Without it a name is that of a volume outside the cluster; a uuid works with and
+without.
+
+Do not leave a server without `--cluster` running on the root of a cluster: the controller
+takes it for a node and may assign a volume to it, which then nobody serves. Keep volumes of
+a server alone under another root.
 
 - **Shared root**: mount any node. It refers the client to the node that owns a
   volume, and the Linux client follows by itself.
@@ -262,11 +279,11 @@ at `/NAME` in the shared root.
   live node. How this works, and what happens when a node crashes, is in
   [docs/architecture.md](docs/architecture.md#global-namespace).
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
-  port, from the node itself or with a token. The old owner hands the volume
+  port, where `<v>` is a name in the shared root or a uuid, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
-  period (about 2 s).
-- **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
-  copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
+  period (about 2 s), unless the one of the old owner was not over.
+- **Split**: `churnfs-mkfs --cluster s3://BUCKET/ROOT/NEW --split-from VOL --path DIR`
+  copies `DIR` of the volume at `/VOL` into a new volume at `/NEW`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
   there after the last commit before the copy is not in the new volume. Stop
   writing first, and remove `DIR` yourself afterwards.
@@ -282,13 +299,14 @@ at `/NAME` in the shared root.
   Give every node the same `--export` rules and limits.
 
 ```sh
-churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
-churnfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/a    # appears as /a
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/b
 # n1 and n2 are names that nodes and clients can resolve
 churnfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
 churnfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
-curl -X POST 'http://127.0.0.1:3049/move?volume=vol2&to=n2'   # on any node
-churnfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
+curl -X POST 'http://127.0.0.1:3049/move?volume=b&to=n2'   # on any node
+churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/c --split-from a --path /proj
+churnfs-fsck --cluster s3://my-bucket/ns/a
 ```
 
 To move volumes from another machine, give the admin port a reachable
@@ -299,8 +317,38 @@ for the server's user (mode 0600). The server reads it at the start.
 churnfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 \
     --admin-token-file /etc/churnfs/admin.token s3://my-bucket/ns 0.0.0.0:2049
 curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
-    'http://n1:3049/move?volume=vol2&to=n2'
+    'http://n1:3049/move?volume=b&to=n2'
 ```
+
+### Snapshots of a served volume
+
+Any node makes, lists and deletes snapshots of every volume, and so does a server alone
+for its own. Clients find them in `.snapshots`. All nodes need the same admin port and the same
+token, and must reach each other there.
+
+```sh
+churnfs-snapshot create --admin n1:3049 --token-file /etc/churnfs/admin.token b before-upgrade
+churnfs-snapshot list --admin n1:3049 --token-file /etc/churnfs/admin.token b
+churnfs-snapshot delete --admin n1:3049 --token-file /etc/churnfs/admin.token b 17
+```
+
+The volume is a name in the shared root or a uuid; leave it out for a server without
+`--cluster`. The tool repeats a call for two minutes if there is no clear answer, and that never makes a
+second snapshot ([why](docs/architecture.md#snapshots-by-a-call)). It prints the ID of the call first:
+if it gives up, run it again with `--id`. These are the calls behind it, with values
+written as in a URL (`%20` for a space):
+
+| `POST` | Answer |
+|---|---|
+| `/snapshot/create?volume=b&name=<name>&id=<32 hex digits>` | `snapshot 17`, and `new 1`, or `new 0` if the same call made it before. The ID must be a new random one for each snapshot |
+| `/snapshot/delete?volume=b&snapshot=17` | `deleted 1`, or `deleted 0` if it was gone. 409 if it has forks |
+| `/snapshot/list?volume=b[&after=<number>][&limit=<1 to 1000>]` | A line per snapshot: number, name, `schedule`, `admin`, `mkdir` or `-`, user ID, time made, expiry, forks, with tabs between them. `more <number>` at the end: go on with `after` |
+
+503 means that the same call should be sent again. A name has up to 64 bytes, and does not
+begin with `hourly-`, `daily-`, `weekly-` or `monthly-`, which belong to the
+[schedule](docs/snapshot-schedules.md).
+
+### What the store must do
 
 The store must support conditional create and replace, read-after-write listing
 and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
@@ -315,7 +363,7 @@ Not implemented yet:
   volume, so run one node per volume plus a spare.
 - **Failover without `--cluster`**: a standby has its own address, so clients
   must be pointed at the new owner after a takeover.
-- **Other tools**: backup, replicate, offline snapshot management and
+- **Other tools**: backup, replicate, snapshots of a volume that no server serves, and
   `churnfs-xattr` work on image files only.
 
 The reasons behind the design are in
@@ -391,7 +439,6 @@ cargo build --workspace --bins   # some tests start the programs of other crates
 cargo test --workspace
 ```
 
-`p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
 Tests that need an S3-compatible store are skipped when none is reachable;
 CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
 loom, kill -9, random faults), is in
@@ -500,7 +547,7 @@ churnfs-backup create /data/churn.img /backups/churn.bak
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
 - **Object backend**: NFS opens and locks survive a planned move in
-  cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints work
+  cluster mode but not a crash takeover. The `/move`, `/handoff` and `/snapshot` admin endpoints work
   on loopback, or with a token (`--admin-token-file`) that travels in clear
   text; keep the admin port on a private network.
 - **Scale-out**: NFSv4.0 referrals are the supported path, either through a
@@ -592,6 +639,7 @@ The tests of a crate are in its `tests/` directory.
 | `server/` | Connections, the NFS operations, the commit loop, the admin port |
 | `state`, `state_log`, `state_wal` | Opens, locks and leases of clients; how a standby or a restarted server gets them (experimental) |
 | `perm`, `exports`, `throttle` | Permission checks, `--export` rules, limits |
+| `admin_client` | Calls on the admin port, by other nodes and `churnfs-snapshot` |
 | `slot`, `cluster`, `ns_exec`, `referrals` | A served volume; a node of a cluster; the shared root; referrals from a file |
 | `snapshot_sched`, `metrics`, `log` | Scheduled snapshots, `/metrics`, log lines |
 | `sessions`, `layouts` | NFSv4.1 and pNFS, experimental |
@@ -600,7 +648,8 @@ The tests of a crate are in its `tests/` directory.
 |---|---|
 | `churnfs-mkfs`, `churnfs-fsck` | Create and check images and object volumes |
 | `churnfs-server` | The NFS server, alone or as a node of a cluster (`--cluster`) |
-| `churnfs-snapshot`, `churnfs-backup`, `churnfs-xattr` | Snapshots, backups and extended attributes of an image that is not being served |
+| `churnfs-snapshot` | Snapshots of an image that is not being served, and [of a volume that is](#snapshots-of-a-served-volume) |
+| `churnfs-backup`, `churnfs-xattr` | Backups and extended attributes of an image that is not being served |
 | `churnfs-replicate` | Copies the changes of an image to another image |
 | `churnfs-shard` | Images for a [static split of the namespace](docs/scaleout.md#shards) |
 | `churnfs-cluster` | Prepares shard images and a referral file for a static set of servers. Not used with `--cluster` |
