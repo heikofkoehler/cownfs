@@ -192,6 +192,12 @@ fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
         assert_eq!(sm.locks_of(&volume(n)).len(), want);
     }
     let t = Instant::now();
+    for n in 0..locked {
+        // The byte between its two ranges, for another owner.
+        sm.test_lock(cid, b"asks", file(n), 2, 1, 1).unwrap();
+    }
+    println!("a LOCKT {:?}", t.elapsed() / locked as u32);
+    let t = Instant::now();
     for id in &ids {
         sm.unlock_step(3, id, 0, u64::MAX).unwrap();
     }
@@ -200,6 +206,15 @@ fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
     assert!((0..volumes).flat_map(left).all(|lock| lock.length == 0));
     let left = (0..volumes).flat_map(left).count() as u64;
     assert_eq!(left, locked.min(1_024));
+    // Half of them.
+    let released = left / 2;
+    let t = Instant::now();
+    for n in locked - released..locked {
+        sm.release_owner(cid, &n.to_be_bytes()).unwrap();
+    }
+    println!("a RELEASE_LOCKOWNER {:?}", t.elapsed() / released as u32);
+    let held = |n| sm.locks_of(&volume(n)).len() as u64;
+    assert_eq!((0..volumes).map(held).sum::<u64>(), left - released);
     let t = Instant::now();
     for (n, id) in (2 * locked as u32 + 1..).zip(&opens) {
         sm.close(id, n).unwrap();

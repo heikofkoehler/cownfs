@@ -788,6 +788,76 @@ fn locks_are_per_volume() {
     assert_eq!(lock(x.uuid(), 3), NFS4ERR_DENIED);
 }
 
+/// The volume moves away in the middle of a request, and its locks with it. What a
+/// LOCKT then finds free may be locked at the next owner, so nobody is told, even if
+/// all that the request changed is stored.
+#[test]
+fn a_lockt_after_the_volume_has_moved_is_not_answered() {
+    let (shared, x, _, ino) = two_volumes();
+    let [a, b] = [1, 2].map(|n| client(&shared, [n; 8], vec![n]));
+    let (state, file) = (&shared.state, x.key(ino));
+    let open = state.open(1, a, b"o".to_vec(), file, 3, 0, false).unwrap();
+    let locker = crate::state::Locker::New {
+        open: &open.stateid,
+        client: None,
+        owner: b"l",
+        seqid: 0,
+    };
+    let args = crate::state::LockArgs {
+        locker,
+        file,
+        locktype: 2,
+        offset: 0,
+        length: 9,
+        reclaim: false,
+    };
+    state.lock(None, args).unwrap();
+    let write = Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
+        offset: 0,
+        stable: crate::nfs4::FILE_SYNC4,
+        data: b"data".to_vec(),
+    };
+    let ask = Op::LockT {
+        locktype: 2,
+        offset: 0,
+        length: 9,
+        clientid: b,
+        owner: b"l".to_vec(),
+    };
+    let statuses = |out: &[crate::nfs4::OpResult]| out.iter().map(|r| r.status).collect::<Vec<_>>();
+    // Here: the conflict.
+    let mut s = session(&shared);
+    let mut out = Vec::new();
+    s.run_each(&[put(x.uuid(), ino), write.clone(), ask.clone()], &mut out);
+    assert_eq!(statuses(&out), [NFS4_OK, NFS4_OK, NFS4ERR_DENIED]);
+    assert!(!s.close && !s.refused);
+    // Without a change before it, the client may ask again.
+    let mut s = session(&shared);
+    ok(&mut s, &[put(x.uuid(), ino)]);
+    x.close_gate();
+    state.drop_volume(&x.uuid());
+    let mut out = Vec::new();
+    s.run_each(std::slice::from_ref(&ask), &mut out);
+    assert!(s.refused && !s.close);
+    // After one that is stored there is no reply.
+    for (ops, close) in [(vec![write.clone()], false), (vec![write, ask], true)] {
+        let mut s = session(&shared);
+        ok(&mut s, &[put(x.uuid(), ino)]);
+        let mut out = Vec::new();
+        s.run_each(&ops, &mut out);
+        assert!(
+            out.iter().all(|r| r.status == NFS4_OK),
+            "{:?}",
+            statuses(&out)
+        );
+        assert_eq!((s.close, s.refused), (close, false));
+    }
+}
+
 /// A server of a volume with the file "f" of `len` bytes, of which nothing is
 /// in memory.
 fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {

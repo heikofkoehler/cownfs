@@ -8,7 +8,9 @@
 //!
 //! Each lock belongs to an open of its file, the one that its owner named last,
 //! and goes with it. Until then it stays, also without a range: its client may
-//! go on with its state ID. Of those a client has at most [`IDLE_LOCKS`](super::clients::IDLE_LOCKS).
+//! go on with its state ID. It can release the owner with all its locks once none
+//! has a range. Of locks without one a client has at most
+//! [`IDLE_LOCKS`](super::clients::IDLE_LOCKS).
 
 use super::clients::{Held, Kind};
 use super::steps::{ahead, Last};
@@ -278,16 +280,16 @@ impl Locks {
             .map(|(key, _)| key.other)
     }
 
-    /// A lock of this file that excludes the range, but not `own`.
+    /// A lock of this file that excludes the range, and is not an own one.
     fn rival(
         files: &Files,
         file: FileKey,
         range: &Range,
-        own: Option<Other>,
+        own: impl Fn(&Key, &Lock) -> bool,
     ) -> Option<(Other, LockDenied)> {
         let excludes = |(key, lock): (&Key, &Lock)| {
             let found = lock.ranges.conflict(range);
-            let found = found.filter(|_| Some(key.other) != own)?;
+            let found = found.filter(|_| !own(key, lock))?;
             let denied = LockDenied {
                 offset: found.first,
                 length: found.length(),
@@ -431,7 +433,7 @@ impl StateManager {
                     None => None,
                 },
             };
-            let rival = Locks::rival(&files, file, &range, own);
+            let rival = Locks::rival(&files, file, &range, |key, _| Some(key.other) == own);
             if let (Some((other, denied)), false) = (rival, reclaim) {
                 drop((files, b));
                 self.lock_gives_way(&other, denied)?;
@@ -480,6 +482,101 @@ impl StateManager {
             drop((files, b));
             logged.wait();
             return Ok(stateid);
+        }
+    }
+
+    /// LOCKT (RFC 7530 §16.11): whether a LOCK of this owner would get the range
+    /// now. It is refused like that one, with the same conflict, and keeps
+    /// nothing. The answer was true while the part of the file was locked.
+    pub fn test_lock(
+        &self,
+        clientid: u64,
+        owner: &[u8],
+        file: FileKey,
+        locktype: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), NfsError> {
+        let write = base_lock_type(locktype) == Some(WRITE_LT);
+        let range = Range::asked(offset, length, write)?;
+        let Some(lease) = self.lease_of(clientid) else {
+            return Err(NfsError::Status(self.missing_client(clientid)));
+        };
+        // The IDs under which this client has locks of the owner. The lock may have
+        // come by a move, and then it is under another one, see `Lease`.
+        let mut own = vec![clientid];
+        loop {
+            let rival = {
+                let files = self.locks.files.part(&file.volume);
+                self.check_grace(&file.volume, Asks::New)?;
+                let is_own =
+                    |_: &Key, lock: &Lock| own.contains(&lock.client) && *lock.name == *owner;
+                Locks::rival(&files, file, &range, is_own)
+            };
+            let Some((other, denied)) = rival else {
+                return Ok(());
+            };
+            let shares = |l: Arc<Lease>| Arc::ptr_eq(&l, &lease);
+            // The name alone says nothing: each client has names of its own.
+            if denied.owner == owner && self.lease_of(denied.clientid).is_some_and(shares) {
+                own.push(denied.clientid);
+                continue;
+            }
+            self.lock_gives_way(&other, denied)?;
+        }
+    }
+
+    /// RELEASE_LOCKOWNER (RFC 7530 §16.37): the client does not use this lock owner
+    /// any more, and its locks go, which have no range. If one has, nothing
+    /// changes. One that is not known is released already.
+    pub fn release_owner(&self, clientid: u64, owner: &[u8]) -> Result<(), NfsError> {
+        let Some(ids) = self.ids_of(clientid) else {
+            return Err(NfsError::Status(self.missing_client(clientid)));
+        };
+        // All first: one that is refused changes nothing.
+        for id in &ids {
+            if let Some(client) = self.bucket(*id).clients.get(id) {
+                client.held.unused_owner(owner)?;
+            }
+        }
+        let mut logged = None;
+        for id in ids {
+            let mut b = self.bucket(id);
+            let Some(client) = b.clients.get_mut(&id) else {
+                continue;
+            };
+            let held = &mut client.held;
+            if held.unused_owner(owner)?.is_none() {
+                continue;
+            }
+            // A LOCKU may not have done this yet. Who reads the log has, and would
+            // drop another lock than this server if the release came first.
+            self.drop_crowded(held);
+            logged = Some(self.log_append(StateLogRecord::ReleaseOwner {
+                clientid: id,
+                owner: owner.to_vec(),
+            }));
+            self.drop_owner(held, owner);
+        }
+        // The last one is behind the others.
+        if let Some(logged) = logged {
+            logged.wait();
+        }
+        Ok(())
+    }
+
+    /// Takes all locks of an owner out, and with the last one the owner. Called
+    /// with the bucket of its client locked, but no part of `files`.
+    fn drop_owner(&self, held: &mut Held, owner: &[u8]) {
+        let Some(no) = held.find(Kind::Lock, owner) else {
+            return;
+        };
+        let locks: Vec<Other> = held.locks_of(no).collect();
+        for other in locks {
+            if let Some((_, file)) = self.locks.named(&other) {
+                let mut files = self.locks.files.part(&file.volume);
+                self.drop_lock(held, &mut files, Key::new(file, other));
+            }
         }
     }
 
@@ -679,15 +776,19 @@ impl StateManager {
     /// they may be in other parts of the table.
     fn trim_idle(&self, clientid: u64) {
         let mut b = self.bucket(clientid);
-        let Some(client) = b.clients.get_mut(&clientid) else {
-            return;
-        };
-        while let Some(oldest) = client.held.oldest_idle_lock() {
+        if let Some(client) = b.clients.get_mut(&clientid) {
+            self.drop_crowded(&mut client.held);
+        }
+    }
+
+    /// The same with the bucket of the client locked, which holds `held`.
+    fn drop_crowded(&self, held: &mut Held) {
+        while let Some(oldest) = held.oldest_idle_lock() {
             let Some((_, file)) = self.locks.named(&oldest) else {
                 return;
             };
             let mut files = self.locks.files.part(&file.volume);
-            self.drop_lock(&mut client.held, &mut files, Key::new(file, oldest));
+            self.drop_lock(held, &mut files, Key::new(file, oldest));
         }
     }
 
@@ -797,6 +898,15 @@ impl StateManager {
         self.apply_step(held, no, record.seqid, Last::Failed);
         drop(b);
         self.trim_idle(record.clientid);
+    }
+
+    /// Applies the record of a release. The server has checked that no lock of the
+    /// owner had a range.
+    pub(super) fn apply_release(&self, clientid: u64, owner: &[u8]) {
+        let mut b = self.bucket(clientid);
+        if let Some(client) = b.clients.get_mut(&clientid) {
+            self.drop_owner(&mut client.held, owner);
+        }
     }
 
     pub(super) fn apply_unlock(&self, id: &StateId, offset: u64, length: u64, seqid: u32) {

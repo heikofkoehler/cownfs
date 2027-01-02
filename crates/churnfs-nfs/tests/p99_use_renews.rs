@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
-    StateId, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_BAD_SEQID, NFS4ERR_DENIED, NFS4ERR_OLD_STATEID,
-    NFS4_OK, UNSTABLE4, WRITE_LT,
+    StateId, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_BAD_SEQID, NFS4ERR_DENIED, NFS4ERR_LOCKS_HELD,
+    NFS4ERR_OLD_STATEID, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::PARKED;
 use churnfs_nfs::slot::FileKey;
@@ -147,7 +147,7 @@ impl Rig {
 }
 
 /// Each operation with a state ID renews the lease of the client that the ID
-/// belongs to, also if it fails.
+/// belongs to, and one with a client ID that of this client, also if it fails.
 #[test]
 fn each_use_renews() {
     type Call = fn(&Rig, &Holder) -> Ops;
@@ -162,7 +162,7 @@ fn each_use_renews() {
     fn size() -> [(u32, Vec<u8>); 1] {
         [(FATTR4_SIZE, av_u64(4))]
     }
-    let calls: [(&str, u32, Call); 10] = [
+    let calls: [(&str, u32, Call); 12] = [
         ("READ with an open", NFS4_OK, |r, h| {
             at(r, h, |ops| ops.read_as(&h.open, 0, 4))
         }),
@@ -193,8 +193,17 @@ fn each_use_renews() {
         ("LOCKU that fails", NFS4ERR_OLD_STATEID, |r, h| {
             at(r, h, |ops| ops.locku(WRITE_LT, 1, &old(&lock(h)), 0, 1))
         }),
+        ("LOCKT", NFS4_OK, |r, h| {
+            at(r, h, |ops| ops.lockt(WRITE_LT, 0, 1, h.id, b"lock"))
+        }),
+        (
+            "RELEASE_LOCKOWNER that fails",
+            NFS4ERR_LOCKS_HELD,
+            |r, h| at(r, h, |ops| ops.release_lockowner(h.id, b"lock")),
+        ),
     ];
-    let r = Rig::new(calls.len());
+    let last = calls.len();
+    let r = Rig::new(last + 1);
     let mut lost = Vec::new();
     for (i, (what, status, call)) in calls.into_iter().enumerate() {
         let mut h = r.holder(&format!("holder {i}"), i);
@@ -208,6 +217,15 @@ fn each_use_renews() {
         }
         assert_eq!(r.try_lock(&mut other).0, NFS4ERR_DENIED, "{what}");
         assert_eq!(r.state().uses_of(h.id), 0, "{what}");
+    }
+    // And a LOCKT that is refused: this client has nothing but an open.
+    let (_holder, mut h) = (r.holder("the last", last), r.opener("asks", last));
+    r.state().end_lease(h.id);
+    let mut ops = r.at(r.inos[last]);
+    ops.lockt(WRITE_LT, 0, 1, h.id, b"lock");
+    assert_eq!(h.c.call(b"use", ops).0, NFS4ERR_DENIED);
+    if !r.lives(h.id) {
+        lost.push("LOCKT that is refused");
     }
     assert!(lost.is_empty(), "these did not renew: {lost:?}");
 }

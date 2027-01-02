@@ -676,6 +676,7 @@ impl Session {
             Op::SetClientId { .. }
             | Op::SetClientIdConfirm { .. }
             | Op::Renew { .. }
+            | Op::ReleaseLockOwner { .. }
             | Op::Illegal
             | Op::Bad { .. }
             | Op::ExchangeId { .. }
@@ -792,7 +793,7 @@ impl Session {
             Op::Read { .. } | Op::Write { .. } | Op::Commit { .. } => {
                 OpResult::err(opnum, NFS4ERR_ISDIR)
             }
-            Op::Open { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
+            Op::Open { .. } | Op::LockT { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
             Op::ReadLink => OpResult::err(opnum, NFS4ERR_INVAL),
             // The namespace changes only through the namespace log.
             Op::Create { .. }

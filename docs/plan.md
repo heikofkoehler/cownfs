@@ -10,8 +10,8 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
-3.28a, 3.36a, 3.40, 4.7, 4.9, 4.10, 4.11a and V5.1. Being built or reviewed: 3.36b, 3.37, 4.23, 5.6 and 5.7. The work runs in
+gate still needs four green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
+3.28a, 3.36a, 3.40, 4.7 to 4.10, 4.11a and V5.1. Being built or reviewed: 3.36b, 3.37, 3.39a, 4.23, 5.6, 5.7 and V3.4. The work runs in
 [lanes](#lanes).
 
 ## The plan at a glance
@@ -24,10 +24,10 @@ are [below](#milestones-in-detail).
 | | Goal | Gate, in short | Waves | State |
 |---|---|---|---|---|
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
-| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
+| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 3 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
 | **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–11 merged, 12 and 13 running |
-| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.6, 4.12 and 4.18 merged |
+| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.10, 4.11a, 4.12, 4.18 and 4.20 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.5, 5.16, 5.17, 5.23 and V4.2 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS; a host without a right gets nothing | 24–31 | Open |
@@ -68,10 +68,10 @@ that change a stored format.
 | 13 | merged: 3.28a, 3.40, 4.10, V5.1; **running**: 3.37, 4.23, 5.6 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | merged: 4.9 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
-| 16 | 4.11a merged | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
+| 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
-| 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
+| 19 | **running**: V3.4 | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
 | 20 | 4.20 merged | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
 | 22 | open | M5, M6 | 5.22a Scale gate: one volume; 5.22b Scale gate: many volumes and forks; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
@@ -190,7 +190,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 4.7 Lock operations | merged | M3 |
 | 4.9 Lease renewal | merged | M3 |
 | 4.10 Grace period per volume | merged | M3 |
-| 4.8 LOCKT, RELEASE_LOCKOWNER | – | M4 |
+| 4.8 LOCKT, RELEASE_LOCKOWNER | merged | M4 |
 | 4.11a Questions to the Linux client: fake server and today's referrals | – | M4 |
 | 4.11b Kernel tests, the rest | 3.37, 4.8, 4.9, 4.10, 4.11a | M4 |
 | 4.20 10,000 connections | – | M4 |
@@ -456,7 +456,7 @@ files, corruption after a crash.
 
 All items are merged. Of the gate, the seven nights are open. Only nights count in
 which [nightly.yml](../.github/workflows/nightly.yml) ran the acknowledgement check
-and passed: two so far, 2026-12-31 (the first with that check) and 2027-01-01.
+and passed: three so far, 2026-12-31 (the first with that check), 2027-01-01 and 2027-01-02.
 
 | Item | Size |
 |---|---|

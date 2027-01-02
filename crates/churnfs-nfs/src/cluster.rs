@@ -836,7 +836,7 @@ mod tests {
         assert!(back.grace_due && back.generations == [7, 8] && back.records.len() == 2);
         assert_eq!(encode_state(&back), raw);
         let empty = encode_state(&VolumeState::default());
-        assert_eq!(empty, b"CWST\x06\0\0\0\0\0\0");
+        assert_eq!(empty, b"CWST\x07\0\0\0\0\0\0");
         let back = decode_state(&empty, VOL).unwrap();
         assert!(!back.grace_due && back.generations.is_empty() && back.records.is_empty());
     }
@@ -846,10 +846,10 @@ mod tests {
     fn state_that_this_build_does_not_read_is_refused() {
         let error = |raw: &[u8]| decode_state(raw, VOL).unwrap_err().to_string();
         let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
-        let text = "open state of version 1, this build reads 6";
+        let text = "open state of version 1, this build reads 7";
         assert_eq!(error(old), text);
         assert_eq!(error(b"CWST\0\0\0\0"), text);
-        assert!(error(b"CWST\x05\0\0\0\0").contains("version 5"));
+        assert!(error(b"CWST\x06\0\0\0\0").contains("version 6"));
         let raw = blob(VOL);
         for len in 0..raw.len() {
             assert!(error(&raw[..len]).contains("malformed"), "{len} bytes");

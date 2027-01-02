@@ -55,6 +55,7 @@ pub(super) fn only_reads(op: &Op) -> bool {
             | Op::RestoreFh
             | Op::Secinfo(_)
             | Op::Renew { .. }
+            | Op::LockT { .. }
             | Op::Illegal
             | Op::Bad { .. }
     )

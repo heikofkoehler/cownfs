@@ -54,6 +54,56 @@ fn a_grace_period_is_of_one_volume() {
     lock(&sm, &in_it, key(7), true).unwrap();
 }
 
+/// LOCKT answers like a LOCK of the same owner, also while others reclaim: what it
+/// calls free may be given back to one of them yet. A release needs no volume.
+#[test]
+fn lockt_in_a_grace_period() {
+    let sm = StateManager::new();
+    let [a, b] = [1, 2].map(|n| client(&sm, [n; 8], vec![n]));
+    let elsewhere = FileKey::live(OTHER, 1);
+    let of_a = open(&sm, a, b"o", key(1)).unwrap();
+    let far = sm
+        .open(2, a, b"o".to_vec(), elsewhere, 3, 0, false)
+        .unwrap();
+    lock(&sm, &far.stateid, elsewhere, false).unwrap();
+    begin_grace(&sm, LONG);
+    lock(&sm, &of_a, key(1), true).unwrap();
+    let ask = |c, file, at| sm.test_lock(c, b"l", file, READ_LT, at, 9);
+    let in_snapshot = FileKey { snap: 1, ..key(1) };
+    for (c, file, at) in [
+        (a, key(1), 0),
+        (b, key(1), 0),
+        (b, key(1), 50),
+        (b, in_snapshot, 0),
+    ] {
+        assert_eq!(ask(c, file, at), status(NFS4ERR_GRACE));
+    }
+    assert!(matches!(ask(b, elsewhere, 0), Err(NfsError::LockDenied(_))));
+    assert_eq!(
+        (ask(a, elsewhere, 0), ask(b, elsewhere, 50)),
+        (Ok(()), Ok(()))
+    );
+    assert_eq!(sm.release_owner(a, b"l"), status(NFS4ERR_LOCKS_HELD));
+    for lock in sm.locks_of(&VOL).iter().chain(&sm.locks_of(&OTHER)) {
+        sm.unlock(None, &lock.stateid, 0, 9).unwrap();
+    }
+    sm.release_owner(a, b"l").unwrap();
+    assert!(!sm.has_locks(&VOL) && !sm.has_locks(&OTHER) && sm.in_grace(&VOL));
+    lock(&sm, &of_a, key(1), true).unwrap();
+    sm.end_grace(&VOL);
+    assert!(matches!(ask(b, key(1), 0), Err(NfsError::LockDenied(_))));
+    assert_eq!((ask(a, key(1), 0), ask(b, key(1), 50)), (Ok(()), Ok(())));
+    assert_eq!(ask(b, in_snapshot, 0), Ok(()));
+    // Neither a client of another start nor one that is gone.
+    let unknown = ask(b ^ 1 << 40, key(1), 50);
+    assert_eq!(unknown, status(NFS4ERR_STALE_CLIENTID));
+    sm.end_lease(a);
+    assert_eq!(ask(b, key(1), 0), Ok(()));
+    assert_eq!(ask(a, key(1), 0), status(NFS4ERR_EXPIRED));
+    assert_eq!(sm.release_owner(a, b"l"), status(NFS4ERR_EXPIRED));
+    agrees_with_itself(&sm);
+}
+
 /// A volume that comes later does not hold up one that came before.
 #[test]
 fn each_grace_period_has_its_own_end() {
@@ -560,6 +610,37 @@ fn two_ids_of_a_client_live_together() {
                 true => drop(more.unwrap()),
                 false => assert_eq!(more, status(NFS4ERR_BAD_STATEID)),
             }
+            // It asks with the ID of this server for the lock that came along.
+            let free = |owner: &[u8]| match sm.test_lock(new, owner, key(1), WRITE_LT, 0, 9) {
+                Ok(()) => true,
+                Err(NfsError::LockDenied(d)) => {
+                    assert_eq!((d.clientid, &d.owner[..]), (old, &b"l"[..]));
+                    false
+                }
+                Err(e) => panic!("{e:?}"),
+            };
+            assert_eq!((free(b"l"), free(b"x")), (linked, false));
+            // It has used the same owner with its ID of this server too.
+            let here_too = open(&sm, new, b"p", key(2)).unwrap();
+            lock(&sm, &here_too, key(2), false).unwrap();
+            let of_l = |cid| {
+                let mut all = sm.locks_of(&VOL).into_iter();
+                all.find(|l| (l.clientid, &l.owner[..]) == (cid, b"l"))
+            };
+            let id = of_l(new).unwrap().stateid;
+            sm.unlock(None, &id, 0, 9).unwrap();
+            let release = || sm.release_owner(new, b"l");
+            let held = match linked {
+                true => status(NFS4ERR_LOCKS_HELD),
+                false => Ok(()),
+            };
+            assert_eq!(release(), held);
+            assert_eq!(of_l(new).is_some(), linked, "one of two went");
+            let id = of_l(old).unwrap().stateid;
+            sm.unlock(None, &id, 0, 9).unwrap();
+            assert_eq!(release(), Ok(()));
+            assert_eq!((of_l(new), of_l(old).is_none()), (None, linked));
+            agrees_with_itself(&sm);
             sm.end_lease(old);
             sm.renew(new).unwrap();
             sm.reap_expired();
@@ -619,8 +700,15 @@ fn clients_of_one_server_are_not_put_together() {
         client(&sm, [1; 8], b"a".to_vec()),
         client(&sm, [1; 8], b"b".to_vec()),
     );
-    open(&sm, a, b"o", key(1)).unwrap();
+    let of_a = open(&sm, a, b"o", key(1)).unwrap();
     open(&sm, b, b"o", key(1)).unwrap();
+    lock(&sm, &of_a, key(1), false).unwrap();
+    for sm in [&replayed(&sm), &sm] {
+        let ask = |c| sm.test_lock(c, b"l", key(1), WRITE_LT, 0, 9);
+        assert!(ask(a).is_ok() && matches!(ask(b), Err(NfsError::LockDenied(_))));
+        assert_eq!(sm.release_owner(a, b"l"), status(NFS4ERR_LOCKS_HELD));
+        assert_eq!(sm.release_owner(b, b"l"), Ok(()));
+    }
     for sm in [replayed(&sm), sm] {
         sm.end_lease(a);
         sm.renew(b).unwrap();

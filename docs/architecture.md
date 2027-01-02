@@ -67,10 +67,9 @@ and what to watch.
 An operation that the server cannot run fails alone: those before it in the
 COMPOUND have run, those behind it have not. The error is `NFS4ERR_OP_ILLEGAL`
 for a number that is not defined, `NFS4ERR_NOTSUPP` for DELEGPURGE, DELEGRETURN,
-LOCKT, NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH, VERIFY and RELEASE_LOCKOWNER,
-and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
-than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
-as a whole, and nothing of it runs.
+NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH and VERIFY, and `NFS4ERR_BADXDR` for
+arguments that cannot be read. Another minor version than 0, more than 64 operations
+or bytes behind the last one fail the COMPOUND as a whole, and nothing of it runs.
 
 Limits protect the server from its clients. Those per address or file are off
 unless a flag sets them, and all work with `--cluster`:
@@ -131,7 +130,7 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
-| is a state ID that this node does not know, from a client that it does know: on this connection it registered, renewed its lease, or named a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
+| is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
 earlier one and they stay valid. After a move that holds for the volume that
