@@ -1699,7 +1699,7 @@ mod tests {
     fn max_keys_sanity() {
         // (key size, value size, min-degree) for each engine tree.
         assert!(2 * 13 - 1 <= max_keys_per_node(8, 128)); // inodes
-        assert!(2 * 7 - 1 <= max_keys_per_node(264, 16)); // dirs
+        assert!(2 * 23 - 1 <= max_keys_per_node(17, 55)); // dirs
         assert!(2 * 42 - 1 <= max_keys_per_node(16, 16)); // extents
         assert!(2 * 14 - 1 <= max_keys_per_node(8, 124)); // snapshots
     }

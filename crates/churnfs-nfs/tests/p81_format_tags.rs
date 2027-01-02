@@ -40,6 +40,7 @@ fn image(name: &str) -> PathBuf {
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, b"data").unwrap();
     fs.commit().unwrap();
+    common::close_image(fs, &img);
     img
 }
 
@@ -70,7 +71,7 @@ fn image_tags() {
 
     // Two programs exclude each other through this file.
     let lock = PathBuf::from(format!("{}.lock", img.display()));
-    std::fs::remove_file(&lock).unwrap();
+    assert!(!lock.exists(), "close_image removes it");
     let fs = Fs::open(&img).unwrap();
     assert!(lock.is_file(), "no {}", lock.display());
     drop(fs);
@@ -220,11 +221,19 @@ fn name_tags() {
 
 #[test]
 fn nfs_state_tags() {
-    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x05");
+    let moved = churnfs_nfs::state::VolumeState {
+        grace_due: true,
+        generations: vec![0x0102030405060708],
+        records: Vec::new(),
+    };
+    assert_eq!(
+        churnfs_nfs::cluster::encode_state(&moved),
+        b"CWST\x07\x01\x01\x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0"
+    );
     let wal = tmp("tags.wal");
     let (mut w, _) = churnfs_nfs::state_wal::StateWal::open(&wal).unwrap();
     w.write_header(1, 1).unwrap();
-    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x05");
+    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x07");
     let _ = std::fs::remove_file(&wal);
 }
 
@@ -371,6 +380,7 @@ fn damaged_image_is_not_another_format() {
     let mut raw = std::fs::read(&img).unwrap();
     let error = |raw: &[u8]| {
         std::fs::write(&img, raw).unwrap();
+        common::forget_lock(&img); // of the last attempt
         Fs::open(&img).err().unwrap().to_string()
     };
     for slot in 0..2 {

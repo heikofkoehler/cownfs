@@ -222,10 +222,12 @@ fn deletion_cost_is_that_of_the_change() {
 /// same whether it has snapshots or not.
 #[test]
 fn live_nodes_are_those_of_the_live_trees() {
+    // Both begin with the same one: with the same key for the hash of names.
+    let new = Arc::new(MemObjectStore::new());
+    drop(create_volume(new.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap());
     let nodes = |snapshots: bool| {
-        let store = Arc::new(MemObjectStore::new());
-        let (mut fs, mut volume) =
-            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
+        let store = Arc::new(common::copy_of(&new));
+        let (mut fs, mut volume) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
         let mut out = Vec::new();
         for round in 0..4u64 {
             for i in 0..60 {

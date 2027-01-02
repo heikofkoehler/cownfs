@@ -1,12 +1,19 @@
 use super::*;
+use crate::nfs4::{NFS4ERR_LOCKS_HELD, NFS4_OK};
+use std::time::Duration;
+
+mod volumes;
+
+/// The volume of [`key`].
+const VOL: [u8; 16] = [9; 16];
 
 fn key(ino: u64) -> FileKey {
-    FileKey {
-        volume: [9; 16],
-        ino,
-    }
+    FileKey::live(VOL, ino)
 }
-use std::time::Duration;
+
+fn begin_grace(sm: &StateManager, length: Duration) {
+    sm.begin_grace(&VOL, length, false, None);
+}
 
 /// Takes back an OPEN that made this open.
 fn forget(sm: &StateManager, id: &StateId) -> bool {
@@ -115,12 +122,6 @@ fn lease_expiry_reaps_state() {
         .is_err());
 }
 
-/// Lets the lease of a client end now.
-fn expire(sm: &StateManager, cid: u64) {
-    let mut b = sm.buckets[StateManager::bucket_idx(cid)].lock().unwrap();
-    b.clients.get_mut(&cid).unwrap().lease_expiry = Instant::now() - Duration::from_secs(1);
-}
-
 /// A late RENEW, OPEN or LOCK keeps the state, until it is reaped.
 #[test]
 fn a_late_renew_counts_until_the_state_is_reaped() {
@@ -131,7 +132,7 @@ fn a_late_renew_counts_until_the_state_is_reaped() {
     let lock = || lock_at(&sm, cid, b"l", key(1), 2, 0, 9);
     lock().unwrap();
     for late in 0..3 {
-        expire(&sm, cid);
+        sm.end_lease(cid);
         match late {
             0 => assert!(sm.renew(cid).is_ok()),
             1 => drop(open(2).unwrap()),
@@ -140,7 +141,7 @@ fn a_late_renew_counts_until_the_state_is_reaped() {
         sm.reap_expired();
         assert!(sm.client_has_state(cid));
     }
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert!(sm.renew(cid).is_err() && open(3).is_err() && lock().is_err());
 }
@@ -157,7 +158,7 @@ fn an_expired_client_takes_no_other_name_along() {
         verifier: [1; 8],
         name: b"c".to_vec(),
     }]);
-    expire(&sm, imported);
+    sm.end_lease(imported);
     sm.reap_expired();
     assert!(sm.renew(imported).is_err());
     assert_eq!(sm.setclientid([2; 8], b"c".to_vec(), 0).unwrap().0, own);
@@ -216,11 +217,11 @@ fn a_conflict_frees_what_expired_clients_hold() {
         lock(c, 1).unwrap();
     }
     let waits = open(1, clients[3], 0).unwrap();
-    expire(&sm, clients[0]);
-    expire(&sm, clients[1]);
+    sm.end_lease(clients[0]);
+    sm.end_lease(clients[1]);
     assert!(lock(clients[3], 2).is_err(), "the third is alive");
     sm.close(&waits.stateid, 2).unwrap();
-    expire(&sm, clients[2]);
+    sm.end_lease(clients[2]);
     assert!(open(3, clients[3], 3).is_ok());
     assert!(lock(clients[3], 2).is_ok());
     for &c in &clients[..3] {
@@ -685,7 +686,7 @@ fn a_registration_does_not_stay_for_ever() {
 
     let (same, confirm) = sm.setclientid([1; 8], b"b".to_vec(), 0).unwrap();
     assert_eq!(same, b);
-    expire(&sm, b);
+    sm.end_lease(b);
     sm.reap_bucket(StateManager::bucket_idx(b));
     assert_eq!(sm.renew(b), Err(NFS4ERR_EXPIRED));
     assert_eq!(sm.confirm(b, confirm, 0), Err(NFS4ERR_STALE_CLIENTID));
@@ -709,14 +710,14 @@ fn stale_and_expired_ids_are_told_apart() {
     assert_eq!(close(&b, &sid), NFS4ERR_STALE_STATEID);
     b.import_records(&a.export_records());
     b.renew(x).unwrap();
-    expire(&b, x);
+    b.end_lease(x);
     b.reap_expired();
     for gone in [x, y + 1] {
         assert_eq!(b.renew(gone), Err(NFS4ERR_EXPIRED), "{gone:x}");
     }
     assert_eq!(close(&b, &sid), NFS4ERR_EXPIRED);
 
-    expire(&a, x);
+    a.end_lease(x);
     a.reap_expired();
     assert_eq!(a.renew(x), Err(NFS4ERR_EXPIRED));
     assert_eq!(close(&a, &sid), NFS4ERR_EXPIRED);
@@ -801,17 +802,22 @@ fn agrees_with_itself(sm: &StateManager) {
     let names = sm.names.lock().unwrap();
     let mut clients = 0;
     let (mut opens, mut closed, mut locks) = (0, 0, 0);
+    let mut by_start = 0;
     for (idx, bucket) in sm.buckets.iter().enumerate() {
         let b = bucket.lock().unwrap();
         for (id, c) in &b.clients {
             assert_eq!(StateManager::bucket_idx(*id), idx);
             assert!(names.by_name[&c.name].clients.contains(id));
+            let entered = [false, true].map(|moved| names.has_start(&c.verifier, moved, *id));
+            by_start += entered.iter().filter(|entered| **entered).count();
+            assert!(c.confirm.is_none() || !entered[1]);
             locks += c.held.locks.len();
             let (o, c) = sm.check_held(*id, &c.held);
             (opens, closed) = (opens + o, closed + c);
         }
         clients += b.clients.len();
     }
+    assert_eq!(names.starts(), by_start, "a verifier of nobody");
     assert_eq!(sm.opens.count(), (opens, opens + closed), "opens of nobody");
     assert_eq!(sm.locks.count(), (locks, locks), "locks of nobody");
     let (mut named, mut pending) = (0, 0);
@@ -936,7 +942,7 @@ fn clients_follow_the_rfc() {
                 9 => {
                     // The lease of a client ends.
                     if let Some(i) = confirmed.iter().position(|c| c.id == id) {
-                        expire(&sm, id);
+                        sm.end_lease(id);
                         sm.reap_expired();
                         confirmed.remove(i);
                         pending.retain(|p| p.id != id);
@@ -1016,8 +1022,8 @@ fn confirmed_client(sm: &StateManager, name: &[u8]) -> u64 {
 #[test]
 fn grace_reclaim_open_accepted() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
-    assert!(sm.in_grace());
+    begin_grace(&sm, LEASE_DURATION);
+    assert!(sm.in_grace(&VOL));
     let cid = confirmed_client(&sm, b"c1");
     // Reclaim during grace: granted.
     let rec = sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, true).unwrap();
@@ -1028,7 +1034,7 @@ fn grace_reclaim_open_accepted() {
 #[test]
 fn grace_new_open_rejected() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid = confirmed_client(&sm, b"c1");
     let err = sm
         .open(1, cid, b"o".to_vec(), key(7), 3, 0, false)
@@ -1039,7 +1045,7 @@ fn grace_new_open_rejected() {
 #[test]
 fn no_grace_reclaim_open_rejected() {
     let sm = StateManager::new();
-    assert!(!sm.in_grace());
+    assert!(!sm.in_grace(&VOL));
     let cid = confirmed_client(&sm, b"c1");
     let err = sm
         .open(1, cid, b"o".to_vec(), key(7), 3, 0, true)
@@ -1050,11 +1056,11 @@ fn no_grace_reclaim_open_rejected() {
 #[test]
 fn grace_expiry_resumes_normal_opens() {
     let sm = StateManager::new();
-    sm.enter_grace_period_for(Duration::from_millis(50));
+    begin_grace(&sm, Duration::from_millis(50));
     let cid = confirmed_client(&sm, b"c1");
     assert!(sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).is_err());
     std::thread::sleep(Duration::from_millis(80));
-    assert!(!sm.in_grace());
+    assert!(!sm.in_grace(&VOL));
     // Grace over: normal open works, reclaim is rejected.
     sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).unwrap();
     let err = sm
@@ -1068,7 +1074,7 @@ fn grace_reclaim_skips_share_conflicts() {
     // Post-restart there is nothing to conflict with: two clients
     // reclaiming mutually conflicting opens both succeed.
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid1 = confirmed_client(&sm, b"c1");
     let cid2 = confirmed_client(&sm, b"c2");
     sm.open(1, cid1, b"o1".to_vec(), key(7), 2, 2, true)
@@ -1080,7 +1086,7 @@ fn grace_reclaim_skips_share_conflicts() {
 #[test]
 fn grace_lock_reclaim_rules() {
     let sm = StateManager::new();
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     let cid = confirmed_client(&sm, b"c1");
     let reclaim = |n, locker: Locker, offset| {
         let args = range(locker, key(7), 2, offset, 9);
@@ -1107,7 +1113,7 @@ fn grace_lock_reclaim_rules() {
     assert_eq!(more(7, 40), status(NFS4ERR_GRACE));
     let new = range(new_owner(&open, b"l2", 1), key(7), 2, 60, 9);
     assert_eq!(sm.lock_step(3, new), status(NFS4ERR_GRACE));
-    sm.exit_grace_period();
+    assert!(sm.end_grace(&VOL));
     let late = new_owner(&open, b"l3", 1);
     assert_eq!(reclaim(3, late, 80), status(NFS4ERR_NO_GRACE));
     let late = reclaim(7, Locker::Existing(&id), 80);
@@ -1190,13 +1196,7 @@ fn volumes_do_not_conflict() {
         id
     };
     let (c1, c2) = (client(1), client(2));
-    let (x, y) = (
-        key(7),
-        FileKey {
-            volume: [8; 16],
-            ino: 7,
-        },
-    );
+    let (x, y) = (key(7), FileKey::live([8; 16], 7));
     // c1 has X/7 open and denies everybody else everything.
     let all = sm.open(1, c1, b"o".to_vec(), x, 3, 3, false).unwrap();
     assert!(sm.open(1, c2, b"o".to_vec(), x, 1, 0, false).is_err());
@@ -1206,6 +1206,28 @@ fn volumes_do_not_conflict() {
     lock(c1, x).unwrap();
     assert!(matches!(lock(c2, x), Err(NfsError::LockDenied(_))));
     lock(c2, y).unwrap();
+}
+
+/// The same with a file in a snapshot and the live one.
+#[test]
+fn snapshots_do_not_conflict() {
+    let sm = StateManager::new();
+    let (c1, c2) = (client(&sm, [1; 8], vec![1]), client(&sm, [2; 8], vec![2]));
+    let live = FileKey::live([9; 16], 1 << 32 | 7);
+    let snap = |snap| FileKey {
+        snap,
+        ..FileKey::live([9; 16], 7)
+    };
+    for (n, file) in [(1, live), (2, snap(1)), (3, snap(2))] {
+        sm.open(n, c1, b"o".to_vec(), file, 1, 3, false).unwrap();
+        assert!(sm.open(1, c2, b"o".to_vec(), file, 1, 0, false).is_err());
+    }
+    let files = sm.opens_of(&[9; 16]);
+    assert_eq!(files.len(), 3);
+    for o in files {
+        lock_at(&sm, c1, b"l", o.file, 1, 0, 9).unwrap();
+    }
+    assert_eq!(sm.locks_of(&[9; 16]).len(), 3);
 }
 
 /// The WAL, the tail stream and the state a move hands over hold these bytes.
@@ -1219,10 +1241,11 @@ fn record_bytes() {
     let clientid = 0x1122334455667788;
     let file = FileKey {
         volume: *b"the volume's ID.",
+        snap: 0x0a0b0c0d,
         ino: 0x99aabbccddeeff00,
     };
     let owner = b"own".to_vec();
-    let records: [(StateLogRecord, &[u8]); 9] = [
+    let records: [(StateLogRecord, &[u8]); 10] = [
         (
             StateLogRecord::ClientConfirmed {
                 clientid,
@@ -1246,7 +1269,7 @@ fn record_bytes() {
                 answer: None,
             },
             b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \x40\0\x01\x02\x03\x04abcdefghijkl\0\0\0\x05\0",
         ),
         (
@@ -1269,7 +1292,7 @@ fn record_bytes() {
                 }),
             },
             b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\x10\x01\x02\x03\x04abcdefghijkl\0\0\0\x05\x01\
               \x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\0\x0a\x01\
               \0\0\0\x10\0\0\0\x20\0\0\0\x0b\0\0\0\0\0\0\0\x0c\0",
@@ -1304,14 +1327,14 @@ fn record_bytes() {
                 open: *b"mnopqrstuvwx",
             }),
             b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
               \x01\x02\x03\x04abcdefghijkl\0\0\0\x05mnopqrstuvwx",
         ),
         (
             StateLogRecord::Lock(LockRecord {
                 clientid,
-                owner,
+                owner: owner.clone(),
                 file,
                 offset: 16,
                 length: u64::MAX,
@@ -1321,7 +1344,7 @@ fn record_bytes() {
                 open: *b"mnopqrstuvwx",
             }),
             b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
-              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              the volume's ID.\x0a\x0b\x0c\x0d\x99\xaa\xbb\xcc\xdd\xee\xff\0\
               \0\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\x02\
               \x01\x02\x03\x04abcdefghijkl\0\0\0\x05mnopqrstuvwx",
         ),
@@ -1335,8 +1358,12 @@ fn record_bytes() {
             b"\x07\x01\x02\x03\x04abcdefghijkl\
               \0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\x03",
         ),
+        (
+            StateLogRecord::ReleaseOwner { clientid, owner },
+            b"\x08\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own",
+        ),
     ];
-    assert_eq!(STATE_VERSION, 5);
+    assert_eq!(STATE_VERSION, 7);
     for (rec, bytes) in records {
         assert_eq!(rec.encode(), bytes, "{rec:?}");
         let (back, used) = StateLogRecord::decode(bytes).unwrap();
@@ -1412,13 +1439,13 @@ fn taking_an_open_back_does_not_search() {
     };
     let empty = cost(&sm);
     // Without the check for conflicts, which is not what this is about.
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     for i in 0..100_000u64 {
         let cid = clients[i as usize % clients.len()];
         let owner = i.to_be_bytes().to_vec();
         sm.open(1, cid, owner, key(i), 3, 0, true).unwrap();
     }
-    sm.exit_grace_period();
+    assert!(sm.end_grace(&VOL));
     let full = cost(&sm);
     let most = empty * 20 + Duration::from_micros(20);
     assert!(full <= most, "{empty:?} without others, {full:?} with");
@@ -1565,7 +1592,7 @@ fn race_for_one_file(sm: &Arc<StateManager>, rounds: u32) -> bool {
                     held.lock().unwrap().remove(&t);
                     match rand(8) {
                         0 => {
-                            expire(&sm, cid);
+                            sm.end_lease(cid);
                             if rand(2) == 0 {
                                 sm.reap_expired();
                             }
@@ -1655,7 +1682,7 @@ fn an_expired_client_gives_way() {
             .unwrap();
     }
     assert!(!is_shared(&sm, new, b"o", 1, (2, 0)));
-    expire(&sm, old);
+    sm.end_lease(old);
     assert!(is_shared(&sm, new, b"o", 1, (2, 0)));
     sm.open(1, new, b"o".to_vec(), key(1), 2, 0, false).unwrap();
     assert!(!sm.client_has_state(old));
@@ -1668,10 +1695,7 @@ fn an_expired_client_gives_way() {
 fn opens_are_found_by_volume() {
     let sm = StateManager::new();
     let cid = client(&sm, [1; 8], b"x".to_vec());
-    let file = |volume: u8, ino| FileKey {
-        volume: [volume; 16],
-        ino,
-    };
+    let file = |volume: u8, ino| FileKey::live([volume; 16], ino);
     let mut ids = Vec::new();
     for volume in 0..200u8 {
         for ino in [0, 5, u64::MAX] {
@@ -1723,7 +1747,7 @@ fn few_idle_owners_are_kept() {
         };
         assert_eq!(close(id), want, "{i}");
     }
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert_eq!(sm.opens.count(), (0, 0));
 }
@@ -2260,13 +2284,168 @@ fn a_client_with_a_step_under_way_does_not_expire() {
         owner: b"o",
     };
     let begun = sm.begin_step(who, 2, Asked::Open(1));
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert!(!is_shared(&sm, other, b"o", 1, (1, 0)));
     assert!(sm.client_has_state(cid));
     drop(begun);
     assert!(is_shared(&sm, other, b"o", 1, (1, 0)));
     assert!(!sm.client_has_state(cid));
+    agrees_with_itself(&sm);
+}
+
+// --- Requests that name a client (item 4.9) ---
+
+/// Whether the client has state once all whose lease is over are gone.
+fn lives(sm: &StateManager, cid: u64) -> bool {
+    sm.reap_expired();
+    sm.client_has_state(cid)
+}
+
+/// A request with any state ID of a client keeps it until the last one ends,
+/// and for a whole lease after that.
+#[test]
+fn a_use_keeps_the_client() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let lock = lock_at(&sm, cid, b"l", key(1), 2, 0, 9).unwrap();
+    let no_range = lock_at(&sm, cid, b"m", key(1), 2, 20, 9).unwrap();
+    let no_range = sm.unlock(None, &no_range, 0, u64::MAX).unwrap();
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let closed = sm.open(1, cid, b"o".to_vec(), key(2), 3, 0, false).unwrap();
+    sm.close(&closed.stateid, 2).unwrap();
+    // The number does not count: item 6.4 looks at it.
+    let old = StateId {
+        seqid: open.seqid.wrapping_sub(1),
+        ..open.clone()
+    };
+    for id in [&open, &lock, &no_range, &closed.stateid, &old] {
+        sm.end_lease(cid);
+        let one = sm.use_state(id).expect("a known ID");
+        let two = sm.use_client(cid).expect("a known client");
+        sm.end_lease(cid);
+        assert!(lives(&sm, cid));
+        drop(one);
+        sm.end_lease(cid);
+        assert!(lives(&sm, cid), "one still runs");
+        drop(two);
+        assert!(lives(&sm, cid), "a whole lease follows");
+    }
+    sm.end_lease(cid);
+    assert!(!lives(&sm, cid));
+    assert!(sm.use_client(cid).is_none());
+    let special = [0, 0xff].map(|byte| StateId {
+        seqid: 0,
+        other: [byte; 12],
+    });
+    for id in [&open, &lock, &special[0], &special[1]] {
+        assert!(sm.use_state(id).is_none());
+    }
+}
+
+/// The client confirms the same start again while a request of it runs.
+#[test]
+fn confirm_of_the_same_start_keeps_running_uses() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    open_of(&sm, cid, key(1)).unwrap();
+    let runs = sm.use_client(cid).unwrap();
+    assert_eq!(client(&sm, [1; 8], b"x".to_vec()), cid);
+    sm.end_lease(cid);
+    assert!(lives(&sm, cid));
+    drop(runs);
+    sm.end_lease(cid);
+    assert!(!lives(&sm, cid));
+}
+
+/// A client that starts again loses its state at once, also while an old request
+/// runs. The end of that one is nothing to the client after it, nor to the same
+/// one if a move brings it back.
+#[test]
+fn a_new_start_ends_what_still_runs() {
+    let sm = StateManager::new();
+    let first = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, first, key(1)).unwrap();
+    let records = sm.export_records();
+    let runs = [(); 2].map(|_| sm.use_state(&open).unwrap());
+    let second = client(&sm, [2; 8], b"x".to_vec());
+    assert!(!sm.client_has_state(first));
+    open_of(&sm, second, key(2)).unwrap();
+    let [one, two] = runs;
+    sm.end_lease(second);
+    drop(one);
+    assert!(!lives(&sm, second));
+
+    sm.import_records(&records);
+    assert_eq!(sm.uses_of(first), 0);
+    let runs = sm.use_state(&open).unwrap();
+    drop(two);
+    assert_eq!(sm.uses_of(first), 1);
+    drop(runs);
+    sm.end_lease(first);
+    assert!(!lives(&sm, first));
+}
+
+/// A READ must not wait for a lock that all clients share.
+#[test]
+fn a_use_takes_no_shared_lock() {
+    let sm = Arc::new(StateManager::new());
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let held = (
+        sm.names.lock().unwrap(),
+        sm.bucket(cid + 1),
+        sm.adopted.lock().unwrap(),
+        sm.log.lock().unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = Arc::clone(&sm);
+    std::thread::spawn(move || {
+        drop(other.use_state(&open).unwrap());
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok());
+    drop(held);
+}
+
+/// Leases that end at once, and somebody who removes clients all the time.
+#[test]
+fn uses_and_the_reaper() {
+    use std::sync::atomic::AtomicBool;
+    /// Also after a panic, or the other thread never ends.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let sm = StateManager::new();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                sm.reap_expired();
+            }
+        });
+        let _over = Over(&over);
+        let (mut uses, mut seqid) = (0, 0);
+        while uses < 20_000 {
+            sm.set_lease(Duration::from_secs(3600));
+            let cid = client(&sm, [1; 8], b"x".to_vec());
+            seqid += 1;
+            let open = sm.open(seqid, cid, b"o".to_vec(), key(1), 3, 0, false);
+            let open = open.unwrap().stateid;
+            sm.set_lease(Duration::ZERO);
+            while let Some(runs) = sm.use_state(&open) {
+                assert!(sm.client_has_state(cid), "removed while a request runs");
+                drop(runs);
+                uses += 1;
+                if uses % 100 == 0 {
+                    sm.reap_expired();
+                }
+            }
+        }
+    });
     agrees_with_itself(&sm);
 }
 
@@ -2324,9 +2503,10 @@ fn a_step_of_a_client_that_was_replaced_changes_nothing() {
 
 // --- Byte-range locks (item 4.6) ---
 
-/// Random LOCKs, LOCKUs and CLOSEs against a table of bytes, where the last one
-/// stands for all behind it. At each step a replay of the log has the same
-/// locks, and so has the next node after a move.
+/// Random LOCKs, LOCKUs, CLOSEs and releases against a table of bytes, where the
+/// last one stands for all behind it. A LOCKT before each LOCK says what that gets
+/// and changes nothing. At each step a replay of the log has the same locks, and so
+/// has the next node after a move.
 #[test]
 fn locks_follow_a_table_of_bytes() {
     const BYTES: u64 = 24;
@@ -2338,13 +2518,7 @@ fn locks_follow_a_table_of_bytes() {
         let end = offset.saturating_add(length).min(BYTES + 1);
         offset as usize..end as usize
     };
-    let files = [
-        key(1),
-        FileKey {
-            volume: [8; 16],
-            ino: 1,
-        },
-    ];
+    let files = [key(1), FileKey::live([8; 16], 1)];
     let mut seed = 3u64;
     let mut rand = move |n: u64| {
         seed ^= seed << 13;
@@ -2375,7 +2549,7 @@ fn locks_follow_a_table_of_bytes() {
         let mut table = Table::new();
         // A client whose lease has ended, while its locks are still there.
         let mut late: Option<usize> = None;
-        for _ in 0..100 {
+        for _ in 0..130 {
             let owner = match late {
                 Some(gone) => (2 * gone + 2) % 6,
                 None => rand(6) as usize,
@@ -2393,7 +2567,7 @@ fn locks_follow_a_table_of_bytes() {
             let bytes = covers(offset, length);
             let action = match late {
                 Some(_) => 0,
-                None => rand(22),
+                None => rand(26),
             };
             match action {
                 0..=11 => {
@@ -2404,6 +2578,16 @@ fn locks_follow_a_table_of_bytes() {
                         *o != owner && *g == f && has[bytes.clone()].iter().any(both)
                     };
                     let refused = table.iter().any(conflicts);
+                    // A LOCK finds the expired client itself if nobody asked.
+                    let asked = (late.is_none() || rand(2) == 0).then(|| {
+                        let held = |sm: &StateManager| {
+                            (sm.log_next_seq(), format!("{:?}", sm.export_records()))
+                        };
+                        let before = held(&sm);
+                        let asked = sm.test_lock(cid, &name, files[f], kind, offset, length);
+                        assert!(late.is_some() || held(&sm) == before);
+                        asked
+                    });
                     let known = table.get(&(owner, f)).cloned();
                     let known = known.filter(|_| rand(2) == 0);
                     let mut via = None;
@@ -2443,6 +2627,9 @@ fn locks_follow_a_table_of_bytes() {
                         }
                         got
                     };
+                    if let Some(asked) = asked {
+                        assert_eq!(asked, got.clone().map(drop));
+                    }
                     match got {
                         Ok(id) => {
                             assert!(!refused);
@@ -2504,11 +2691,38 @@ fn locks_follow_a_table_of_bytes() {
                     // The lease of a client ends, and the next LOCK is that of
                     // another one for the whole file.
                     let gone = rand(3) as usize;
-                    expire(&sm, clients[gone]);
+                    sm.end_lease(clients[gone]);
                     table.retain(|(o, _), _| o / 2 != gone);
                     opens.retain(|(o, _), _| o / 2 != gone);
                     late = Some(gone);
                     continue;
+                }
+                20..=23 => {
+                    // Often it unlocks all in a file first.
+                    for f in (0..2).filter(|_| rand(2) == 0) {
+                        if let Some((id, has, _)) = table.get_mut(&(owner, f)) {
+                            let n = of_locks[owner].wrapping_add(1);
+                            *id = sm.unlock_step(n, id, 0, u64::MAX).unwrap();
+                            has.fill(0);
+                            (of_locks[owner], logged[owner]) = (n, n);
+                        }
+                    }
+                    let of_owner = |((o, _), _): &(&(usize, usize), &_)| *o == owner;
+                    let has: Vec<&Bytes> =
+                        table.iter().filter(of_owner).map(|(_, l)| &l.1).collect();
+                    let held = has.iter().any(|has| has.iter().any(|b| *b != 0));
+                    let (what, known) = (["released", "held"][held as usize], !has.is_empty());
+                    *seen.entry(what).or_default() += known as u32;
+                    let before = sm.log_next_seq();
+                    let got = sm.release_owner(cid, &name);
+                    if held {
+                        assert_eq!(got, status(NFS4ERR_LOCKS_HELD));
+                    } else {
+                        assert_eq!(got, Ok(()));
+                        table.retain(|(o, _), _| *o != owner);
+                    }
+                    let records = sm.log_next_seq() - before;
+                    assert_eq!(records, (known && !held) as u64);
                 }
                 _ => {
                     // The next node has the same, and goes on.
@@ -2568,7 +2782,9 @@ fn locks_follow_a_table_of_bytes() {
         agrees_with_itself(&sm);
         assert!(clients.iter().all(|c| !sm.client_has_state(*c)));
     }
-    for what in ["granted", "existing", "denied", "split", "empty", "closed"] {
+    for what in [
+        "granted", "existing", "denied", "split", "empty", "closed", "released", "held",
+    ] {
         assert!(seen[what] > 300, "{seen:?}");
     }
 }
@@ -2591,7 +2807,7 @@ fn ranges_at_the_last_bytes() {
     assert_eq!(found.collect::<Vec<_>>(), [(a, 0, 0), (b, 0, last)]);
 }
 
-/// LOCK and LOCKU look at the locks of their file and at no other client:
+/// LOCK, LOCKU and LOCKT look at the locks of their file and at no other client:
 /// they work while somebody has the names and all other buckets locked.
 #[test]
 fn a_lock_looks_at_no_other_client() {
@@ -2613,6 +2829,7 @@ fn a_lock_looks_at_no_other_client() {
         let id = sm.lock_step(2, new).unwrap();
         let more = range(Locker::Existing(&id), key(1), 2, 20, 9);
         let id = sm.lock_step(2, more).unwrap();
+        sm.test_lock(me, b"m", key(1), 2, 9, 9).unwrap();
         let _ = tx.send(sm.unlock_step(3, &id, 0, 9));
     });
     done.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
@@ -2888,7 +3105,7 @@ fn a_lock_step_and_the_end_of_its_lock() {
     sm.close(&open, 4).unwrap();
     assert!(sm.locks_of(&key(1).volume).is_empty());
     agrees_with_itself(&sm);
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert_eq!(sm.client_count(), 1);
     let Begun::Run(step) = begun else { panic!() };
@@ -3001,6 +3218,150 @@ fn idle_locks_are_limited() {
     }
 }
 
+/// The ID of every lock, and whether it has a range.
+fn lock_ids(sm: &StateManager) -> Vec<([u8; 12], bool)> {
+    let all = sm.locks_of(&VOL).into_iter();
+    let mut all: Vec<_> = all.map(|l| (l.stateid.other, l.length > 0)).collect();
+    all.sort();
+    all
+}
+
+/// A client that releases its owners keeps an older lock without a range, and so
+/// does whoever follows the log: there the released ones take no place either.
+#[test]
+fn a_release_is_in_the_log() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let id = lock_at(&sm, cid, b"old", key(1), 2, 0, 9).unwrap();
+    let old = sm.unlock(None, &id, 0, 9).unwrap();
+    for i in 0..1_100u32 {
+        let name = i.to_be_bytes();
+        let id = lock_at(&sm, cid, &name, key(2), 2, 0, 9).unwrap();
+        assert_eq!(sm.release_owner(cid, &name), status(NFS4ERR_LOCKS_HELD));
+        sm.unlock(None, &id, 0, 9).unwrap();
+        sm.release_owner(cid, &name).unwrap();
+        // It is unknown now: nothing to release, and its ID is no lock.
+        let next = sm.log_next_seq();
+        sm.release_owner(cid, &name).unwrap();
+        assert_eq!(sm.log_next_seq(), next);
+        assert_eq!(sm.unlock(None, &id, 0, 9), status(NFS4ERR_EXPIRED));
+    }
+    for sm in [&sm, &replayed(&sm)] {
+        assert_eq!(lock_ids(sm), [(old.other, false)]);
+        agrees_with_itself(sm);
+        let again = range(Locker::Existing(&old), key(1), 2, 0, 9);
+        sm.lock(None, again).unwrap();
+    }
+    let gone = sm.release_owner(cid + 1, b"old");
+    assert_eq!(gone, status(NFS4ERR_STALE_CLIENTID));
+}
+
+/// An owner is not released while a step of it runs, which ends as if nobody had
+/// asked.
+#[test]
+fn a_step_under_way_keeps_its_owner() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let new = range(new_owner(&open, b"l", 1), key(1), 2, 0, 9);
+    let id = sm.lock_step(2, new).unwrap();
+    let begin = |n, id: &StateId| {
+        let begun = sm.begin_step(StepOwner::OfLock(id), n, Asked::Lock(n as u64));
+        begun.step().ok().flatten().expect("it runs")
+    };
+    let step = begin(2, &id);
+    assert_eq!(sm.release_owner(cid, b"l"), status(NFS4ERR_DELAY));
+    let id = sm.unlock(Some(step), &id, 0, 9).unwrap();
+    // The lock has no range, so the step is all that keeps the owner.
+    let step = begin(3, &id);
+    assert_eq!(sm.release_owner(cid, b"l"), status(NFS4ERR_DELAY));
+    let again = range(Locker::Existing(&id), key(1), 2, 0, 9);
+    let id = sm.lock(Some(step), again).unwrap();
+    assert_eq!(sm.release_owner(cid, b"l"), status(NFS4ERR_LOCKS_HELD));
+    sm.unlock_step(4, &id, 0, 9).unwrap();
+    sm.release_owner(cid, b"l").unwrap();
+    assert_eq!(sm.locks.count(), (0, 0));
+    agrees_with_itself(&sm);
+}
+
+/// One thread locks and unlocks while another releases the same owner. Nobody
+/// loses a range, and who reads the log ends with the same locks, also where the
+/// places for locks without a range are full.
+#[test]
+fn a_release_beside_locks_of_its_owner() {
+    const ROUNDS: u32 = 5_000;
+    for full in [false, true] {
+        let sm = StateManager::new();
+        sm.keep_log();
+        let cid = client(&sm, [1; 8], b"x".to_vec());
+        for i in 0..if full { 1_024 } else { 0 } {
+            let name = format!("old {i}");
+            let id = lock_at(&sm, cid, name.as_bytes(), key(1), 2, 0, 9).unwrap();
+            sm.unlock(None, &id, 0, 9).unwrap();
+        }
+        let open = open_of(&sm, cid, key(2)).unwrap();
+        std::thread::scope(|s| {
+            let locks = s.spawn(|| {
+                for i in 0..ROUNDS {
+                    let args = range(new_owner(&open, b"l", i), key(2), 2, 0, 9);
+                    let id = sm.lock(None, args).unwrap();
+                    let other = sm.test_lock(cid, b"m", key(2), 2, 0, 9);
+                    assert!(matches!(other, Err(NfsError::LockDenied(_))), "{i}");
+                    sm.unlock(None, &id, 0, 9).unwrap();
+                }
+            });
+            while !locks.is_finished() {
+                let got = sm.release_owner(cid, b"l");
+                assert!(got.is_ok() || got == status(NFS4ERR_LOCKS_HELD), "{got:?}");
+            }
+        });
+        agrees_with_itself(&sm);
+        let other = replayed(&sm);
+        agrees_with_itself(&other);
+        assert_eq!(lock_ids(&other), lock_ids(&sm), "full: {full}");
+    }
+}
+
+/// A release can come while the LOCKU before it waits for the disk, and has not
+/// yet made room among the locks without a range.
+#[cfg(unix)]
+#[test]
+fn a_release_comes_before_the_end_of_a_locku() {
+    use std::io::Read;
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    for i in 0..1_024 {
+        let id = lock_at(&sm, cid, format!("{i}").as_bytes(), key(1), 2, 0, 9).unwrap();
+        sm.unlock(None, &id, 0, 9).unwrap();
+    }
+    let id = lock_at(&sm, cid, b"l", key(2), 2, 0, 9).unwrap();
+    let mut stuck = StuckFile::new("release");
+    sm.set_wal(crate::state_wal::StateWal::open(&stuck.path).unwrap().0);
+    let next = sm.log_next_seq();
+    let until = |seq| {
+        let begin = Instant::now();
+        while sm.log_next_seq() < seq && begin.elapsed() < Duration::from_secs(60) {
+            std::thread::yield_now();
+        }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| sm.unlock(None, &id, 0, 9).unwrap());
+        until(next + 1);
+        s.spawn(|| sm.release_owner(cid, b"l").unwrap());
+        until(next + 2);
+        // Lets the file go on.
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while stuck.out.read(&mut buf).is_ok() {}
+        });
+    });
+    assert_eq!(lock_ids(&sm), lock_ids(&replayed(&sm)));
+    assert_eq!(lock_ids(&sm).len(), 1_023);
+    agrees_with_itself(&sm);
+}
+
 /// A lock for reading needs an open for reading, one for writing an open for
 /// writing (RFC 7530 §16.10.4), in each form and also to reclaim it.
 #[test]
@@ -3010,7 +3371,7 @@ fn a_lock_needs_the_open_mode() {
             let sm = StateManager::new();
             let cid = client(&sm, [1; 8], b"x".to_vec());
             if reclaim {
-                sm.enter_grace_period();
+                begin_grace(&sm, LEASE_DURATION);
             }
             let open = sm.open(1, cid, b"o".to_vec(), key(1), access, 0, reclaim);
             let open = open.unwrap().stateid;
@@ -3107,7 +3468,7 @@ fn a_lock_names_its_open() {
     assert!(sm.locks_of(&key(1).volume).is_empty());
     let gone = status(NFS4ERR_EXPIRED);
     assert_eq!(lock(5, cid, key(1), &open, false), gone);
-    sm.enter_grace_period();
+    begin_grace(&sm, LEASE_DURATION);
     assert_eq!(lock(5, cid, key(1), &open, true), gone);
     agrees_with_itself(&sm);
 }
@@ -3168,12 +3529,12 @@ fn a_repeated_lock_runs_again_elsewhere() {
     // it was refused in it.
     for n in [3, 4] {
         let next = replayed(&sm);
-        next.enter_grace_period();
+        begin_grace(&next, LEASE_DURATION);
         for _ in 0..3 {
             let refused = more(&next, 3, &b);
             assert_eq!(refused, status(NFS4ERR_GRACE));
         }
-        next.exit_grace_period();
+        assert!(next.end_grace(&VOL));
         assert_eq!(more(&next, n, &b).unwrap().seqid, c.seqid + 1);
         assert_eq!(more(&next, n + 1, &b), status(NFS4ERR_OLD_STATEID));
     }

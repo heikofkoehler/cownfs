@@ -147,8 +147,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let _ = std::fs::remove_file(&img);
     let mut fs = format_image(&img, blocks);
     fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = close_image(fs, &img);
     (img, uuid)
 }
 
@@ -354,7 +353,7 @@ pub enum Reply {
     Lock {
         stateid: [u8; 16],
     },
-    /// LOCK4denied: the conflicting lock (status NFS4ERR_DENIED).
+    /// LOCK4denied of LOCK or LOCKT: the conflicting lock (status NFS4ERR_DENIED).
     LockDenied {
         offset: u64,
         length: u64,
@@ -576,9 +575,13 @@ impl Ops {
     }
 
     pub fn read(&mut self, offset: u64, count: u32) {
+        self.read_as(&[0; 16], offset, count);
+    }
+
+    /// READ with this state ID.
+    pub fn read_as(&mut self, stateid: &[u8; 16], offset: u64, count: u32) {
         self.w.u32(nfs4::OP_READ);
-        self.w.u32(0); // stateid seqid
-        self.w.raw(&[0u8; 12]); // stateid other
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(count);
         self.op();
@@ -926,17 +929,25 @@ impl Ops {
     }
 
     pub fn setattr(&mut self, attrs: &[(u32, Vec<u8>)]) {
+        self.setattr_as(&[0; 16], attrs);
+    }
+
+    /// SETATTR with this state ID.
+    pub fn setattr_as(&mut self, stateid: &[u8; 16], attrs: &[(u32, Vec<u8>)]) {
         self.w.u32(nfs4::OP_SETATTR);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.fattr(attrs);
         self.op();
     }
 
     pub fn write(&mut self, offset: u64, stable: u32, data: &[u8]) {
+        self.write_as(&[0; 16], offset, stable, data);
+    }
+
+    /// WRITE with this state ID.
+    pub fn write_as(&mut self, stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) {
         self.w.u32(nfs4::OP_WRITE);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(stable);
         self.w.opaque(data);
@@ -1084,6 +1095,23 @@ impl Ops {
         self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u64(length);
+        self.op();
+    }
+
+    pub fn lockt(&mut self, locktype: u32, offset: u64, length: u64, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_LOCKT);
+        self.w.u32(locktype);
+        self.w.u64(offset);
+        self.w.u64(length);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
+        self.op();
+    }
+
+    pub fn release_lockowner(&mut self, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_RELEASE_LOCKOWNER);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
         self.op();
     }
 
@@ -1394,7 +1422,8 @@ impl NfsClient {
         for _ in 0..n {
             let opnum = r.u32().expect("opnum");
             let status = r.u32().expect("status");
-            if opnum == nfs4::OP_LOCK && status == nfs4::NFS4ERR_DENIED {
+            let locks = [nfs4::OP_LOCK, nfs4::OP_LOCKT].contains(&opnum);
+            if locks && status == nfs4::NFS4ERR_DENIED {
                 out.push(Reply::LockDenied {
                     offset: r.u64().expect("denied offset"),
                     length: r.u64().expect("denied length"),
@@ -1761,5 +1790,8 @@ pub fn make_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8],
 }
 
 pub mod cluster;
+#[path = "../../../churnfs-core/tests/common/image.rs"]
+mod image;
 mod port;
+pub use image::{close_image, forget_lock};
 pub use port::free_port;

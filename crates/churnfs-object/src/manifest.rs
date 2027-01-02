@@ -68,6 +68,7 @@ const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
 const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
 const TAG_LOG: u16 = 19 | TAG_WRITE_CRITICAL;
 const TAG_LOSS: u16 = 20 | TAG_WRITE_CRITICAL;
+const TAG_NAMES: u16 = 21 | TAG_READ_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -284,6 +285,11 @@ pub struct Manifest {
     pub session: u64,
     /// Of the volume. Its keys have it too: see [`ManifestLog`].
     pub uuid: [u8; 16],
+    /// The secret key for the hash of names, by which the directories are
+    /// sorted ([`churnfs_core::siphash`]). The engine makes it, and it never
+    /// changes. All zeros only in the template of a new volume. Not for logs
+    /// or messages.
+    pub name_key: [u8; 16],
     // --- trees and allocators
     pub roots: Roots,
     pub next_inode: u64,
@@ -352,6 +358,7 @@ impl Manifest {
             owner: owner.to_string(),
             session: 0,
             uuid: id.0,
+            name_key: [0; 16],
             roots: Roots::default(),
             next_inode: 0,
             next_snap: 0,
@@ -636,6 +643,10 @@ impl Manifest {
         if self.uuid != prev.uuid {
             return Err("volume identity changed".into());
         }
+        // No name that was there before would be found.
+        if self.name_key != prev.name_key {
+            return Err("the key for the names changed".into());
+        }
         if self.segment_blocks != prev.segment_blocks {
             return Err("segment size changed".into());
         }
@@ -749,6 +760,8 @@ impl Manifest {
         s.str(&self.owner);
         s.u64(self.session);
         section(&mut body, TAG_OWNER, s)?;
+
+        section(&mut body, TAG_NAMES, W(self.name_key.to_vec()))?;
 
         let mut s = W::default();
         for r in [
@@ -918,6 +931,7 @@ impl Manifest {
                     m.session = s.u64()?;
                     owner = true;
                 }
+                TAG_NAMES => m.name_key = s.id()?,
                 TAG_ROOTS => {
                     for root in [
                         &mut m.roots.inodes,
@@ -1042,6 +1056,10 @@ impl Manifest {
         if !seen.contains(&TAG_SNAPSHOTS) {
             return Err(bad("manifest of an older test build without a section \
                  about its snapshots; create the volume again"));
+        }
+        if !seen.contains(&TAG_NAMES) {
+            return Err(bad("manifest of an older test build, whose \
+                 directories have whole names; create the volume again"));
         }
         m.validate().map_err(|e| bad(&e))?;
         Ok(m)
@@ -1515,6 +1533,7 @@ mod tests {
     fn full() -> Manifest {
         let mut m = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         m.generation = 42;
+        m.name_key = *b"the key of names";
         m.epoch = 3;
         m.session = 0x0123_4567_89ab_cdef;
         m.roots.inodes = TreeRoot {
@@ -1646,9 +1665,10 @@ mod tests {
 
     #[test]
     fn without_a_log_nothing_changes() {
-        // That one had the name of the volume, and version 2.
+        // That one had the name of the volume, and version 2, and no key.
         let named = |tag, p: &[u8]| match tag {
             TAG_OWNER => Some(with_name(p, "vol-7")),
+            TAG_NAMES => None,
             _ => Some(p.to_vec()),
         };
         let mut raw = map_sections(&full().encode(), named);
@@ -2005,9 +2025,9 @@ mod tests {
             (full(), "vol-7", 546, 0xefb9_6a77),
         ] {
             let raw = m.encode();
-            assert_eq!(raw.len() + 4 + name.len(), len + 25);
+            assert_eq!(raw.len() + 4 + name.len(), len + 25 + 22);
             let before = |tag, p: &[u8]| match tag {
-                TAG_SNAPSHOTS => None,
+                TAG_SNAPSHOTS | TAG_NAMES => None,
                 TAG_OWNER => Some(with_name(p, name)),
                 _ => Some(p.to_vec()),
             };
@@ -2296,6 +2316,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_without_the_key_for_names_is_refused() {
+        let raw = full().encode();
+        assert_eq!(Manifest::decode(&raw).unwrap().name_key, full().name_key);
+        let with = |new: Option<&[u8]>| {
+            let raw = map_sections(&raw, |tag, p| match tag {
+                TAG_NAMES => new.map(<[u8]>::to_vec),
+                _ => Some(p.to_vec()),
+            });
+            Manifest::decode(&raw).unwrap_err().to_string()
+        };
+        assert!(with(None).contains("older test build, whose directories have whole names"));
+        assert!(with(Some(&[1; 15])).contains("truncated"));
+        with(Some(&[1; 17]));
+        with(Some(&[]));
+    }
+
+    #[test]
     fn a_manifest_without_a_session_is_refused() {
         let raw = full().encode();
         assert_eq!(map_sections(&raw, |_, p| Some(p.to_vec())), raw);
@@ -2489,6 +2526,9 @@ mod tests {
         assert!(n.check_follows(&m).is_err(), "so does a new process of it");
         let mut n = m.next();
         n.generation += 1;
+        assert!(n.check_follows(&m).is_err());
+        let mut n = m.next();
+        n.name_key[15] ^= 1;
         assert!(n.check_follows(&m).is_err());
     }
 

@@ -26,9 +26,9 @@ use crate::state::{
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
-/// Does `op` change the opens or locks in a volume? They are not in its
-/// commits.
-fn changes_locks(op: &Op) -> bool {
+/// Does `op` change the opens or locks in a volume, or say what there is? They are
+/// not in its commits, so none of it counts once the volume has another owner.
+fn uses_locks(op: &Op) -> bool {
     matches!(
         op,
         Op::Open { .. }
@@ -36,6 +36,8 @@ fn changes_locks(op: &Op) -> bool {
             | Op::Close { .. }
             | Op::Lock { .. }
             | Op::LockU { .. }
+            | Op::LockT { .. }
+            | Op::ReleaseLockOwner { .. }
     )
 }
 
@@ -48,6 +50,8 @@ impl Session {
         self.refused = false;
         self.unsettled = None;
         let out = self.run_ops(compound);
+        // `unsettled` has those of a reply that waits.
+        self.in_use.clear();
         // An idle connection keeps no volume open.
         self.reset_fhs();
         out
@@ -91,12 +95,12 @@ impl Session {
     /// it does not run if the earlier one fails. Changes of names and
     /// attributes that follow each other in one volume wait together: if their
     /// commit fails, the results end with the first of them.
-    fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
+    pub(super) fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
         self.pending = None;
         let state = Arc::clone(&self.shared.state);
-        // What succeeded: a change, and one of opens or locks.
+        // What succeeded: a change, and what depends on the opens or locks.
         let (mut done, mut locks) = (false, false);
         for op in ops {
             let reads = only_reads(op);
@@ -129,6 +133,7 @@ impl Session {
                 self.close = true;
                 break;
             }
+            self.keep_client(&state, op);
             // The changes before this one that it joins. Until the two are put
             // together, exactly one of `before` and `pending` has each.
             let before = self.pending.take_if(|_| joins);
@@ -175,9 +180,39 @@ impl Session {
                 break;
             }
             done |= !reads;
-            locks |= changes_locks(op);
+            locks |= uses_locks(op);
         }
         self.check_owner(done, locks, out);
+    }
+
+    /// Keeps the client that `op` names until the reply may be sent (RFC 7530
+    /// §9.5), whether `op` succeeds or not.
+    fn keep_client(&mut self, state: &StateManager, op: &Op) {
+        let used = match op {
+            Op::Read { stateid, .. }
+            | Op::Write { stateid, .. }
+            | Op::SetAttr { stateid, .. }
+            | Op::Close { stateid, .. }
+            | Op::OpenDowngrade { stateid, .. }
+            | Op::LockU { stateid, .. }
+            | Op::Lock {
+                new_lock_owner: true,
+                open_stateid: stateid,
+                ..
+            }
+            | Op::Lock {
+                lock_stateid: stateid,
+                ..
+            } => state.use_state(stateid),
+            Op::Open { clientid, .. }
+            | Op::LockT { clientid, .. }
+            | Op::ReleaseLockOwner { clientid, .. } => state.use_client(*clientid),
+            _ => None,
+        };
+        if let Some(used) = used {
+            self.client = Some(used.client);
+            self.in_use.push(used);
+        }
     }
 
     /// The sequence step of `op`, if it has one: decided here, before anything
@@ -330,7 +365,7 @@ impl Session {
     /// The gate was open when the compound began. It may have closed since,
     /// for example while a read hung, and another node may have changed the
     /// volume. Decide as [`Self::run_each`] says. `done`: a change succeeded;
-    /// `locks`: one of opens or locks.
+    /// `locks`: see [`uses_locks`].
     fn check_owner(&mut self, done: bool, locks: bool, out: &mut Vec<OpResult>) {
         let ticket = self.pending.take();
         if self.close || (ticket.is_none() && self.settled && !locks) {
@@ -342,7 +377,7 @@ impl Session {
             self.refused = used.iter().any(|slot| !slot.serving());
             return;
         }
-        let mut what = Unsettled::new(ticket, used, locks);
+        let mut what = Unsettled::new(ticket, used, locks, std::mem::take(&mut self.in_use));
         let mut verdict = what.verdict(false);
         if matches!(verdict, Verdict::Wait | Verdict::WaitForOwner) {
             if self.may_go_on() {
@@ -356,10 +391,7 @@ impl Session {
         match verdict {
             Verdict::Send(None) => {}
             Verdict::Send(Some(status)) => what.cut(status, out),
-            Verdict::Delay => {
-                what.refuse();
-                self.refused = true;
-            }
+            Verdict::Delay => self.refused = true,
             _ => self.close = true,
         }
     }
@@ -380,10 +412,11 @@ impl Session {
     /// because the namespace root needs no volume.
     fn gate(&mut self, compound: &Compound) -> Option<OpResult> {
         let first = compound.ops.first()?.number();
-        if self.shared.cluster.is_some() || self.shared.slots.only().is_none_or(|s| s.serving()) {
+        if self.shared.cluster.is_some() {
             return None;
         }
-        self.shared.state.health().touch();
+        let slot = self.shared.slots.only().filter(|s| !s.serving())?;
+        self.shared.state.keep_out(&slot.uuid());
         self.refused = true;
         Some(OpResult::err(first, NFS4ERR_DELAY))
     }
@@ -584,7 +617,7 @@ impl Session {
                 mask,
                 ..
             } => self.op_readdir(*cookie, *dircount, *maxcount, mask),
-            Op::Read { offset, count } => self.op_read(*offset, *count),
+            Op::Read { offset, count, .. } => self.op_read(*offset, *count),
             Op::ReadLink => self.op_readlink(),
             Op::Access { access } => self.op_access(*access),
             Op::Open {
@@ -686,7 +719,7 @@ impl Session {
                 }
                 _ => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
             },
-            Op::SetAttr { attrs } => {
+            Op::SetAttr { attrs, .. } => {
                 if !self.writable() {
                     return Self::setattr_err(NFS4ERR_ROFS);
                 }
@@ -696,6 +729,7 @@ impl Session {
                 offset,
                 stable,
                 data,
+                ..
             } => {
                 if !self.writable() {
                     return OpResult::err(OP_WRITE, NFS4ERR_ROFS);
@@ -769,6 +803,14 @@ impl Session {
                 offset,
                 length,
             } => self.op_locku(begun, stateid, *offset, *length),
+            Op::LockT {
+                locktype,
+                offset,
+                length,
+                clientid,
+                owner,
+            } => self.op_lockt(*locktype, *offset, *length, *clientid, owner),
+            Op::ReleaseLockOwner { clientid, owner } => self.op_release_lockowner(*clientid, owner),
             Op::Renew { clientid } => self.op_renew(*clientid),
             Op::ExchangeId {
                 verifier,
@@ -906,14 +948,20 @@ impl Session {
     fn op_setclientid_confirm(&mut self, clientid: u64, verifier: [u8; 8]) -> OpResult {
         let state = &self.shared.state;
         match state.confirm(clientid, verifier, self.cred.uid) {
-            Ok(()) => OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new()),
+            Ok(()) => {
+                self.client = Some(clientid);
+                OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new())
+            }
             Err(status) => OpResult::err(OP_SETCLIENTID_CONFIRM, status),
         }
     }
 
     fn op_renew(&mut self, clientid: u64) -> OpResult {
         match self.shared.state.renew(clientid) {
-            Ok(()) => OpResult::ok(OP_RENEW, Vec::new()),
+            Ok(()) => {
+                self.client = Some(clientid);
+                OpResult::ok(OP_RENEW, Vec::new())
+            }
             Err(status) => OpResult::err(OP_RENEW, status),
         }
     }

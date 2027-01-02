@@ -108,8 +108,33 @@ smoke() {
   check "create 2000 files" bash -c "mkdir '$R/many' && for i in \$(seq 1 2000); do : > '$R/many/f'\$i; done"
   remount
   check "readdir 2000 entries" bash -c "[[ \$(ls -1 '$R/many' | wc -l) -eq 2000 ]]"
+  check "listing while files are removed" list_and_remove "$R/half" 5000
+  check "rm -rf of the rest" bash -c "rm -rf '$R/half' && [[ ! -e '$R/half' ]]"
   check "rm -rf tree" rm -rf "$R"
   check "tree gone" bash -c "[[ ! -e '$R' ]]"
+}
+
+# Remove every second file while the directory is listed: each one must still be
+# seen, once.
+list_and_remove() {
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+d, n = sys.argv[1], int(sys.argv[2])
+os.mkdir(d)
+for i in range(n):
+    open(f"{d}/f{i:05}", "w").close()
+seen = []
+for e in os.scandir(d):
+    seen.append(e.name)
+    if int(e.name[1:]) % 2:
+        os.unlink(e.path)
+want = [f"f{i:05}" for i in range(n)]
+if sorted(seen) != want:
+    sys.exit(f"saw {len(seen)} names, {len(set(seen))} different, of {n}")
+left = len(os.listdir(d))
+if left != (n + 1) // 2:
+    sys.exit(f"{left} files left")
+PY
 }
 
 # ---------------------------------------------------------------------------

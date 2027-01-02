@@ -223,14 +223,22 @@ fn readdir_pagination() {
     let entries = c.readdir_all(&srv.uuid, pg.inode, u32::MAX, &[FATTR4_TYPE]);
     assert_eq!(entries.len(), 10);
 
-    // A cookie past the end yields nothing.
-    let mut ops = Ops::new();
-    ops.putfh(&srv.uuid, pg.inode);
-    ops.readdir(999, 65536, &[FATTR4_TYPE]);
-    let res = c.check_ok(b"readdir-past-end", ops);
-    match &res[1] {
-        Reply::Dir { entries: e, .. } => assert!(e.is_empty()),
-        r => panic!("{r:?}"),
+    // A cookie past the end yields nothing, and one that no entry has what
+    // lies behind it.
+    for (cookie, rest) in [
+        (i64::MAX as u64, 0),
+        (u64::MAX, 0),
+        (3, 10),
+        (cookies[3] + 1, 6),
+    ] {
+        let mut ops = Ops::new();
+        ops.putfh(&srv.uuid, pg.inode);
+        ops.readdir(cookie, 65536, &[FATTR4_TYPE]);
+        let res = c.check_ok(b"readdir-any-cookie", ops);
+        match &res[1] {
+            Reply::Dir { entries: e, eof } => assert_eq!((e.len(), *eof), (rest, true)),
+            r => panic!("{r:?}"),
+        }
     }
 }
 

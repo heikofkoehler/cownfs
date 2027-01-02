@@ -10,10 +10,12 @@ pub(super) type Other = [u8; 12];
 /// Number of parts of each table. Must be a power of two.
 const SHARDS: usize = 64;
 
-/// Sorted by volume, then by file.
+/// Sorted by volume, then by file. Not a [`FileKey`] with the ID, which takes 8
+/// bytes more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key {
     volume: [u8; 16],
+    snap: u32,
     ino: u64,
     pub(super) other: Other,
 }
@@ -22,6 +24,7 @@ impl Key {
     pub(super) fn new(file: FileKey, other: Other) -> Self {
         Key {
             volume: file.volume,
+            snap: file.snap,
             ino: file.ino,
             other,
         }
@@ -30,6 +33,7 @@ impl Key {
     pub(super) fn file(&self) -> FileKey {
         FileKey {
             volume: self.volume,
+            snap: self.snap,
             ino: self.ino,
         }
     }
@@ -79,16 +83,16 @@ pub(super) fn of_file<T>(
     files.range(Key::new(file, [0; 12])..=Key::new(file, [0xff; 12]))
 }
 
-/// The entries of a volume.
+/// The entries of a volume, also those of files in its snapshots.
 pub(super) fn of_volume<'a, T>(
     files: &'a BTreeMap<Key, T>,
     volume: &[u8; 16],
 ) -> impl Iterator<Item = (&'a Key, &'a T)> {
-    let at = |ino, byte| {
+    let at = |snap, ino, byte| {
         let volume = *volume;
-        Key::new(FileKey { volume, ino }, [byte; 12])
+        Key::new(FileKey { volume, snap, ino }, [byte; 12])
     };
-    files.range(at(0, 0)..=at(u64::MAX, 0xff))
+    files.range(at(0, 0, 0)..=at(u32::MAX, u64::MAX, 0xff))
 }
 
 /// The number of a state ID after the next change. 0 is that of a new one.

@@ -99,8 +99,7 @@ fn server_exits_when_a_rename_fails_halfway() {
         inos.push(ino);
     }
     fs.commit().unwrap();
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = common::close_image(fs, &img);
     let source = inos[10];
 
     // Damage a leaf of the extent tree and rename a file over one in it. The
@@ -184,8 +183,7 @@ fn a_truncate_on_a_full_disk_gets_through() {
         }
         fs.commit().unwrap();
     }
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = common::close_image(fs, &img);
 
     let (mut server, addr) = start(&img, &[]);
     let mut c = NfsClient::connect(&addr);

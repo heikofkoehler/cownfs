@@ -77,6 +77,27 @@ impl StateWal {
         Ok((Self { file }, Some((server_id, boot_gen))))
     }
 
+    /// Take up the WAL when a server starts, before the first request: replay
+    /// it, or begin it if it is new. `existing`: [`Self::open`] found a header.
+    ///
+    /// `lost`: the volume may have lost changes that clients were told of, and no
+    /// grace period is complete since. Then an old WAL is emptied. With a lock
+    /// from it a client would go on in a file that went back in time, and it
+    /// would never ask for the lock again, so nobody could refuse it. Without
+    /// the WAL all clients reclaim, and get their opens back but not their locks.
+    pub fn begin(
+        &mut self,
+        state: &StateManager,
+        existing: bool,
+        lost: bool,
+    ) -> std::io::Result<Option<Replayed>> {
+        if existing && !lost {
+            return self.replay(state).map(Some);
+        }
+        self.write_header(state.server_id(), state.boot_gen())?;
+        Ok(None)
+    }
+
     /// Write the header (for a new WAL). Must be called before any record is
     /// written if the WAL was newly created.
     pub fn write_header(&mut self, server_id: u32, boot_gen: u32) -> std::io::Result<()> {
@@ -279,7 +300,9 @@ impl Drop for WalWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfs4::{StateId, WRITE_LT};
     use crate::slot::FileKey;
+    use crate::state::{LockArgs, Locker};
     use std::path::PathBuf;
 
     fn path(name: &str) -> PathBuf {
@@ -290,7 +313,7 @@ mod tests {
 
     fn file(volume: u8, ino: u64) -> FileKey {
         let volume = [volume; 16];
-        FileKey { volume, ino }
+        FileKey::live(volume, ino)
     }
 
     /// A server that writes the WAL at `path`, with a client.
@@ -305,7 +328,7 @@ mod tests {
         (sm, cid)
     }
 
-    fn open(sm: &StateManager, cid: u64, n: u32, f: FileKey) -> crate::nfs4::StateId {
+    fn open(sm: &StateManager, cid: u64, n: u32, f: FileKey) -> StateId {
         let o = sm.open(n, cid, b"o".to_vec(), f, 3, 0, false);
         o.unwrap().stateid
     }
@@ -355,6 +378,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A release is in the file when the client hears of it. If its record is cut,
+    /// the lock without a range is back and all else is as it was.
+    #[test]
+    fn a_release_is_stored() {
+        let path = path("release");
+        let (sm, cid) = server(&path);
+        let lock = |ino| {
+            let f = file(7, ino);
+            let open = open(&sm, cid, ino as u32, f);
+            let locker = Locker::New {
+                open: &open,
+                client: None,
+                owner: &[ino as u8],
+                seqid: 0,
+            };
+            let args = LockArgs {
+                locker,
+                file: f,
+                locktype: WRITE_LT,
+                offset: 0,
+                length: 9,
+                reclaim: false,
+            };
+            sm.lock(None, args).unwrap()
+        };
+        let (held, idle) = (lock(1), lock(2));
+        sm.unlock(None, &idle, 0, 9).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        sm.release_owner(cid, &[2]).unwrap();
+        let all = std::fs::read(&path).unwrap();
+        drop(sm);
+        assert!(all.len() as u64 > before);
+        for len in before..=all.len() as u64 {
+            std::fs::write(&path, &all[..len as usize]).unwrap();
+            let (sm, _, got) = replay(&path);
+            let whole = len == all.len() as u64;
+            assert_eq!(got.records, 6 + whole as usize);
+            let locks = sm.locks_of(&[7; 16]).into_iter();
+            let mut locks: Vec<_> = locks.map(|l| (l.stateid.other, l.length)).collect();
+            locks.sort_by_key(|(_, length)| *length);
+            assert_eq!(locks.pop(), Some((held.other, 9)));
+            let left = (!whole).then_some((idle.other, 0));
+            assert_eq!(locks, Vec::from_iter(left));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn another_version_is_refused_and_left_alone() {
         let path = path("version");
@@ -364,13 +434,45 @@ mod tests {
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(
             e,
-            "open state of version 1, this build reads 5: \
+            "open state of version 1, this build reads 7: \
              delete the file or start the build that wrote it"
         );
         assert_eq!(std::fs::read(&path).unwrap(), old);
         std::fs::write(&path, [9; 60]).unwrap();
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(e, "not a state WAL");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// After a loss nothing of the WAL is used, and it stays away: the start after
+    /// the next one must not bring it back.
+    #[test]
+    fn a_loss_empties_the_wal() {
+        let path = path("loss");
+        let (sm, cid) = server(&path);
+        let old = open(&sm, cid, 1, file(7, 1));
+        drop(sm);
+        let start = |lost| {
+            let (mut wal, existing) = StateWal::open(&path).unwrap();
+            let sm = StateManager::new();
+            let got = wal.begin(&sm, existing.is_some(), lost).unwrap();
+            sm.set_wal(wal);
+            (sm, got.map(|got| got.records))
+        };
+        let (sm, got) = start(false);
+        assert!(got == Some(2) && sm.find_open(&old).is_some());
+        drop(sm);
+        let (sm, got) = start(true);
+        assert!(got.is_none() && sm.find_open(&old).is_none());
+        assert_eq!(sm.client_count(), 0);
+        let (cid, confirm) = sm.setclientid([2; 8], b"c".to_vec(), 0).unwrap();
+        sm.confirm(cid, confirm, 0).unwrap();
+        let new = open(&sm, cid, 1, file(7, 2));
+        drop(sm);
+        let (sm, got) = start(false);
+        assert!(got == Some(2) && sm.find_open(&new).is_some());
+        assert!(sm.find_open(&old).is_none());
+        drop(sm);
         let _ = std::fs::remove_file(&path);
     }
 

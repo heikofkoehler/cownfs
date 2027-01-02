@@ -10,8 +10,8 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
-3.28a, 3.36a, 4.7, 4.11a and V5.1. Being built or reviewed: 3.36b, 3.37, 3.40, 4.9, 4.10 and 4.23. The work runs in
+gate still needs four green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
+3.28a, 3.36a, 3.40, 4.7 to 4.10, 4.11a and V5.1. Being built or reviewed: 3.36b, 3.37, 3.39a, 4.23, 5.6, 5.7 and V3.4. The work runs in
 [lanes](#lanes).
 
 ## The plan at a glance
@@ -24,10 +24,10 @@ are [below](#milestones-in-detail).
 | | Goal | Gate, in short | Waves | State |
 |---|---|---|---|---|
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
-| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
+| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 3 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
 | **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–11 merged, 12 and 13 running |
-| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.6, 4.12 and 4.18 merged |
+| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.10, 4.11a, 4.12, 4.18 and 4.20 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.5, 5.16, 5.17, 5.23 and V4.2 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS; a host without a right gets nothing | 24–31 | Open |
@@ -64,14 +64,14 @@ that change a stored format.
 | 9 | merged | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
-| 12 | merged: 5.16, V4.2, 3.36a, 4.7; **running**: 3.36b | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | merged: 3.28a, V5.1; **running**: 3.37, 3.40, 4.10, 4.23 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
-| 14 | **running**: 4.9 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
+| 12 | merged: 5.16, V4.2, 3.36a, 4.7; **running**: 3.36b, 5.7 | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
+| 13 | merged: 3.28a, 3.40, 4.10, V5.1; **running**: 3.37, 4.23, 5.6 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
+| 14 | merged: 4.9 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
-| 16 | 4.11a merged | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
+| 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
-| 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
+| 19 | **running**: V3.4 | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
 | 20 | 4.20 merged | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
 | 22 | open | M5, M6 | 5.22a Scale gate: one volume; 5.22b Scale gate: many volumes and forks; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
@@ -187,10 +187,10 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 4.5 Open state 2 of 2 | merged | M3 |
 | 4.6 Lock range table | merged | M3 |
-| 4.7 Lock operations | – | M3 |
-| 4.9 Lease renewal | – | M3 |
-| 4.10 Grace period per volume | 3.36a, 4.7 | M3 |
-| 4.8 LOCKT, RELEASE_LOCKOWNER | – | M4 |
+| 4.7 Lock operations | merged | M3 |
+| 4.9 Lease renewal | merged | M3 |
+| 4.10 Grace period per volume | merged | M3 |
+| 4.8 LOCKT, RELEASE_LOCKOWNER | merged | M4 |
 | 4.11a Questions to the Linux client: fake server and today's referrals | – | M4 |
 | 4.11b Kernel tests, the rest | 3.37, 4.8, 4.9, 4.10, 4.11a | M4 |
 | 4.20 10,000 connections | – | M4 |
@@ -224,7 +224,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.37 Local log 4 of 5 | 3.36a; merges after 3.36b | M3 |
 | 3.39a Fault tests: tools | – | M3 |
 | 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
-| 3.40 Memory when reading back | – | M3 |
+| 3.40 Memory when reading back | merged | M3 |
 | 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
 | 3.28a M3 measurement: tools | – | M3 |
@@ -386,7 +386,7 @@ any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
 volume scale design, on the same day, decision 16 on 2026-12-31, and on 2027-01-01
-decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. No question is open.
+decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. Question 28 is open; it needs an answer before 5.19.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -417,6 +417,7 @@ decisions 17 to 26 and a new answer to 13. Decision 27 is from 2027-01-02. No qu
 | 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. Our reading of bytes: what files and checkpoints still need, shared data once. The bucket can hold up to about four times as much until it is cleaned. Our addition: an operator can also limit what each fork of a volume may hold with everything below it, so that one runaway workspace does not use up the tree. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
 | 26 | How does a client prove that it may use a volume? | **With a key for each host** (owner, 2027-01-01): "go with TLS client certificates, WireGuard as the fallback", "go with one key per host" and "go with both, rights per volume tree and limiting user IDs". What the owner agreed to with these words: the host mounts the volumes, and sandboxes never see the key. A key gets read-only or read-write access to certain trees, and forks inherit that. The server limits which user IDs a host may claim. No Kerberos: "to heavy weight and centralized". When: "Yes, after the trial". Our proposals: the limit is a range, and an ID outside it is refused, not mapped; the nearest volume above that has a list decides; volumes without a list stay open until the operator closes the cluster; a right that is withdrawn is gone on all nodes normally after 5 s, at most after about 20 s. How: [access design](access-design.md) | M7 |
 | 27 | Must a round of work be merged before the next one starts? | **No** (owner, 2027-01-02). Asked whether to "work in parallel lanes, overlap the rounds and split the GitHub test job", he said "Yes, tell the main session to do all three". As it was put to him: the lanes are the NFS side, the storage engine, and packaging and tooling; a lane starts its next item once what that needs is ready; the next work is designed and built while the present one is tested and merged. Real dependencies keep their order. No item is dropped or moved for it, no machine is rented, and there are no fewer reviews. The rules and the order [in the lanes](#lanes) are ours | Nothing |
+| 28 | May a listing give the files of a large directory in random order, also for their data? | **Open.** Since 5.7 `ls -l`, `rm -r` or a copy of a directory that is larger than the cache reads inodes and data in random places ([figures](benchmark.md#directories)). The other way is a second record for each name, in the order of creation, for listings only, as btrfs has: more bytes for each name and more work for each create, rename and remove. Recommendation: keep one record, and decide with the figures of 5.22a, after 5.6 and 5.8 have made it cheaper. After the freeze a second record needs a migration | M5 |
 
 ## Milestones in detail
 
@@ -456,7 +457,7 @@ files, corruption after a crash.
 
 All items are merged. Of the gate, the seven nights are open. Only nights count in
 which [nightly.yml](../.github/workflows/nightly.yml) ran the acknowledgement check
-and passed: two so far, 2026-12-31 (the first with that check) and 2027-01-01.
+and passed: three so far, 2026-12-31 (the first with that check), 2027-01-01 and 2027-01-02.
 
 | Item | Size |
 |---|---|
@@ -639,7 +640,7 @@ the volumes switched off where there are more than 4,000.
 |---|---|---|
 | An open volume at rest takes at most 16 KB: 250,000 in 4 GiB | 9 KB, without its threads | 4.19 |
 | One that was used is back at 16 KB a few minutes later | keeps up to 8 MB after reading 5,000 files | V2.8 |
-| The busy ones share a fixed budget, 8 GiB by default | no common limit: up to 256 MB of unsaved data and 40,000 tree nodes each, and 2 MB for the first write | 4.15 |
+| The busy ones share a fixed budget, 8 GiB by default | no common limit: up to 256 MB of unsaved data and 40,000 tree nodes each | 4.15 |
 | Number of threads does not depend on the number of volumes | 2 per volume. 4,000 idle volumes keep 7.5 cores busy; macOS refuses 10,000 | 4.19 |
 | No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 16 to 28 per volume in the first half hour | 4.19 |
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
@@ -704,6 +705,7 @@ All rows run again in 5.22a. A row that a later change of the format touches run
 | Manifest size stays flat over 10,000 commits with a reader pin | in-memory store | commit loop on RustFS |
 | 40,000 one-file commits end in under 1,000 objects | in-memory store: about 735, each night (5.5) | list the bucket after the 80,000-file unpack |
 | 10 million files; one million names listed with work proportional to their number | large-volume store, count node reads | one million files through the project's client; 100,000 names through a kernel client while another deletes |
+| `ls -l` and `rm -r` of one directory with one million files that were made in the order of their names: no target yet, the figures are for question 28 | `listing_cost`, count segments fetched per file | the same through a kernel client |
 | Deleting a 100 GiB file never delays others by more than 1 s; a sparse 1 PiB file goes in under 1 s | large-volume store | sparse and 20 GB files |
 | Extent node bytes: sequential at least 2.5 times fewer; small files and random overwrites at most 5% more | large-volume store | no |
 | Check of 100 million blocks in under 500 MB of memory; fewer blocks if building takes too long | large-volume store | filled volume |
@@ -802,8 +804,9 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([benchmark.md](benchmark.md#reading-ahead)).
 - `fio` over a mounted volume was never run to measure
   ([how to](benchmark.md#fio-over-a-mount)).
-- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The test
-  exists, but no machine with 16 cores has run it, and CI skips it.
+- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The
+  measurement exists (`p4_parallel_reads_scale`, by hand only), but no machine with
+  16 cores has run it. CI checks that 16 reads are in the device at once.
 
 **Tests and CI**
 

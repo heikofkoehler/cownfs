@@ -411,7 +411,9 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "move: hand off $OLD -> $TO" "${CDC[@]}" exec "$OLD" curl -fsS -X POST "http://127.0.0.1:3049/handoff?to=$TO"
   step "move: $TO serves"                    wait_owner 30 "$TO"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "move: faster than T + margin"        test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock, see the same step with --namespace.
+  step "move: $TO was named as the next owner, and did not wait" bash -c \
+    "${CDC[*]} logs --no-log-prefix $TO | grep '^took over .* (planned move)'"
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
@@ -494,7 +496,10 @@ if [[ $NS -eq 1 ]]; then
     "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=b&to=$FREE"
   step "ns: $FREE serves /b" wait_ns_owner b 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock: the old owner commits first, which takes longer on a slow
+  # machine. The new one says whether it was named, or waited T + margin.
+  step "ns: $FREE was named as the next owner, and did not wait" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep ' at /b (planned move)'"
   step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
     "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"

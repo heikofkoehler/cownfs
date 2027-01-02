@@ -1,6 +1,9 @@
 //! Every program explains itself and refuses arguments it does not know,
 //! before it touches a file.
 
+#[path = "../../churnfs-core/tests/common/image.rs"]
+mod image;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -93,7 +96,7 @@ fn every_program_has_help_and_knows_its_arguments() {
 fn names_and_values_may_start_with_a_dash() {
     let dir = dir("dash");
     let img = dir.join("a.img");
-    drop(Fs::format(&img, 512).unwrap());
+    image::close_image(Fs::format(&img, 512).unwrap(), &img);
     let run = |program: &str, args: &[&str]| {
         let img = img.to_str().unwrap();
         let args = args.iter().map(|a| if *a == "IMG" { img } else { a });

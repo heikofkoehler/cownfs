@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::{NFS4ERR_RECLAIM_BAD, NFS4ERR_STALE_STATEID, WRITE_LT};
 use churnfs_object::{open_volume, Bucket, S3Bucket, VolumeId, VolumeKeys};
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
@@ -98,9 +99,12 @@ impl Server {
         let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_churnfs-server")));
+        if !extra.contains(&"--grace-period-secs") {
+            cmd.args(["--grace-period-secs", "0"]);
+        }
         let child = cmd
             .env("AWS_ENDPOINT_URL", store)
-            .args(["--node-id", node, "--grace-period-secs", "0"])
+            .args(["--node-id", node])
             .args(extra)
             .arg(uri)
             .arg(addr.to_string())
@@ -458,6 +462,106 @@ fn standby_takes_over_after_the_owner_dies() {
     let mut cc = NfsClient::connect(&c.addr);
     let ino = lookup_ino(&mut cc, &uuid, b"before");
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+/// A server with `--state-wal` starts again, and its volume may have lost changes
+/// that clients were told of. Then a lock from the WAL is worth nothing: the
+/// client reclaims, and gets its open back but not the lock. No server of this
+/// version writes the mark of a log that says so, so the test does.
+#[test]
+fn a_lock_in_the_wal_does_not_outlive_a_loss() {
+    let root = format!("p70w-{}", std::process::id());
+    let uri = format!("s3://{}/{root}/vol1", bucket());
+    if !store_available(&uri) {
+        return;
+    }
+    let wal = std::env::temp_dir().join(format!("{root}.wal"));
+    let _ = std::fs::remove_file(&wal);
+    let flags = [FAST, &["--state-wal", wal.to_str().unwrap()]].concat();
+    let stop = |mut s: Server| {
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    };
+    let lock = |open: &[u8; 16], uuid: &[u8; 16], ino, client, reclaim| {
+        let mut ops = Ops::new();
+        ops.putfh(uuid, ino);
+        ops.lock_new_reclaim(2, client, WRITE_LT, 0, 10, open, b"l", reclaim);
+        ops
+    };
+    let unlock = |c: &mut NfsClient, n, id: &[u8; 16], at| {
+        let mut ops = Ops::new();
+        ops.locku(WRITE_LT, n, id, at, 1);
+        c.call(b"locku", ops).1.pop().unwrap()
+    };
+
+    let a = Server::start_with(&uri, "node-a", &flags);
+    let mut c = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut c);
+    let ino = write_file(&mut c, &uuid, b"f", b"data");
+    let client = establish_client(&mut c, b"w");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.open_step(1, client, b"o", 3, 0, 0, &[], 0, b"f");
+    let Reply::Open { stateid: open } = c.check_ok(b"open", ops)[1] else {
+        panic!("no open")
+    };
+    let locked = c.check_ok(b"lock", lock(&open, &uuid, ino, client, false));
+    let Reply::Lock { stateid: locked } = locked[1] else {
+        panic!("no lock")
+    };
+    stop(a);
+
+    // Without a loss the lock goes on.
+    let b = Server::start_with(&uri, "node-b", &flags);
+    let mut c = NfsClient::connect(&b.addr);
+    let Reply::Lock { stateid: locked } = unlock(&mut c, 1, &locked, 9) else {
+        panic!("the lock is gone")
+    };
+    stop(b);
+
+    let store = S3Bucket::connect(
+        &endpoint(),
+        &bucket(),
+        "us-east-1",
+        "minioadmin",
+        "minioadmin",
+    );
+    let store: Arc<dyn Bucket> = Arc::new(store.unwrap());
+    let keys = VolumeKeys::new(&root, VolumeId(uuid)).unwrap();
+    let log = churnfs_object::ManifestLog::in_bucket(store, &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut marked = head.next();
+    marked.log = Some(churnfs_object::manifest::LogMark {
+        log: [7; 16],
+        epoch: head.epoch,
+        seq: 1,
+        change: head.change_counter,
+        time: 1_700_000_000,
+    });
+    log.commit(&head, &marked).unwrap();
+
+    let in_grace = [&flags[..], &["--grace-period-secs", "3600"]].concat();
+    let d = Server::start_with(&uri, "node-c", &in_grace);
+    assert!(log.head(0).unwrap().unwrap().loss.unwrap().open);
+    let mut c = NfsClient::connect(&d.addr);
+    let status = |reply: Reply| match reply {
+        Reply::Err(status) => status,
+        r => panic!("{r:?}"),
+    };
+    let got = status(unlock(&mut c, 2, &locked, 5));
+    assert_eq!(got, NFS4ERR_STALE_STATEID);
+    let client = establish_client(&mut c, b"w");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.open_reclaim(client, b"o", 3);
+    let Reply::Open { stateid: open } = c.check_ok(b"reclaim", ops)[1] else {
+        panic!("no open")
+    };
+    let mut reclaim = c.call(b"lock", lock(&open, &uuid, ino, client, true)).1;
+    assert_eq!(status(reclaim.pop().unwrap()), NFS4ERR_RECLAIM_BAD);
+    drop(c);
+    stop(d);
+    let _ = std::fs::remove_file(&wal);
 }
 
 /// Passes connections on to the store, until it is cut.
