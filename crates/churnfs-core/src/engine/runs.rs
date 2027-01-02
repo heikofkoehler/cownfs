@@ -619,8 +619,10 @@ fn a_piece_without_space_changes_no_block() {
         (&[(0, 1), (1, 1), (2, 1), (3, 1)], (0, 4), false),
         (&[(0, 1), (1, 1), (2, 1), (3, 1)], (1, 3), true),
     ];
-    const WINDOWS: u64 = 31;
-    let mut refused = [0; 7];
+    /// The window, and how many entries the file has before the piece. The last
+    /// leaf of the last one is full, so one entry more splits it.
+    const PLACES: [(u64, usize); 3] = [(0, 90), (15, 90), (30, 124)];
+    let (mut refused, mut most) = ([0; 7], [0; 3]);
     for (volume, c) in [false, true]
         .iter()
         .flat_map(|v| (0..7).map(move |c| (*v, c)))
@@ -629,16 +631,15 @@ fn a_piece_without_space_changes_no_block() {
         if volume && follows {
             continue; // only in the open commit, where the leaf may change in place
         }
-        for (at, free) in (0..WINDOWS)
-            .step_by(3)
-            .flat_map(|w| (0..9).map(move |free| (w * RUN, free)))
-        {
+        for (place, free) in (0..3).flat_map(|p| (0..7).map(move |free| (p, free))) {
+            let (at, entries) = (PLACES[place].0 * RUN, PLACES[place].1);
             let ctx = format!("volume {volume}, case {c}, window at {at}, {free} free");
             let (mut fs, [ino, _]) = ready(volume);
-            fs.truncate(ino, WINDOWS * RUN * B as u64).unwrap();
+            fs.truncate(ino, 50 * RUN * B as u64).unwrap();
             fs.debug_longest_extent(1);
-            for w in (0..WINDOWS).filter(|w| w * RUN != at) {
-                fs.write(ino, w * RUN * B as u64, &[1; 3 * B]).unwrap();
+            let others = (0..).filter(|off| window(*off) != at && off % RUN < 3);
+            for off in others.take(entries - old.len()) {
+                fs.write(ino, off * B as u64, &[1; B]).unwrap();
             }
             fs.debug_longest_extent(RUN);
             for &(off, n) in old.iter().rev() {
@@ -686,6 +687,7 @@ fn a_piece_without_space_changes_no_block() {
                     assert!(free < 6, "{ctx}: no space");
                     assert_eq!((now, fs.file_blocks), (had, count), "{ctx}");
                     refused[c] += 1;
+                    most[place] = most[place].max(free);
                 }
                 Err(e) => panic!("{ctx}: {e}"),
             }
@@ -696,6 +698,7 @@ fn a_piece_without_space_changes_no_block() {
         }
     }
     assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+    assert!(most[2] > most[0], "no leaf was split: {most:?}");
 }
 
 /// Whole writes that make one extent of several, when about as many blocks are
