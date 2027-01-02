@@ -193,16 +193,16 @@ fn a_new_image_survives_the_loss_of_a_slot() {
 fn another_format_version_is_named() {
     let img = test_img("version");
     drop(Fs::format(&img, 4096).unwrap());
-    overwrite(&img, 1, 8, &[4]);
+    overwrite(&img, 1, 8, &[5]);
     Fs::open(&img).unwrap().check().unwrap();
     // Named also if the other slot is damaged.
     overwrite(&img, 0, 100, &[0xFF; 8]);
     let named = |img: &PathBuf| {
         let e = Fs::open(img).err().unwrap().to_string();
-        assert!(e.contains("version 4") && e.contains("version 5"), "{e}");
+        assert!(e.contains("version 5") && e.contains("version 6"), "{e}");
     };
     named(&img);
-    overwrite(&img, 0, 8, &[4]);
+    overwrite(&img, 0, 8, &[5]);
     named(&img);
     let _ = std::fs::remove_file(&img);
 }

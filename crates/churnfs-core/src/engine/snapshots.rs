@@ -283,7 +283,7 @@ impl Fs {
         for id in ids.filter(|id| Some(*id) != except) {
             let (_, _, extents) = self.snap_trees(id)?;
             for (_, ext) in extents.to_sorted_vec()? {
-                blocks.extend(ext.blk..ext.blk + ext.len as u64);
+                blocks.extend(ext.blocks());
             }
         }
         blocks.sort_unstable();
@@ -450,9 +450,7 @@ impl Fs {
             if tree == 2 {
                 for id in &changed {
                     let node = self.extents.get_node(*id)?;
-                    for v in &node.vals {
-                        blocks.push(v.blk);
-                    }
+                    blocks.extend(node.vals.iter().flat_map(|ext| ext.blocks()));
                 }
             }
         }
@@ -719,7 +717,7 @@ impl Fs {
             Pinned::Blocks(pinned) => {
                 let pinned = pinned.as_mut().expect("built above");
                 for (_, ext) in extents {
-                    for b in ext.blk..ext.blk + ext.len as u64 {
+                    for b in ext.blocks() {
                         // P2: Vec is sorted; insert maintaining order.
                         match pinned.binary_search(&b) {
                             Ok(_) => {} // already present
@@ -821,7 +819,7 @@ impl Fs {
     fn blocks_only_in(&self, id: u64, others: &[u64]) -> Result<Vec<u64>, FsError> {
         let blocks_of = |tree: &ExtentTree| -> Result<Vec<u64>, FsError> {
             let extents = tree.to_sorted_vec()?.into_iter().map(|(_, ext)| ext);
-            Ok(extents.flat_map(|e| e.blk..e.blk + e.len as u64).collect())
+            Ok(extents.flat_map(|ext| ext.blocks()).collect())
         };
         let (_, _, extents) = self.snap_trees(id)?;
         let mut blocks = blocks_of(&extents)?;
@@ -1050,7 +1048,7 @@ mod tests {
                 }
                 let node = fs.extents.get_node(id).unwrap();
                 for v in &node.vals {
-                    base_blocks.insert(v.blk);
+                    base_blocks.extend(v.blocks());
                 }
                 for c in node.children {
                     stack.push(c);
@@ -1084,7 +1082,7 @@ mod tests {
                 }
                 let node = fs.extents.get_node(id).unwrap();
                 for v in &node.vals {
-                    cur_blocks.insert(v.blk);
+                    cur_blocks.extend(v.blocks());
                 }
                 for c in node.children {
                     stack.push(c);

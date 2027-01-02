@@ -141,12 +141,16 @@ fn dump(fs: &Fs) -> Dump {
         .to_sorted_vec()
         .unwrap()
         .into_iter()
-        .map(|(k, e)| {
+        .flat_map(|(k, e)| {
+            let each = (k.off..).zip(e.blocks()).zip(e.sums().to_vec());
+            each.map(move |((off, blk), sum)| ((k.ino, off), blk, sum))
+        })
+        .map(|(at, blk, stored)| {
             let mut block = [0; B];
-            fs.read_block(e.blk, &mut block).unwrap();
+            fs.read_block(blk, &mut block).unwrap();
             let sum = crate::checksum::checksum32(&block);
-            assert_eq!(sum, e.cksum);
-            ((k.ino, k.off), sum)
+            assert_eq!(sum, stored);
+            (at, sum)
         });
     Dump {
         inodes: fs.inodes.to_sorted_vec().unwrap(),

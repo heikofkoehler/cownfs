@@ -510,50 +510,98 @@ pub struct DirEnt {
     pub typ: u8,
 }
 
-/// Extent key: `(inode, file_block_index)`, 16 bytes.
+/// Extent key, 13 bytes: the inode and the number of the extent's first block in
+/// the file (5 bytes, which [`MAX_FILE_SIZE`] leaves room in).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExtentKey {
     pub ino: u64,
+    /// Only the end of a range in memory is above 40 bits.
     pub off: u64,
 }
 
 impl BlockCodec for ExtentKey {
-    const SIZE: usize = 16;
+    const SIZE: usize = 13;
     fn encode(&self, out: &mut [u8]) {
+        assert!(self.off < 1 << 40, "file block {}", self.off);
         out[0..8].copy_from_slice(&self.ino.to_le_bytes());
-        out[8..16].copy_from_slice(&self.off.to_le_bytes());
+        out[8..13].copy_from_slice(&self.off.to_le_bytes()[..5]);
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut off = [0; 8];
+        off[..5].copy_from_slice(&raw[8..13]);
         ExtentKey {
             ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            off: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            off: u64::from_le_bytes(off),
         }
     }
 }
 
-/// Extent value: one file block, 16 bytes. (`len` is reserved for future
-/// multi-block extents; always 1 today.)
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Blocks in one extent, at most. An extent never crosses a multiple of this
+/// in its file, and in an object volume it lies in one segment.
+pub const RUN: u64 = 4;
+/// The bits of a block number in an extent; the two above are its length.
+const PLACE_BITS: u32 = 54;
+
+/// Extent value, 23 bytes: 1 to [`RUN`] blocks that follow each other on the
+/// disk and in the file, each with the CRC32C of its content. 0 is for none:
+/// then it is not checked. All 23 bytes mean something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
-    pub blk: u64,
-    pub len: u32,
-    /// CRC32C of the data block (parent-stored checksum).
-    /// 0 = unknown (pre-checksum extents); verification skipped.
-    pub cksum: u32,
+    /// The first block, and above it how many follow it.
+    place: u64,
+    /// Those of blocks that it does not have are 0.
+    sums: [u32; RUN as usize],
+}
+
+impl Extent {
+    pub fn one(blk: u64, sum: u32) -> Self {
+        Self::run(blk, &[sum])
+    }
+
+    /// The blocks from `blk` on, one for each of `sums`.
+    pub fn run(blk: u64, sums: &[u32]) -> Self {
+        let len = sums.len() as u64;
+        assert!((1..=RUN).contains(&len), "an extent of {len} blocks");
+        assert!(blk < 1 << PLACE_BITS, "an extent at block {blk}");
+        let mut all = [0; RUN as usize];
+        all[..sums.len()].copy_from_slice(sums);
+        Extent {
+            place: blk | (len - 1) << PLACE_BITS,
+            sums: all,
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)] // never empty
+    pub fn len(&self) -> u64 {
+        (self.place >> PLACE_BITS) + 1
+    }
+
+    pub fn blocks(&self) -> std::ops::Range<u64> {
+        let first = self.place & ((1 << PLACE_BITS) - 1);
+        first..first + self.len()
+    }
+
+    /// One for each block.
+    pub fn sums(&self) -> &[u32] {
+        &self.sums[..self.len() as usize]
+    }
 }
 
 impl BlockCodec for Extent {
-    const SIZE: usize = 16;
+    const SIZE: usize = 23;
     fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.blk.to_le_bytes());
-        out[8..12].copy_from_slice(&self.len.to_le_bytes());
-        out[12..16].copy_from_slice(&self.cksum.to_le_bytes());
+        out[0..7].copy_from_slice(&self.place.to_le_bytes()[..7]);
+        for (out, sum) in out[7..].chunks_exact_mut(4).zip(self.sums) {
+            out.copy_from_slice(&sum.to_le_bytes());
+        }
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut place = [0; 8];
+        place[..7].copy_from_slice(&raw[0..7]);
+        let sum = |i: usize| u32::from_le_bytes(raw[7 + i * 4..11 + i * 4].try_into().unwrap());
         Extent {
-            blk: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
-            cksum: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            place: u64::from_le_bytes(place),
+            sums: std::array::from_fn(sum),
         }
     }
 }

@@ -229,13 +229,13 @@ pub fn read_bitmap(
 //   [24..32] reserved
 //   [32..]   entries:
 //     leaf:     [key][val] * count
-//     internal: ([child blk u64][child gen u32][pad u32][key][val]) * count
-//               + [child blk u64][child gen u32][pad u32]
+//     internal: ([child blk u64][child gen u32][key][val]) * count
+//               + [child blk u64][child gen u32]
 // ---------------------------------------------------------------------------
 
 const NODE_MAGIC: u16 = 0xB72E;
 const NODE_HDR: usize = 32;
-const CHILD_SIZE: usize = 16; // blk u64 + gen u32 + pad u32
+const CHILD_SIZE: usize = 12; // blk u64 + gen u32
 
 /// Maximum keys per node for the given key/value sizes.
 pub fn max_keys_per_node(ksize: usize, vsize: usize) -> usize {
@@ -252,9 +252,8 @@ fn encode_node<K: BlockCodec, V: BlockCodec>(node: &Node<K, V>, gen: u32) -> [u8
     let mut pos = NODE_HDR;
     let put_child = |buf: &mut [u8; BLOCK_SIZE], pos: &mut usize, c: NodeId| {
         buf[*pos..*pos + 8].copy_from_slice(&c.idx.to_le_bytes());
-        *pos += 8;
-        buf[*pos..*pos + 4].copy_from_slice(&c.gen.to_le_bytes());
-        *pos += 8; // gen + pad
+        buf[*pos + 8..*pos + 12].copy_from_slice(&c.gen.to_le_bytes());
+        *pos += CHILD_SIZE;
     };
     if node.is_leaf() {
         for (k, v) in node.keys.iter().zip(node.vals.iter()) {
@@ -1700,7 +1699,7 @@ mod tests {
         // (key size, value size, min-degree) for each engine tree.
         assert!(2 * 13 - 1 <= max_keys_per_node(8, 128)); // inodes
         assert!(2 * 23 - 1 <= max_keys_per_node(17, 55)); // dirs
-        assert!(2 * 42 - 1 <= max_keys_per_node(16, 16)); // extents
+        assert!(2 * 42 - 1 <= max_keys_per_node(13, 23)); // extents
         assert!(2 * 14 - 1 <= max_keys_per_node(8, 124)); // snapshots
     }
 

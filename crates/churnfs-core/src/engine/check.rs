@@ -92,9 +92,7 @@ impl Fs {
         for id in &eids {
             let node = ev.get_node(*id)?;
             for v in &node.vals {
-                for b in v.blk..v.blk + v.len as u64 {
-                    set.insert(b);
-                }
+                set.extend(v.blocks());
             }
         }
         let sv = SnapTree::open(self.snaps.store_handle(), roots.snap, 0);
@@ -141,9 +139,7 @@ impl Fs {
                         for id in &ids {
                             let node = v.get_node(*id)?;
                             for ex in &node.vals {
-                                for b in ex.blk..ex.blk + ex.len as u64 {
-                                    set.insert(b);
-                                }
+                                set.extend(ex.blocks());
                             }
                         }
                     }
@@ -477,7 +473,7 @@ impl Fs {
                 let (id, boundary) = (snap_id, info.boundary);
                 last = Newest { id, boundary };
                 let used = nodes.iter().flatten().map(|id| id.idx);
-                let used = used.chain(extents.iter().map(|(_, ext)| ext.blk));
+                let used = used.chain(extents.iter().flat_map(|(_, ext)| ext.blocks()));
                 has.extend(used.clone().map(|b| (b, snap_id)));
                 if let Some(b) = used.max().filter(|b| *b >= boundary) {
                     return bad(format!("block {b} is not below its boundary {boundary}"));
@@ -488,9 +484,7 @@ impl Fs {
             self.check_inodes(&inodes, &dirs, &extents, Some(snap_id), &mut foreign_inodes)?;
             for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    snap_data.push(b);
-                }
+                snap_data.extend(ext.blocks());
             }
         }
         if volume && self.snaps.len() != records {
@@ -517,7 +511,7 @@ impl Fs {
             &mut foreign_inodes,
         )?;
         for (_, ext) in extents {
-            for b in ext.blk..ext.blk + ext.len as u64 {
+            for b in ext.blocks() {
                 live.extend(volume.then_some(b));
                 if !reachable.insert(b) {
                     return Err(FsError::Invalid(format!("data block {b} referenced twice")));
@@ -532,7 +526,7 @@ impl Fs {
                 .extents
                 .to_sorted_vec()?
                 .into_iter()
-                .map(|(_, ext)| ext.blk);
+                .flat_map(|(_, ext)| ext.blocks());
             let boundary = last.boundary;
             let wrong = |b: &u64| *b < boundary && !held.contains(b);
             if let Some(b) = live.into_iter().find(wrong) {
@@ -634,15 +628,11 @@ impl Fs {
                 reachable.extend(ids.iter().map(|id| id.idx));
             }
             for (_, ext) in extents.to_sorted_vec()? {
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    reachable.insert(b);
-                }
+                reachable.extend(ext.blocks());
             }
         }
         for (_, ext) in self.extents.to_sorted_vec()? {
-            for b in ext.blk..ext.blk + ext.len as u64 {
-                reachable.insert(b);
-            }
+            reachable.extend(ext.blocks());
         }
 
         let cb = superblock::bitmap_crc_blocks(self.sb.bitmap_blocks);

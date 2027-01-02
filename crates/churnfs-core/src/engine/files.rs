@@ -101,7 +101,7 @@ pub(super) fn read_from(
         }
         if idx < entries.len() && entries[idx].0.off == blk_off {
             let ext = &entries[idx].1;
-            mappings.push((blk_off, ext.blk, ext.cksum));
+            mappings.push((blk_off, ext.blocks().start, ext.sums()[0]));
             idx += 1;
         } else {
             mappings.push((blk_off, u64::MAX, 0)); // hole
@@ -554,7 +554,7 @@ impl Fs {
         self.getattr(ino)?;
         let (lo, hi) = (ExtentKey { ino, off: 0 }, ExtentKey { ino, off: u64::MAX });
         let extents = self.extents.range(&lo, &hi)?;
-        Ok(extents.into_iter().map(|(_, ext)| ext.blk).collect())
+        Ok(extents.iter().flat_map(|(_, ext)| ext.blocks()).collect())
     }
 
     /// Write file data, copy-on-write: committed blocks are replaced by new
@@ -689,7 +689,7 @@ impl Fs {
             return Ok(None);
         };
         let mut buf = Box::new([0u8; BLOCK_SIZE]);
-        self.read_block(ext.blk, &mut buf)?;
+        self.read_block(ext.blocks().start, &mut buf)?;
         Ok(Some((ext, buf)))
     }
 
@@ -707,12 +707,8 @@ impl Fs {
         let mut steps = vec![Step::PutRange(key(first), key(last))];
         if self.free_block_count() <= SHORT + 2 * (last - first) {
             // The space may run out, see `end_partial_write`.
-            let any = Extent {
-                blk: 0,
-                len: 1,
-                cksum: 0,
-            };
-            steps.extend((first..=last).map(|off| Step::Insert(key(off), any.clone())));
+            let any = Extent::one(0, 0);
+            steps.extend((first..=last).map(|off| Step::Insert(key(off), any)));
             let beyond = size.div_ceil(BLOCK_SIZE as u64);
             steps.push(Step::RemoveRange(key(beyond), key(u64::MAX)));
         }
@@ -746,10 +742,14 @@ impl Fs {
             buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
             match old {
                 Some(ext)
-                    if self.txg_allocated.lock().unwrap().contains(&ext.blk)
-                        && !self.pinned.holds(ext.blk) =>
+                    if self
+                        .txg_allocated
+                        .lock()
+                        .unwrap()
+                        .contains(&ext.blocks().start)
+                        && !self.pinned.holds(ext.blocks().start) =>
                 {
-                    last_blk = Some(ext.blk);
+                    last_blk = Some(ext.blocks().start);
                     self.rewrite_block(key, ext, &buf)?;
                 }
                 _ => {
@@ -772,16 +772,11 @@ impl Fs {
         ext: Extent,
         buf: &[u8; BLOCK_SIZE],
     ) -> Result<(), FsError> {
-        let blk = ext.blk;
+        let blk = ext.blocks().start;
         // The checksum first: this may find no space for a tree node, and
         // then the block must still be the old one.
-        self.extents.replace(
-            &key,
-            Extent {
-                cksum: checksum32(buf),
-                ..ext
-            },
-        )?;
+        self.extents
+            .replace(&key, Extent::one(blk, checksum32(buf)))?;
         // A failed write may leave the block torn.
         self.changes += 1;
         self.write_block(blk, buf)
@@ -797,11 +792,7 @@ impl Fs {
         buf: &[u8; BLOCK_SIZE],
         old: Option<Extent>,
     ) -> Result<(), FsError> {
-        let new = Extent {
-            blk,
-            len: 1,
-            cksum: checksum32(buf),
-        };
+        let new = Extent::one(blk, checksum32(buf));
         let stored = match old {
             Some(_) => self.extents.replace(&key, new),
             None => self.extents.insert(key, new),
@@ -811,7 +802,7 @@ impl Fs {
             return Err(e.into());
         }
         if let Some(ext) = old {
-            self.free_block(ext.blk)?;
+            self.free_block(ext.blocks().start)?;
         }
         Ok(())
     }
@@ -837,7 +828,7 @@ impl Fs {
             // The write put this block there, so it may change in place.
             let ext = self.extents.get(&key)?.ok_or(FsError::NotFound)?;
             let mut buf = [0u8; BLOCK_SIZE];
-            self.read_block(ext.blk, &mut buf)?;
+            self.read_block(ext.blocks().start, &mut buf)?;
             buf[in_blk..].fill(0);
             self.rewrite_block(key, ext, &buf)?;
         }
@@ -876,7 +867,7 @@ impl Fs {
             ExtentKey { ino, off: u64::MAX },
         );
         self.extents
-            .remove_range(&lo, &hi, |ext| gone.push(ext.blk))?;
+            .remove_range(&lo, &hi, |ext| gone.extend(ext.blocks()))?;
         self.let_go(gone);
         Ok(())
     }
