@@ -543,6 +543,7 @@ data, and waiting does not help. Whatever does not need that object goes on work
 | Who needs it | What happens |
 |---|---|
 | A request | `NFS4ERR_IO`, never zeros and never "no such file". A change fails before its first step, so nothing is half done (the exception: [item 5.11](plan-items.md#511-large-deletes-in-batches-m)), and the connection stays |
+| Reading ahead for a sequential READ | Nothing: the READ gets the blocks it asked for. The one that asks for the missing blocks fails |
 | READDIR, for the attributes of one entry | The name is listed, with `NFS4ERR_IO` in its attribute `rdattr_error`. If the client did not ask for that attribute, the READDIR fails. The same for a damaged inode |
 | A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again |
 | The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |

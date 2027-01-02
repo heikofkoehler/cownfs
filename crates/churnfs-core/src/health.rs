@@ -251,6 +251,22 @@ impl StoreHealth {
 
 thread_local! {
     static PATIENT: Cell<usize> = const { Cell::new(0) };
+    /// Inside [`reading_ahead`].
+    static AHEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, in which this thread reads more than somebody asked for. If an
+/// object is missing, that is no loss yet, and not reported.
+pub(crate) fn reading_ahead<T>(f: impl FnOnce() -> T) -> T {
+    /// Also after a panic.
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            AHEAD.set(self.0);
+        }
+    }
+    let _leave = Leave(AHEAD.replace(true));
+    f()
 }
 
 /// While `f` runs, reads of an object volume by this thread wait until the
@@ -352,7 +368,7 @@ impl BlockDevice for PatientDevice {
             None => self.fetch(start, buf),
         };
         if let Some(m) = done.as_ref().err().and_then(missing_object) {
-            if !self.given_up() {
+            if !AHEAD.get() && !self.given_up() {
                 self.health().lost(m);
             }
         }

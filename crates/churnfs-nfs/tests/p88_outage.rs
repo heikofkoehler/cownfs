@@ -147,6 +147,15 @@ impl Rig {
         raw
     }
 
+    /// What an operator sees of missing objects.
+    fn missing_reads(&self) -> u64 {
+        let mut text = String::new();
+        churnfs_nfs::metrics::render_waits(self.srv.shared.state.health(), &mut text);
+        let name = "\nchurnfs_missing_object_reads_total ";
+        let (_, n) = text.split_once(name).expect("the metric");
+        n.trim().parse::<u64>().unwrap()
+    }
+
     /// Forget the nodes read so far.
     fn forget(&self) {
         let slot = self.srv.shared.slot();
@@ -752,13 +761,7 @@ fn a_missing_object_is_an_error() {
     };
     assert_eq!(data(&c.check_ok(b"read", r.read(0))), &big[..LEN]);
     let raw = r.take(&key);
-    let metric = || {
-        let mut text = String::new();
-        churnfs_nfs::metrics::render_waits(r.srv.shared.state.health(), &mut text);
-        let name = "\nchurnfs_missing_object_reads_total ";
-        let (_, n) = text.split_once(name).expect("the metric");
-        n.trim().parse::<u64>().unwrap()
-    };
+    let metric = || r.missing_reads();
     assert_eq!(metric(), 0);
     for round in 1..=3 {
         assert_eq!(c.call(b"read", r.read(0)).0, NFS4ERR_IO);
@@ -782,6 +785,51 @@ fn a_missing_object_is_an_error() {
     let n = metric();
     c.check_ok(b"read", r.read(0));
     assert_eq!(metric(), n);
+    r.stop();
+}
+
+/// A sequential reader gets all that is there. What the server reads ahead is
+/// not asked for, so nobody gets an error for it.
+#[test]
+fn a_missing_object_ahead_of_a_reader() {
+    const PART: usize = 25 * 4096;
+    let r = Rig::new(1);
+    let mut c = r.client();
+    let content: Vec<u8> = (0..200 * 4096).map(|i| (i / 4096) as u8 + 1).collect();
+    let (half, key) = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        let half = content.len() / 2;
+        // Each half has an object of its own, and the nodes another one.
+        for (at, part) in [(0, &content[..half]), (half, &content[half..])] {
+            fs.debug_close_segment();
+            fs.write(r.inos[0], at as u64, part).unwrap();
+        }
+        fs.debug_close_segment();
+        fs.commit().unwrap();
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[150];
+        let name = format!("/{:016x}", block / 512);
+        let found = r.objects().into_iter().find(|k| k.ends_with(&name));
+        (half, found.expect("it has an object of its own"))
+    };
+    let raw = r.take(&key);
+    let read = |at: usize| {
+        let mut ops = r.at(r.inos[0]);
+        ops.read(at as u64, PART as u32);
+        ops
+    };
+    for at in (0..half).step_by(PART) {
+        let replies = c.check_ok(b"read", read(at));
+        assert_eq!(data(&replies), &content[at..at + PART], "at {at}");
+    }
+    assert_eq!(r.missing_reads(), 0);
+    assert_eq!(c.call(b"read", read(half)).0, NFS4ERR_IO);
+    assert_eq!(r.missing_reads(), 1);
+    r.store.put(&key, raw).unwrap();
+    for at in (half..content.len()).step_by(PART) {
+        let replies = c.check_ok(b"read", read(at));
+        assert_eq!(data(&replies), &content[at..at + PART], "at {at}");
+    }
     r.stop();
 }
 
