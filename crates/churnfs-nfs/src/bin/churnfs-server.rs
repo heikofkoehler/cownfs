@@ -280,7 +280,7 @@ fn main() {
         std::process::exit(2);
     }
     let admin_token = admin_token_file.map(|path| {
-        read_admin_token(&path).unwrap_or_else(|e| {
+        churnfs_nfs::admin_client::read_token(&path).unwrap_or_else(|e| {
             eprintln!("error: --admin-token-file: {e}");
             std::process::exit(2);
         })
@@ -931,19 +931,14 @@ fn spawn_admin(addr: String, shared: server::Shared) {
     });
 }
 
-/// The admin token in the file at `path`. Errors never show the token.
-fn read_admin_token(path: &str) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let token = text.trim();
-    if token.is_empty() {
-        return Err(format!("{path} holds no token"));
+/// The address of the admin port of another node, which is set up like this one,
+/// whose admin port is `ours`.
+fn admin_of(host: &str, ours: &str) -> String {
+    let port = ours.rsplit(':').next().unwrap_or_default();
+    match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
     }
-    if !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "the token in {path} may hold only printable ASCII characters and no spaces"
-        ));
-    }
-    Ok(token.to_string())
 }
 
 /// The `--export` rules in order. A bad one is an error, never skipped: it
@@ -1227,6 +1222,8 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     warn_metadata_sync(a.metadata_sync);
     shared.admin_token = a.admin_token.clone();
     if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
+        let ours = m.clone();
+        shared.admin_at = Some(Arc::new(move |host: &str| admin_of(host, &ours)));
         spawn_admin(m, shared.clone());
     }
     agent.spawn();
@@ -1302,6 +1299,10 @@ mod tests {
             assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
         }
         assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+        for ours in ["0.0.0.0:3049", "[::]:3049"] {
+            assert_eq!(super::admin_of("192.0.2.1", ours), "192.0.2.1:3049");
+            assert_eq!(super::admin_of("2001:db8::1", ours), "[2001:db8::1]:3049");
+        }
     }
 
     #[test]

@@ -839,3 +839,60 @@ fn planned_move_to_a_standby() {
     let ino = lookup_ino(&mut cb, &uuid, b"moved");
     assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
 }
+
+/// Snapshots through the tool and the admin port. The owner is killed right
+/// after an answer: the next one has the snapshot, and the same call finds it.
+#[test]
+fn snapshots_by_a_call() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70s-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    let tool = |args: &[&str]| {
+        let out = run("churnfs-snapshot", args);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let (said, err) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {said}{err}");
+        said
+    };
+    let ports = [free_port(), free_port()].map(|p| format!("127.0.0.1:{p}"));
+    let with = |i: usize| [FAST, &["--admin-addr", ports[i].as_str()]].concat();
+    let mut a = Server::start_with(&uri, "node-a", &with(0));
+    let mut c = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut c);
+    let data = pattern(8, 50_000);
+    write_file(&mut c, &uuid, b"f", &data);
+    drop(c);
+    let id = "00112233445566778899aabbccddeeff";
+    let create = |port: &str| tool(&["create", "--admin", port, "--id", id, "kept"]);
+    let made = create(&ports[0]);
+    let _ = a.child.kill();
+    let _ = a.child.wait();
+
+    let b = Server::start_with(&uri, "node-b", &with(1));
+    assert_eq!(create(&ports[1]), made);
+    let volume = VolumeId(uuid).to_string();
+    let list = tool(&["list", "--admin", &ports[1], &volume]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+    let number = list.lines().nth(1).unwrap().split('\t').next().unwrap();
+    assert!(made.ends_with(&format!(" {number}\n")), "{made}{list}");
+    let mut c = NfsClient::connect(&b.addr);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    for part in [".snapshots", "kept", "f"] {
+        ops.lookup(part.as_bytes());
+    }
+    ops.read(0, 50_000);
+    match c.check_ok(b"read", ops).pop() {
+        Some(Reply::Read { data: found, .. }) => assert!(found == data),
+        r => panic!("{r:?}"),
+    }
+    for want in ["deleted.", "deleted before."] {
+        let said = tool(&["delete", "--admin", &ports[1], number]);
+        assert!(said.contains(want), "{said}");
+    }
+}

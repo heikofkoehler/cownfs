@@ -52,7 +52,7 @@ fn apply(fs: &mut Fs, op: u64) {
     match (rng.below(20), found) {
         (0..=1, Some(_)) => fs.unlink(ROOT_INO, name.as_bytes()).unwrap(),
         (2..=3, Some((f, _))) => fs.truncate(f, rng.below(800 * BLOCK)).unwrap(),
-        (4, _) if snaps.len() < 3 => drop(fs.snapshot_create(&op.to_le_bytes()).unwrap()),
+        (4, _) if snaps.len() < 3 => drop(fs.snapshot_create(format!("{op}").as_bytes()).unwrap()),
         (5, _) if !snaps.is_empty() => {
             let i = rng.below(snaps.len() as u64) as usize;
             fs.snapshot_delete(snaps[i].0).unwrap();

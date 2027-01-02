@@ -87,7 +87,7 @@ Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
 byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
 may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
-Metrics, `/healthz` and the admin calls that move volumes are on a
+Metrics, `/healthz` and the admin calls that move volumes and make snapshots are on a
 separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
 and what to watch.
 
@@ -1009,6 +1009,48 @@ do not notice it. An open volume that is not in its grace period costs nothing f
   So it does if clients are kept out of the volume meanwhile, because its owner is not
   sure that it still has it. Who is kept out of another volume does not matter.
 
+### Snapshots by a call
+
+`POST /snapshot/create`, `/snapshot/delete` and `/snapshot/list` on the admin port of any node
+work on a volume in the bucket while it is served (server/snapshots.rs, [how to call them](../README.md#snapshots-of-a-served-volume)).
+A server without `--cluster` answers them for its one volume.
+
+- **Who answers.** The node that serves the volume. Another one passes the call on to the admin
+  port of the owner, with its own token, and returns the answer as it is. It finds the owner as
+  it does for a referral. If that node does not serve the volume any more (421), or cannot be
+  reached, it asks the store again each second, for 25 s in all. A call that was passed on once
+  stays where it is, so none goes in circles.
+- **When it answers.** When the last change of the volume's snapshots is in the bucket, whatever
+  the level of durability (`Fs::ticket_for_snapshots`). So a snapshot that was reported survives
+  the loss of the node and its disk, and has everything that was confirmed to a client before the
+  call that made it. This holds for each answer that says something about the snapshots, also "gone
+  already", "there is another one with this name" and a list: each could come from a change that a
+  crash takes back. The commit also proves that the node is still the owner. If the change is stored
+  already, no commit is asked for, and the node checks its lease last. What clients write meanwhile
+  is not waited for: while they go on, the same call or a list would otherwise never get an answer
+  if commits are slow.
+- **Repeating it is safe.** The caller chooses an ID for each snapshot, and the
+  [record](storage-layout.md#companion-records) keeps it. The same name with the same ID is the
+  same call, also at another node after a crash. The same name with another ID is refused. A number is
+  never given out twice, so a second delete never hits another snapshot. 503 means: nothing happened, or
+  nobody knows. The same call tells.
+
+Known limits:
+
+- A call waits 10 s for a commit and then ends with 503, in an outage or if commits take longer. The
+  snapshot may still be made afterwards, without what came later. The same call finds it.
+- The 10 s do not limit reads. If the records of the snapshots are not in memory and the store does
+  not answer, the call ends only when the read does (`CHURNFS_S3_READ_SECS`, 30 s). A node that
+  passed it on gives up after 15 s and tries once more, so one call may take two of the 32 places.
+- A create that was under way for long arrives after its repetition has made the snapshot *and*
+  somebody has deleted it: then it makes the snapshot once more. That needs a delete within the
+  25 s that a call can take.
+- At most 32 calls at a time on a node; the next gets 503.
+- All nodes need the same admin port and the same token, and the port must be open to the other
+  nodes. Otherwise only the owner answers, and the others say why.
+- Making one looks at the records of all snapshots of the volume, to find the name. That is fine
+  for hundreds of them.
+
 ### Timing
 
 | What | Default | Flag |
@@ -1094,7 +1136,7 @@ objects or only after some time: it runs once, at the start.
 ### Planned: millions of volumes
 
 Nothing in this section works yet, except that a commit, and making a
-snapshot outside a cluster, cost the same on a large volume as on a small one.
+snapshot, cost the same on a large volume as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
@@ -1109,7 +1151,7 @@ The accepted design changes this:
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
 | When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
-| Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
+| Snapshots | One commit, whatever the size, by [a call](#snapshots-by-a-call) on any node. Deleting one costs what changed since the one before. A cluster has no schedule yet | A schedule per volume, and `mkdir .snapshots/<name>` for programs without access to the admin port |
 | Access | Every host that `--export` lets in may use every volume of the node, and is believed who its users are | One key per host, over TLS. Rights per volume, which its forks inherit, and a range of user IDs for each host |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
