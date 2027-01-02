@@ -253,10 +253,10 @@ fn splits_into(bytes: &[u8], count: u32) -> bool {
 
 const ID_TAG: &[u8; 8] = b"CLOGIDS\0";
 const ID_HEAD: usize = 32;
-/// More log IDs than this are not kept: the disk is broken.
+/// More log IDs than this are not kept in either list: the disk is broken.
 pub(super) const MAX_IDS: usize = 4096;
 /// The longest file `id`.
-pub(super) const MAX_ID_FILE: usize = ID_HEAD + 16 * MAX_IDS + 4;
+pub(super) const MAX_ID_FILE: usize = ID_HEAD + 2 * 16 * MAX_IDS + 4;
 /// Stands in `id` for earlier log IDs that are not known any more.
 pub(super) const UNKNOWN: LogId = [0; 16];
 
@@ -268,8 +268,13 @@ pub(super) struct Ids {
     /// up to this end of the log is needed any more. If the log ends somewhere
     /// else, this file is older than the log.
     pub closed: Option<Place>,
-    /// The present log ID, then the earlier ones.
+    /// The present log ID, then the earlier ones, whose records may still be
+    /// needed.
     pub ids: Vec<LogId>,
+    /// IDs that this directory had before and of which no record is needed any
+    /// more, the newest first. It only tells whether a log was this one: no
+    /// frame is valid because of it, and it says nothing about damage.
+    pub past: Vec<LogId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -280,6 +285,18 @@ pub(super) enum IdFile {
 }
 
 impl Ids {
+    /// Puts `old` in front of `past`, each ID once.
+    pub fn retire(&mut self, old: &[LogId]) {
+        let mut past: Vec<LogId> = Vec::new();
+        for id in old.iter().chain(&self.past) {
+            if *id != UNKNOWN && *id != self.ids[0] && !past.contains(id) {
+                past.push(*id);
+            }
+        }
+        past.truncate(MAX_IDS);
+        self.past = past;
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = ID_TAG.to_vec();
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -288,8 +305,8 @@ impl Ids {
         let end = self.closed.unwrap_or_default();
         out.extend_from_slice(&end.segno.to_le_bytes());
         out.extend_from_slice(&end.pos.to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
-        for id in &self.ids {
+        out.extend_from_slice(&(self.past.len() as u32).to_le_bytes());
+        for id in self.ids.iter().chain(&self.past) {
             out.extend_from_slice(id);
         }
         let crc = crc32c(&out);
@@ -317,12 +334,15 @@ impl Ids {
             segno: u64_at(body, 16),
             pos: u32_at(body, 24),
         };
-        let ids: Vec<LogId> = body[ID_HEAD..].chunks(16).map(|c| id_at(c, 0)).collect();
-        let right = (1..=MAX_IDS).contains(&ids.len()) && u32_at(body, 12) as usize == ids.len();
-        if right {
+        let mut ids: Vec<LogId> = body[ID_HEAD..].chunks(16).map(|c| id_at(c, 0)).collect();
+        let (n, past) = (u32_at(body, 12) as usize, u32_at(body, 28) as usize);
+        let right = (1..=MAX_IDS).contains(&n) && past <= MAX_IDS && ids.len() == n + past;
+        let past = if right { ids.split_off(n) } else { Vec::new() };
+        if right && !past.contains(&UNKNOWN) {
             IdFile::Ids(Ids {
                 closed: empty.then_some(end),
                 ids,
+                past,
             })
         } else {
             IdFile::Damaged

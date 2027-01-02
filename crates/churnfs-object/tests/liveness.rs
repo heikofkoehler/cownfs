@@ -9,14 +9,18 @@
 
 mod common;
 
+use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::bucket::{CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 use churnfs_object::liveness::{
-    acquire_volume, read_claim, read_session, Free, LivenessPolicy, NodeLease, SessionObject,
-    SessionState,
+    acquire_volume, break_session, read_claim, read_session, Claim, Free, LivenessPolicy,
+    NodeLease, SessionObject, SessionState,
 };
 use churnfs_object::{
     create_volume, force_volume, open_volume, Bucket, ClusterKeys, FaultBucket, MemObjectStore,
@@ -327,6 +331,176 @@ fn a_session_is_not_created_twice() {
     let start = Instant::now();
     NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     assert!(start.elapsed() >= policy().takeover_wait() - policy().interval);
+}
+
+/// What the log of node `a` was synced to, by its session 7.
+const SYNCED: &str = "synced=0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b:9:4096:0000001f";
+const PROOF: &str = "run=00000000000000ab lock=b-1:16:17";
+
+/// Node `a` had session 7, with these words about its log.
+fn last_session(store: &Arc<dyn Bucket>, state: &str, words: &str) {
+    let keys = ClusterKeys::new("r").unwrap();
+    let text = format!("cowses1 a 0000000000000007 5 {state} vols=v {words}\n");
+    store
+        .put(&keys.session("a", 7).unwrap(), text.into())
+        .unwrap();
+    let claim = Claim {
+        node: "a".into(),
+        session: 7,
+    };
+    store.put(&keys.node("a").unwrap(), claim.encode()).unwrap();
+}
+
+/// The object of `session` of node `a`, as it is stored.
+fn text_of(store: &Arc<dyn Bucket>, session: u64) -> String {
+    let key = ClusterKeys::new("r").unwrap().session("a", session);
+    String::from_utf8(store.get(&key.unwrap()).unwrap().unwrap()).unwrap()
+}
+
+/// This build does not use a log. The next one that does finds out from the
+/// session before it how far the log was, whatever ran in between.
+#[test]
+fn a_session_repeats_how_far_the_log_was() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    last_session(&store, "live", &format!("{PROOF} {SYNCED} load=7"));
+    let repeats = |lease: &NodeLease, state| {
+        let text = text_of(&store, lease.session());
+        let (start, end) = (format!("cowses1 a {:016x} ", lease.session()), SYNCED);
+        assert!(text.starts_with(&start), "{text}");
+        assert!(text.ends_with(&format!(" {state} vols= {end} unclean\n")));
+    };
+    let first = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    // Whoever breaks a session keeps its words, also those it does not know.
+    let by = format!("by=a:{:016x}", first.session());
+    let broken =
+        format!("cowses1 a 0000000000000007 0 broken vols= {by} {PROOF} {SYNCED} load=7\n");
+    assert_eq!(text_of(&store, 7), broken);
+    repeats(&first, "live");
+    first.stop().unwrap();
+    repeats(&first, "stopped");
+    let second = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    repeats(&second, "live");
+    drop(second); // crashes
+    let third = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    repeats(&third, "live");
+    drop(third);
+
+    // Another node was faster.
+    last_session(&store, "live", &format!("{PROOF} {SYNCED}"));
+    let found = read_session(store.as_ref(), "r", "a", 7).unwrap().unwrap();
+    let watched = (found.0.as_ref(), &found.1);
+    break_session(store.as_ref(), "r", "a", 7, watched, ("b", 1)).unwrap();
+    let start = Instant::now();
+    let fourth = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    assert!(start.elapsed() < policy().takeover_wait());
+    repeats(&fourth, "live");
+}
+
+#[test]
+fn without_a_log_a_session_says_no_more_than_before() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    for (state, words) in [
+        ("stopped", format!("{PROOF} {SYNCED}")),
+        ("stopped", PROOF.to_string()),
+        ("stopped", String::new()),
+        ("live", format!("{PROOF} unclean load=7")),
+        // Nobody knows what this says.
+        ("live", "synced=0b:9".to_string()),
+    ] {
+        last_session(&store, state, &words);
+        let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+        lease.stop().unwrap();
+        let (text, session) = (text_of(&store, lease.session()), lease.session());
+        let seq = session_of(&store, &lease).seq;
+        let want = format!("cowses1 a {session:016x} {seq} stopped vols=\n");
+        assert_eq!(text, want, "after {state} {words}");
+    }
+}
+
+/// The process dies before its request number `left`.
+struct Dies {
+    inner: Arc<dyn Bucket>,
+    left: AtomicUsize,
+}
+
+impl Dies {
+    fn next(&self) -> &dyn Bucket {
+        let n = self.left.fetch_sub(1, Ordering::SeqCst);
+        assert!(n > 0, "the process dies");
+        self.inner.as_ref()
+    }
+}
+
+impl Bucket for Dies {
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.next().get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        self.next().get_range(key, start, len)
+    }
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        self.next().list_after(dir, after)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        self.next().delete(key)
+    }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.next().head(key)
+    }
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        self.next().list_meta(dir, after)
+    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        self.next().get_if_changed(key, known)
+    }
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        self.next().put_create_etag(key, data)
+    }
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        self.next().put_etag(key, data)
+    }
+    fn put_if_match(&self, key: &str, data: Vec<u8>, old: &ETag) -> Result<ETag, ReplaceError> {
+        self.next().put_if_match(key, data, old)
+    }
+}
+
+/// A process can die between any two of its requests. The session that the
+/// claim names says how far the log was all the same.
+#[test]
+fn a_death_at_the_start_does_not_forget_the_log() {
+    // It was broken already, so that the number of requests is always the same.
+    let setup = || {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        last_session(&store, "broken", &format!("{PROOF} {SYNCED}"));
+        store
+    };
+    let run = |store: &Arc<dyn Bucket>, left: usize| {
+        let bucket = Arc::new(Dies {
+            inner: store.clone(),
+            left: AtomicUsize::new(left),
+        });
+        let quiet = LivenessPolicy {
+            interval: Duration::from_secs(3600),
+            ..policy()
+        };
+        let start = || NodeLease::start(bucket.clone(), "r", "a", quiet).map(drop);
+        let done = catch_unwind(AssertUnwindSafe(start));
+        (
+            done.is_ok(),
+            left - bucket.left.load(Ordering::SeqCst).min(left),
+        )
+    };
+    let (done, requests) = run(&setup(), 1000);
+    assert!(done && requests == 5, "{requests} requests");
+    let mut moved = 0;
+    for left in 0..=requests {
+        let store = setup();
+        assert_eq!(run(&store, left).0, left == requests);
+        let session = claim_of(&store, "r", "a");
+        moved += usize::from(session != 7);
+        assert!(text_of(&store, session).contains(SYNCED), "after {left}");
+    }
+    assert!(moved > 0);
 }
 
 /// A tool wrote the newest manifest. It never serves, and did not ask the

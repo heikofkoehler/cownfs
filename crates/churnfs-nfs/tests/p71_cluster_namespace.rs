@@ -466,9 +466,10 @@ fn a_node_id_belongs_to_one_process() {
         let (name, session) = (&n.name, n.agent.lease().session());
         loop {
             let found = read_session(bucket.as_ref(), ROOT, name, session).unwrap();
-            let (_, version) = found.unwrap();
+            let (object, version) = found.unwrap();
+            let watched = (object.as_ref(), &version);
             let by = ("n9", 1);
-            let done = break_session(bucket.as_ref(), ROOT, name, session, &version, by);
+            let done = break_session(bucket.as_ref(), ROOT, name, session, watched, by);
             if done.unwrap() == Break::Ended(SessionState::Broken) {
                 break;
             }

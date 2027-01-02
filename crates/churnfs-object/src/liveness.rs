@@ -88,6 +88,7 @@ use churnfs_core::store::StoreError;
 
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
+use crate::local_log::{LastBeat, LogId, Place};
 use crate::manifest::{Manifest, ManifestLog};
 use crate::volume::{
     once_a_minute, open_volume_as, open_volume_read_only, wrong_format, ObjectVolume, Stamp,
@@ -185,9 +186,72 @@ pub struct SessionObject {
     pub volumes: Vec<String>,
     /// Who broke it: a node and its session.
     pub by: Option<(String, u64)>,
+    // What follows is about the local log of the node. No build writes `run`,
+    // `beat` and `lock` yet (3.36b).
+    /// Random per process, never 0.
+    pub run: Option<u64>,
+    /// Random per beat.
+    pub beat: Option<u64>,
+    /// The lock that the process holds.
+    pub lock: Option<LockFile>,
+    /// How far the log of the node was synced.
+    pub synced: Option<LastBeat>,
+    /// `stopped` does not say that everything is in the bucket. Never taken back
+    /// within a session.
+    pub unclean: bool,
+    /// Words that this build does not know, as they were. Kept by whoever breaks
+    /// the session.
+    pub more: Vec<String>,
+}
+
+/// The lock file of a log directory, on a machine that was started as `boot`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LockFile {
+    pub boot: String,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 impl SessionObject {
+    /// One that holds no volume and says nothing of a log.
+    pub fn new(node: &str, session: u64, seq: u64, state: SessionState) -> Self {
+        Self {
+            node: node.to_string(),
+            session,
+            seq,
+            state,
+            volumes: Vec::new(),
+            by: None,
+            run: None,
+            beat: None,
+            lock: None,
+            synced: None,
+            unclean: false,
+            more: Vec::new(),
+        }
+    }
+
+    /// Everything that this session has confirmed is in the bucket. The only
+    /// place where this is decided. Builds that do not write `run` say `stopped`
+    /// without promising anything.
+    pub fn ended_clean(&self) -> bool {
+        self.state == SessionState::Stopped && self.run.is_some() && !self.unclean
+    }
+
+    /// What the next session of the node has to know of the log: `synced` as it
+    /// was read. None if there is none, or if this session ended clean and the
+    /// directory that is used now does not have that log. `has` is asked only
+    /// in the second case.
+    pub fn carried(
+        &self,
+        has: impl FnOnce(&LogId) -> io::Result<bool>,
+    ) -> io::Result<Option<LastBeat>> {
+        match &self.synced {
+            Some(last) if self.ended_clean() && !has(&last.log)? => Ok(None),
+            last => Ok(*last),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let state = match self.state {
             SessionState::Live => "live",
@@ -200,12 +264,33 @@ impl SessionObject {
         if let Some((node, session)) = &self.by {
             s.push_str(&format!(" by={node}:{session:016x}"));
         }
+        if let Some(run) = self.run {
+            s.push_str(&format!(" run={run:016x}"));
+        }
+        if let Some(beat) = self.beat {
+            s.push_str(&format!(" beat={beat:016x}"));
+        }
+        if let Some(LockFile { boot, dev, ino }) = &self.lock {
+            s.push_str(&format!(" lock={boot}:{dev}:{ino}"));
+        }
+        if let Some(LastBeat { log, synced, crc }) = &self.synced {
+            let (log, Place { segno, pos }) = (u128::from_be_bytes(*log), synced);
+            s.push_str(&format!(" synced={log:032x}:{segno}:{pos}:{crc:08x}"));
+        }
+        if self.unclean {
+            s.push_str(" unclean");
+        }
+        for word in &self.more {
+            s.push_str(&format!(" {word}"));
+        }
         s.push('\n');
         s.into_bytes()
     }
 
-    /// Fields that this version does not know are skipped. A state it does not
-    /// know is an error: nobody can tell then whether the session has ended.
+    /// Words that this version does not know are in `more`. A state it does not
+    /// know is an error: nobody can tell then whether the session has ended. A
+    /// word about the log that cannot be read is no reason for that, and counts
+    /// as absent: then there is less proof, and never more.
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
         let bad = || malformed("session object");
         let text = std::str::from_utf8(raw).map_err(|_| bad())?;
@@ -214,34 +299,96 @@ impl SessionObject {
             return Err(bad());
         };
         let id = |s: &str| u64::from_str_radix(s, 16).map_err(|_| bad());
-        let (mut volumes, mut by) = (Vec::new(), None);
+        let mut o = Self::new(node, id(session)?, 0, SessionState::Live);
         for field in more {
-            match field.split_once('=') {
+            let known = match field.split_once('=') {
                 Some(("vols", list)) => {
                     let list = list.split(',').filter(|s| !s.is_empty());
-                    volumes = list.map(str::to_string).collect();
+                    o.volumes = list.map(str::to_string).collect();
+                    true
                 }
                 Some(("by", who)) => {
                     let (node, session) = who.split_once(':').ok_or_else(bad)?;
-                    by = Some((node.to_string(), id(session)?));
+                    o.by = Some((node.to_string(), id(session)?));
+                    true
                 }
-                _ => {}
+                Some(("run", n)) => {
+                    o.run = hex(n, 16).filter(|n| *n != 0);
+                    o.run.is_some()
+                }
+                Some(("beat", n)) => {
+                    o.beat = hex(n, 16);
+                    o.beat.is_some()
+                }
+                Some(("lock", text)) => {
+                    o.lock = LockFile::parse(text);
+                    o.lock.is_some()
+                }
+                Some(("synced", text)) => {
+                    o.synced = parse_synced(text);
+                    o.synced.is_some()
+                }
+                None if *field == "unclean" => {
+                    o.unclean = true;
+                    true
+                }
+                _ => {
+                    o.more.push(field.to_string());
+                    true
+                }
+            };
+            static NOTED: Mutex<Option<Instant>> = Mutex::new(None);
+            if !known && once_a_minute(&mut NOTED.lock().unwrap()) {
+                eprintln!("session {session} of node {node}: cannot read {field:?}, ignored");
             }
         }
-        Ok(Self {
-            node: node.to_string(),
-            session: id(session)?,
-            seq: seq.parse().map_err(|_| bad())?,
-            state: match *state {
-                "live" => SessionState::Live,
-                "stopped" => SessionState::Stopped,
-                "broken" => SessionState::Broken,
-                _ => return Err(bad()),
-            },
-            volumes,
-            by,
+        o.seq = seq.parse().map_err(|_| bad())?;
+        o.state = match *state {
+            "live" => SessionState::Live,
+            "stopped" => SessionState::Stopped,
+            "broken" => SessionState::Broken,
+            _ => return Err(bad()),
+        };
+        Ok(o)
+    }
+}
+
+/// A number of exactly `len` hex digits.
+fn hex(s: &str, len: usize) -> Option<u64> {
+    let right = s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    right.then(|| u64::from_str_radix(s, 16).ok())?
+}
+
+fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let right = s.bytes().all(|b| b.is_ascii_digit());
+    right.then(|| s.parse().ok())?
+}
+
+impl LockFile {
+    fn parse(text: &str) -> Option<LockFile> {
+        let [boot, dev, ino] = text.split(':').collect::<Vec<_>>().try_into().ok()?;
+        let right = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        let valid = (1..=64).contains(&boot.len()) && boot.bytes().all(right);
+        valid.then_some(LockFile {
+            boot: boot.to_string(),
+            dev: decimal(dev)?,
+            ino: decimal(ino)?,
         })
     }
+}
+
+fn parse_synced(text: &str) -> Option<LastBeat> {
+    let [log, segno, pos, crc] = text.split(':').collect::<Vec<_>>().try_into().ok()?;
+    let (high, low) = log.split_at_checked(16)?;
+    let log = u128::from(hex(high, 16)?) << 64 | u128::from(hex(low, 16)?);
+    (log != 0).then_some(LastBeat {
+        log: log.to_be_bytes(),
+        synced: Place {
+            segno: decimal(segno)?,
+            pos: decimal(pos)?,
+        },
+        crc: hex(crc, 8)? as u32,
+    })
 }
 
 /// The content of `cluster/nodes/<node>`: the session that has the node ID.
@@ -395,18 +542,20 @@ pub fn break_session(
     root: &str,
     node: &str,
     session: u64,
-    watched: &ETag,
+    (object, watched): (Option<&SessionObject>, &ETag),
     by: (&str, u64),
 ) -> io::Result<Break> {
     let key = ClusterKeys::new(root)?.session(node, session)?;
-    let broken = SessionObject {
-        node: node.to_string(),
-        session,
-        seq: 0,
-        state: SessionState::Broken,
-        volumes: Vec::new(),
-        by: Some((by.0.to_string(), by.1)),
-    };
+    let mut broken = SessionObject::new(node, session, 0, SessionState::Broken);
+    broken.by = Some((by.0.to_string(), by.1));
+    if let Some(o) = object {
+        // No beat, so without `beat`.
+        broken.run = o.run;
+        broken.lock = o.lock.clone();
+        broken.synced = o.synced;
+        broken.unclean = o.unclean;
+        broken.more = o.more.clone();
+    }
     let failed = match bucket.put_if_match(&key, broken.encode(), watched) {
         Ok(_) => return Ok(Break::Ended(SessionState::Broken)),
         Err(ReplaceError::Stale) => None,
@@ -552,6 +701,10 @@ pub struct NodeLease {
     node: String,
     session: u64,
     policy: LivenessPolicy,
+    /// What the last session of this node said of its log. Every beat repeats
+    /// it: this build does not use the log, and the next one that does has to
+    /// know how far it was.
+    repeat: Option<LastBeat>,
     beats: Mutex<Beats>,
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
@@ -588,13 +741,14 @@ impl NodeLease {
             }
             // 0 stands for tools.
             let session = u64::from_le_bytes(session).max(1);
-            let lease = Self {
+            let mut lease = Self {
                 bucket: Arc::clone(&bucket),
                 root: root.to_string(),
                 key: keys.session(node, session)?,
                 node: node.to_string(),
                 session,
                 policy: policy.clone(),
+                repeat: None,
                 beats: Mutex::default(),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
@@ -603,7 +757,10 @@ impl NodeLease {
                 round: Mutex::new(()),
                 noted: Mutex::new(None),
             };
-            let old = lease.wait_for_node_id()?;
+            let (old, repeat) = lease.wait_for_node_id()?;
+            // Before the first beat, and the claim comes after that. So the
+            // session that the claim names always says it.
+            lease.repeat = repeat;
             match lease.begin(old) {
                 Ok(true) => break Arc::new(lease),
                 // Somebody else was faster. With a new session, because nobody
@@ -653,24 +810,26 @@ impl NodeLease {
     }
 
     /// Wait until the session that has the node ID has ended, and break it if
-    /// it is silent. Returns the version of the claim that we may replace.
-    fn wait_for_node_id(&self) -> io::Result<Option<ETag>> {
+    /// it is silent. Returns the version of the claim that we may replace, and
+    /// what that session said of the log.
+    fn wait_for_node_id(&self) -> io::Result<(Option<ETag>, Option<LastBeat>)> {
         /// Who has the node ID.
         enum Holder {
             /// Nobody: this is the claim we may replace.
-            Gone(Option<ETag>),
+            Gone(Option<ETag>, Option<LastBeat>),
             /// What we watch is the object of `session`, or the claim itself if
             /// that does not decode.
             Live {
                 claim: ETag,
                 session: Option<u64>,
                 seen: ETag,
+                object: Option<SessionObject>,
             },
         }
         let bucket = self.bucket.as_ref();
         let look = || {
             let Some((decoded, claim)) = read_claim(bucket, &self.root, &self.node)? else {
-                return Ok(Holder::Gone(None));
+                return Ok(Holder::Gone(None, None));
             };
             let Ok(decoded) = decoded else {
                 let (seen, session) = (claim.clone(), None);
@@ -678,17 +837,22 @@ impl NodeLease {
                     claim,
                     session,
                     seen,
+                    object: None,
                 });
             };
             let session = Some(decoded.session);
             Ok(
                 match read_session(bucket, &self.root, &self.node, decoded.session)? {
-                    None => Holder::Gone(Some(claim)),
-                    Some((Some(o), _)) if o.state.is_final() => Holder::Gone(Some(claim)),
-                    Some((_, seen)) => Holder::Live {
+                    None => Holder::Gone(Some(claim), None),
+                    // This build has no directory that could have the log.
+                    Some((Some(o), _)) if o.state.is_final() => {
+                        Holder::Gone(Some(claim), o.carried(|_| Ok(false))?)
+                    }
+                    Some((object, seen)) => Holder::Live {
                         claim,
                         session,
                         seen,
+                        object,
                     },
                 },
             )
@@ -698,13 +862,14 @@ impl NodeLease {
         let mut trouble = Trouble::new(self);
         loop {
             let asked = Instant::now();
-            let (claim, session, seen) = match look() {
-                Ok(Holder::Gone(claim)) => return Ok(claim),
+            let (claim, session, seen, object) = match look() {
+                Ok(Holder::Gone(claim, last)) => return Ok((claim, last)),
                 Ok(Holder::Live {
                     claim,
                     session,
                     seen,
-                }) => (claim, session, seen),
+                    object,
+                }) => (claim, session, seen, object),
                 Err(e) => {
                     trouble.suffer(e)?;
                     continue;
@@ -731,12 +896,14 @@ impl NodeLease {
             if watch.is_due(&self.policy) {
                 let Some(session) = session else {
                     // What is no claim has no session to break.
-                    return Ok(Some(claim));
+                    return Ok((Some(claim), None));
                 };
-                let by = (self.node.as_str(), self.session);
-                match break_session(bucket, &self.root, &self.node, session, &seen, by) {
+                let (watched, by) = ((object.as_ref(), &seen), (&*self.node, self.session));
+                match break_session(bucket, &self.root, &self.node, session, watched, by) {
                     Ok(Break::Changed) => {}
-                    Ok(_) => return Ok(Some(claim)),
+                    // Somebody else may have ended it, with other words. What
+                    // counts is what is stored.
+                    Ok(_) => continue,
                     Err(e) => trouble.suffer(e)?,
                 }
             }
@@ -938,12 +1105,11 @@ impl NodeLease {
             .filter_map(Weak::upgrade)
             .filter(|v| !v.is_fenced());
         SessionObject {
-            node: self.node.clone(),
-            session: self.session,
-            seq,
-            state,
             volumes: held.map(|v| v.vol_id().to_string()).collect(),
-            by: None,
+            synced: self.repeat,
+            // Our end says nothing about that log.
+            unclean: self.repeat.is_some(),
+            ..SessionObject::new(&self.node, self.session, seq, state)
         }
     }
 
@@ -1082,15 +1248,15 @@ enum Verdict {
 /// `asked`, after the manifest that names it was read, and arrived at `now`.
 fn judge(
     watch: &mut Watch,
-    found: Option<FoundSession>,
+    found: Option<&FoundSession>,
     (asked, now): (Instant, Instant),
     policy: &LivenessPolicy,
 ) -> Verdict {
     let Some((object, version)) = found else {
         return Verdict::Free(Free::Missing);
     };
-    watch.saw(version, asked, now, policy.interval);
-    match object.map(|o| o.state) {
+    watch.saw(version.clone(), asked, now, policy.interval);
+    match object.as_ref().map(|o| o.state) {
         Some(SessionState::Stopped) => Verdict::Free(Free::Stopped),
         Some(SessionState::Broken) => Verdict::Free(Free::Broken),
         Some(SessionState::Live) | None if watch.is_due(policy) => Verdict::Due,
@@ -1284,7 +1450,7 @@ impl<'a> Waiter<'a> {
         let asked = Instant::now();
         let found = read_session(bucket, self.root, node, *session).map_err(io_err)?;
         let times = (asked, Instant::now());
-        match judge(&mut seen.watch, found, times, &lease.policy) {
+        match judge(&mut seen.watch, found.as_ref(), times, &lease.policy) {
             Verdict::Free(why) => free(why),
             Verdict::Wait => {
                 if first {
@@ -1296,9 +1462,9 @@ impl<'a> Waiter<'a> {
                 Ok(Look::Wait)
             }
             Verdict::Due => {
-                let watched = seen.watch.version().expect("seen for W").clone();
-                let by = (lease.node(), lease.session());
-                break_session(bucket, self.root, node, *session, &watched, by).map_err(io_err)?;
+                let (object, version) = found.as_ref().expect("seen for W");
+                let (watched, by) = ((object.as_ref(), version), (lease.node(), lease.session()));
+                break_session(bucket, self.root, node, *session, watched, by).map_err(io_err)?;
                 // Whatever came of it, the next look finds it.
                 Ok(Look::Again)
             }
@@ -1407,10 +1573,11 @@ pub fn force_volume(
             let bucket = lease.bucket.as_ref();
             let found = read_session(bucket, root, &node, session).map_err(io_err)?;
             if let Some((object, version)) = found {
-                let ended = object.is_some_and(|o| o.state.is_final());
+                let ended = object.as_ref().is_some_and(|o| o.state.is_final());
                 let by = (ours.0.as_str(), ours.1);
                 if !ended {
-                    let done = break_session(bucket, root, &node, session, &version, by);
+                    let watched = (object.as_ref(), &version);
+                    let done = break_session(bucket, root, &node, session, watched, by);
                     let changed = done.map_err(io_err)? == Break::Changed;
                     if changed {
                         continue;
@@ -1517,12 +1684,9 @@ mod tests {
             for volumes in [vec![], vec!["v1".to_string(), "v2".to_string()]] {
                 for by in [None, Some(("n2".to_string(), 7))] {
                     let o = SessionObject {
-                        node: "node-1".into(),
-                        session: 0xdead_beef_0123,
-                        seq: 42,
-                        state,
                         volumes: volumes.clone(),
                         by,
+                        ..SessionObject::new("node-1", 0xdead_beef_0123, 42, state)
                     };
                     assert_eq!(SessionObject::decode(&o.encode()).unwrap(), o);
                 }
@@ -1531,6 +1695,7 @@ mod tests {
         // A later version may say more, or less.
         let o = SessionObject::decode(b"cowses1 n a 2 live load=3 x vols=v y=\n").unwrap();
         assert_eq!((o.session, o.volumes), (10, vec!["v".to_string()]));
+        assert_eq!(o.more, ["load=3", "x", "y="]);
         assert!(SessionObject::decode(b"cowses1 n a 2 stopped").is_ok());
         // Nobody may take these for a session that has ended.
         for bad in [
@@ -1544,6 +1709,116 @@ mod tests {
             "",
         ] {
             assert!(SessionObject::decode(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The words about the local log.
+    #[test]
+    fn words_of_the_log() {
+        let plain = SessionObject::new("n", 1, 2, SessionState::Live);
+        let full = SessionObject {
+            run: Some(0xab),
+            beat: Some(0),
+            lock: Some(LockFile {
+                boot: "1F-e".into(),
+                dev: 16,
+                ino: u64::MAX,
+            }),
+            synced: Some(LastBeat {
+                log: [0x0b; 16],
+                synced: Place {
+                    segno: 9,
+                    pos: 4096,
+                },
+                crc: 0x1f,
+            }),
+            unclean: true,
+            more: vec!["load=7".into(), "x".into()],
+            ..plain.clone()
+        };
+        let text = "cowses1 n 0000000000000001 2 live vols= run=00000000000000ab \
+                    beat=0000000000000000 lock=1F-e:16:18446744073709551615 \
+                    synced=0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b:9:4096:0000001f unclean load=7 x\n";
+        assert_eq!(String::from_utf8(full.encode()).unwrap(), text);
+        assert_eq!(SessionObject::decode(text.as_bytes()).unwrap(), full);
+
+        // One that cannot be read is absent, and the rest is there.
+        let id = "0b".repeat(16);
+        for bad in [
+            "run=0000000000000000".into(),
+            "run=ab".into(),
+            "run=+0000000000000ab".into(),
+            "beat=".into(),
+            "beat=000000000000000g".into(),
+            "lock=b:1".into(),
+            "lock=:1:2".into(),
+            "lock=a_b:1:2".into(),
+            "lock=b:+1:2".into(),
+            "lock=b:1:18446744073709551616".into(),
+            "lock=b:1:".into(),
+            format!("lock={}:1:2", "b".repeat(65)),
+            format!("synced={id}:1:2"),
+            format!("synced={id}:1:4294967296:00000000"),
+            format!("synced={id}:1:2:0"),
+            format!("synced={id}:1:2:00000000:3"),
+            format!("synced={}:1:2:00000000", "0".repeat(32)),
+            format!("synced={}:1:2:00000000", "\u{e9}".repeat(16)),
+        ] {
+            let text = format!("cowses1 n 1 2 live {bad} load=7 vols=v");
+            let want = SessionObject {
+                volumes: vec!["v".into()],
+                more: vec!["load=7".into()],
+                ..plain.clone()
+            };
+            assert_eq!(
+                SessionObject::decode(text.as_bytes()).unwrap(),
+                want,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_session_leaves_to_the_next_one() {
+        use SessionState::*;
+        let last = LastBeat {
+            log: [3; 16],
+            synced: Place {
+                segno: 1,
+                pos: 4096,
+            },
+            crc: 5,
+        };
+        for (state, run, unclean, clean) in [
+            (Live, true, false, false),
+            (Broken, true, false, false),
+            (Stopped, true, false, true),
+            (Stopped, false, false, false),
+            (Stopped, true, true, false),
+            (Stopped, false, true, false),
+        ] {
+            let mut o = SessionObject {
+                run: run.then_some(7),
+                unclean,
+                ..SessionObject::new("n", 1, 2, state)
+            };
+            assert_eq!(o.ended_clean(), clean);
+            let never = |_: &LogId| -> io::Result<bool> { panic!("asked for nothing") };
+            assert_eq!(o.carried(never).unwrap(), None);
+            o.synced = Some(last);
+            if !clean {
+                assert_eq!(o.carried(never).unwrap(), Some(last));
+                continue;
+            }
+            for has in [false, true] {
+                let asked = |id: &LogId| {
+                    assert_eq!(*id, last.log);
+                    Ok(has)
+                };
+                assert_eq!(o.carried(asked).unwrap(), has.then_some(last));
+            }
+            let failed = o.carried(|_| Err(io::Error::other("no disk")));
+            assert!(failed.is_err());
         }
     }
 
@@ -1595,16 +1870,9 @@ mod tests {
         let policy = LivenessPolicy::default();
         let start = Instant::now();
         let look = |w: &mut Watch, state: Option<SessionState>, secs| {
-            let object = state.map(|state| SessionObject {
-                node: "p".into(),
-                session: 1,
-                seq: 1,
-                state,
-                volumes: Vec::new(),
-                by: None,
-            });
+            let object = state.map(|state| SessionObject::new("p", 1, 1, state));
             let at = start + Duration::from_secs(secs);
-            judge(w, Some((object, tag(1))), (at, at), &policy)
+            judge(w, Some(&(object, tag(1))), (at, at), &policy)
         };
         for (state, why) in [
             (SessionState::Broken, Free::Broken),
@@ -1626,14 +1894,7 @@ mod tests {
         let start = Stamp::now();
         let at = |secs| start.plus(Duration::from_secs(secs));
         let live = |seq| {
-            let object = SessionObject {
-                node: "p".into(),
-                session: 1,
-                seq,
-                state: SessionState::Live,
-                volumes: Vec::new(),
-                by: None,
-            };
+            let object = SessionObject::new("p", 1, seq, SessionState::Live);
             Some((Some(object), tag(seq)))
         };
         let mut b = Beats::default();

@@ -36,10 +36,9 @@ struct VolumeLog {
 
 impl ChangeLog for VolumeLog {
     fn record(&self, seq: u64, head: &[u8], data: &[u8]) {
-        let record = [head, data].concat();
         let (stored, volume) = (self.stored.load(SeqCst), self.volume);
         // Refused after a barrier, until the next commit.
-        _ = self.log.append(volume, self.epoch, seq, stored, &record);
+        _ = self.log.append(volume, self.epoch, seq, stored, head, data);
         self.last.store(seq, SeqCst);
     }
     fn barrier(&self, seq: u64) {
@@ -168,6 +167,7 @@ fn nodes_die(seed: u64) {
         let beat = LastBeat {
             log: log.id(),
             synced: log.synced(),
+            crc: 0,
         };
         drop((fs, hook, log));
         disk.power_cut();

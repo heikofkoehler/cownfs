@@ -40,6 +40,7 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};
+use crate::local_log::LogId;
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
 
@@ -62,6 +63,8 @@ const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
 const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
 const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
 const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
+const TAG_LOG: u16 = 19 | TAG_WRITE_CRITICAL;
+const TAG_LOSS: u16 = 20 | TAG_WRITE_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -80,6 +83,8 @@ const DROPPED_TAGS: [u16; 8] = [
 const MORE_ROOTS_VERSION: u16 = 1;
 const DEFERRED_FREE_VERSION: u16 = 1;
 const SNAPSHOTS_VERSION: u16 = 1;
+const LOG_VERSION: u16 = 1;
+const LOSS_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -127,6 +132,42 @@ pub struct OldEpoch {
 /// Entries kept in [`Manifest::old_epochs`], so that a volume whose owners
 /// change all the time does not carry an ever longer list.
 pub const MAX_OLD_EPOCHS: usize = 64;
+
+/// The mark: this log may hold newer changes of the volume than the manifest.
+/// Without one the manifest is the whole truth. Who may replay it is in
+/// `docs/local-log-design.md`, section 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogMark {
+    /// Never 0.
+    pub log: LogId,
+    /// Whose records count.
+    pub epoch: u64,
+    /// The last change of that epoch which the manifest has.
+    pub seq: u64,
+    /// The change counter of that commit.
+    pub change: u64,
+    /// When that commit was staged, in seconds by the clock of its node. Only
+    /// for people: the clock may be set back.
+    pub time: u64,
+}
+
+/// A takeover may have lost changes that were confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Loss {
+    /// No grace period has ended since: locks are not given back.
+    pub open: bool,
+    /// When the takeover was.
+    pub at: u64,
+    /// Everything that `node` confirmed before this is there, by its clock.
+    pub kept: u64,
+    /// The log that may hold more, and what the manifest had of it. 0: not
+    /// known.
+    pub log: LogId,
+    pub epoch: u64,
+    pub seq: u64,
+    /// The owner that had confirmed it.
+    pub node: String,
+}
 
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +220,9 @@ pub struct Manifest {
     pub quota_usage: Vec<(u32, u64)>,
     /// Planned move: the node that may take over without waiting.
     pub successor: Option<String>,
+    // --- the local log
+    pub log: Option<LogMark>,
+    pub loss: Option<Loss>,
     /// Decoded from a manifest with unknown write-critical sections.
     /// Never encoded.
     pub writable: bool,
@@ -224,6 +268,8 @@ impl Manifest {
             blocks_in_use: 0,
             quota_usage: Vec::new(),
             successor: None,
+            log: None,
+            loss: None,
             writable: true,
         }
     }
@@ -376,6 +422,31 @@ impl Manifest {
         {
             return Err("an old epoch is not below the manifest's epoch".into());
         }
+        if let Some(mark) = &self.log {
+            let newest = mark.epoch == self.epoch;
+            if mark.log == [0; 16] {
+                return Err("the mark of a log without an ID".into());
+            }
+            if mark.epoch == 0 || mark.epoch > self.epoch {
+                return Err(format!("the mark of a log is of epoch {}", mark.epoch));
+            }
+            if mark.change > self.change_counter || (newest && mark.change != self.change_counter) {
+                return Err(format!(
+                    "the mark of a log is at change {}, the manifest at {}",
+                    mark.change, self.change_counter
+                ));
+            }
+            // A planned move comes after the last change, so there is nothing more.
+            if self.successor.is_some() {
+                return Err("a successor, and the mark of a log".into());
+            }
+        }
+        if let Some(loss) = &self.loss {
+            validate_id("node of a loss", &loss.node).map_err(|e| e.to_string())?;
+            if loss.kept > loss.at {
+                return Err("a loss of changes from after the takeover".into());
+            }
+        }
         Ok(())
     }
 
@@ -421,7 +492,58 @@ impl Manifest {
         if self.epoch == prev.epoch && self.session != prev.session {
             return Err("session changed without a new epoch".into());
         }
-        Ok(())
+        self.mark_follows(prev)?;
+        self.loss_follows(prev)
+    }
+
+    /// Nothing here depends on [`LogMark::time`]: a manifest that breaks a rule
+    /// is sent again and again, and a clock may be set back.
+    fn mark_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let Some(mark) = &self.log else {
+            return Ok(());
+        };
+        if self.epoch != prev.epoch {
+            return match prev.log == self.log {
+                true => Ok(()),
+                false => Err("a takeover changed the mark of the log".into()),
+            };
+        }
+        if mark.epoch != self.epoch {
+            return Err(format!(
+                "a commit of epoch {} kept the mark of epoch {}",
+                self.epoch, mark.epoch
+            ));
+        }
+        match prev.log.filter(|before| before.epoch == self.epoch) {
+            Some(before) if before.log != mark.log => Err("the log changed in an epoch".into()),
+            Some(before) if mark.seq < before.seq || mark.change < before.change => Err(format!(
+                "the mark of the log went back from {} to {}",
+                before.seq, mark.seq
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn loss_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let open = prev.loss.as_ref().filter(|l| l.open);
+        let new = self.loss.as_ref().filter(|l| l.open);
+        // An open one stays, or a worse one takes its place.
+        let covers = |before: &Loss| new.is_some_and(|l| l.kept <= before.kept);
+        let right = match open {
+            None if self.epoch != prev.epoch => true,
+            None => self.loss == prev.loss || self.loss.is_none() || new.is_some(),
+            Some(before) => {
+                let ended = Loss {
+                    open: false,
+                    ..before.clone()
+                };
+                covers(before) || (self.epoch == prev.epoch && self.loss == Some(ended))
+            }
+        };
+        match right {
+            true => Ok(()),
+            false => Err("what a takeover has lost was changed or left out".into()),
+        }
     }
 
     // --- encoding
@@ -522,6 +644,30 @@ impl Manifest {
             section(&mut body, TAG_SUCCESSOR, s)?;
         }
 
+        if let Some(mark) = &self.log {
+            let mut s = W::default();
+            s.bytes(&LOG_VERSION.to_le_bytes());
+            s.bytes(&mark.log);
+            s.u64(mark.epoch);
+            s.u64(mark.seq);
+            s.u64(mark.change);
+            s.u64(mark.time);
+            section(&mut body, TAG_LOG, s)?;
+        }
+
+        if let Some(loss) = &self.loss {
+            let mut s = W::default();
+            s.bytes(&LOSS_VERSION.to_le_bytes());
+            s.bytes(&[loss.open as u8]);
+            s.u64(loss.at);
+            s.u64(loss.kept);
+            s.bytes(&loss.log);
+            s.u64(loss.epoch);
+            s.u64(loss.seq);
+            s.str(&loss.node);
+            section(&mut body, TAG_LOSS, s)?;
+        }
+
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
         out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
@@ -577,7 +723,7 @@ impl Manifest {
                 TAG_CORE => {
                     m.generation = s.u64()?;
                     m.epoch = s.u64()?;
-                    m.uuid = s.take(16)?.try_into().unwrap();
+                    m.uuid = s.id()?;
                     m.next_inode = s.u64()?;
                     m.next_snap = s.u64()?;
                     m.next_block = s.u64()?;
@@ -641,11 +787,7 @@ impl Manifest {
                     m.snaps = SnapHead {
                         newest: s.u64()?,
                         boundary: s.u64()?,
-                        work: match s.take(1)?[0] {
-                            0 => false,
-                            1 => true,
-                            other => return Err(bad(&format!("unfinished work is {other}"))),
-                        },
+                        work: s.flag("unfinished work")?,
                     };
                 }
                 TAG_QUOTA => {
@@ -656,6 +798,34 @@ impl Manifest {
                 }
                 TAG_SUCCESSOR => {
                     m.successor = Some(s.str()?);
+                }
+                TAG_LOG => {
+                    if s.u16()? != LOG_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.log = Some(LogMark {
+                        log: s.id()?,
+                        epoch: s.u64()?,
+                        seq: s.u64()?,
+                        change: s.u64()?,
+                        time: s.u64()?,
+                    });
+                }
+                TAG_LOSS => {
+                    if s.u16()? != LOSS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.loss = Some(Loss {
+                        open: s.flag("open loss")?,
+                        at: s.u64()?,
+                        kept: s.u64()?,
+                        log: s.id()?,
+                        epoch: s.u64()?,
+                        seq: s.u64()?,
+                        node: s.str()?,
+                    });
                 }
                 TAG_HOUSEKEEPING => {
                     m.copy_from = s.u64()?;
@@ -808,6 +978,16 @@ impl<'a> R<'a> {
     }
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn id(&mut self) -> io::Result<[u8; 16]> {
+        Ok(self.take(16)?.try_into().unwrap())
+    }
+    fn flag(&mut self, what: &str) -> io::Result<bool> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(bad(&format!("{what} is {other}"))),
+        }
     }
     /// An element count, rejected if `n * min_elem_len` cannot fit in
     /// what is left (so a corrupt count cannot force a huge allocation).
@@ -1198,6 +1378,273 @@ mod tests {
         }
     }
 
+    /// [`full`] as commit 338921b wrote it, the last one before the sections about
+    /// the local log.
+    const BEFORE_THE_LOG: &str = "\
+        636f776d6673743102000000000000001b02000000000000f6a113cd0000000001805c0000002a0000000000\
+        00000300000000000000090909090909090909090909090909094d0000000000000002000000000000008813\
+        0000000000000002000000002a36fe9c9717393000000000000000000040000000000b020000000000000280\
+        1b000000060000006e6f64652d6105000000766f6c2d37efcdab896745230103807000000064000000000000\
+        0002000000320000000000000004000000000000006500000000000000010000001400000000000000020000\
+        000000000066000000000000000700000084030000000000001e000000000000006700000000000000010000\
+        00010000000000000001000000000000001080590000000200400000010002000001000328003f434585bc8d\
+        0403011901280001000000010101012984c49fd50c010100010001f403000327808080800800d08603010000\
+        03278080808008d0860301d08603019118020000bda664821140080000000100010103010901124013000000\
+        010001000000000000000006000000000000000e406400000027000000000000000200000001000000000000\
+        0004000000000000000000000000000000100000000000000000f15365000000000100000002000000000000\
+        00080000000000000011000000000000001e0000000000000064f15365000000000000000009401c00000002\
+        000000000000000a00000000000000e803000001020000000000000a400a000000060000006e6f64652d62";
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        let digits = hex.as_bytes().chunks(2);
+        let digits = digits.map(|h| std::str::from_utf8(h).unwrap());
+        digits.map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+    }
+
+    const MARK: LogMark = LogMark {
+        log: [0xab; 16],
+        epoch: 3,
+        seq: 812,
+        change: 12345,
+        time: 1_700_000_200,
+    };
+
+    fn a_loss() -> Loss {
+        Loss {
+            open: true,
+            at: 1_700_000_300,
+            kept: 1_700_000_200,
+            log: MARK.log,
+            epoch: 2,
+            seq: 7,
+            node: "node-a".into(),
+        }
+    }
+
+    /// [`full`] in epoch 3 with a mark of this epoch and an open loss.
+    fn marked() -> Manifest {
+        Manifest {
+            successor: None,
+            log: Some(MARK),
+            loss: Some(a_loss()),
+            ..full()
+        }
+    }
+
+    #[test]
+    fn without_a_log_nothing_changes() {
+        assert_eq!(full().encode(), from_hex(BEFORE_THE_LOG));
+        let before = Manifest {
+            log: None,
+            loss: None,
+            ..marked()
+        };
+        let plain = before.encode();
+        for (m, more) in [
+            (
+                Manifest {
+                    loss: None,
+                    ..marked()
+                },
+                6 + 50,
+            ),
+            (
+                Manifest {
+                    log: None,
+                    ..marked()
+                },
+                6 + 55 + "node-a".len(),
+            ),
+        ] {
+            let raw = m.encode();
+            assert_eq!(raw.len(), plain.len() + more);
+            let old = |tag, p: &[u8]| (![TAG_LOG, TAG_LOSS].contains(&tag)).then(|| p.to_vec());
+            assert_eq!(map_sections(&raw, old), plain);
+        }
+    }
+
+    /// An old build must not write the next manifest: it would drop the mark,
+    /// and nobody would hear of what is in the log only.
+    #[test]
+    fn who_does_not_know_the_log_cannot_write() {
+        let raw = marked().encode();
+        assert_eq!(Manifest::decode(&raw).unwrap(), marked());
+        for tag in [TAG_LOG, TAG_LOSS] {
+            assert!(tag & TAG_WRITE_CRITICAL != 0 && tag & TAG_READ_CRITICAL == 0);
+            // For a build that has never heard of it, its number is one of these.
+            let unknown = with_extra_section(&full().encode(), tag + 0x100, b"");
+            assert!(!Manifest::decode(&unknown).unwrap().writable);
+            // A later form of it: the content is not looked at.
+            let newer = |t, p: &[u8]| match t == tag {
+                true => Some(b"\x02\0?".to_vec()),
+                false => Some(p.to_vec()),
+            };
+            let got = Manifest::decode(&map_sections(&raw, newer)).unwrap();
+            assert!(!got.writable);
+            assert_eq!(
+                (got.log.is_some(), got.loss.is_some()),
+                (tag != TAG_LOG, tag != TAG_LOSS)
+            );
+            for by in 0..120 {
+                let resize = |t, p: &[u8]| {
+                    let mut p = p.to_vec();
+                    if t == tag && by != p.len() {
+                        p.resize(by, 0);
+                    }
+                    Some(p)
+                };
+                let same = map_sections(&raw, resize);
+                let fits = same.len() == raw.len();
+                assert_eq!(
+                    Manifest::decode(&same).is_ok(),
+                    fits,
+                    "{tag:#x}: {by} bytes"
+                );
+            }
+        }
+        let open = |t, p: &[u8]| {
+            let mut p = p.to_vec();
+            if t == TAG_LOSS {
+                p[2] = 2;
+            }
+            Some(p)
+        };
+        assert!(Manifest::decode(&map_sections(&raw, open)).is_err());
+    }
+
+    #[test]
+    fn a_mark_and_a_loss_are_checked() {
+        let wrong = |what: &str, spoil: fn(&mut Manifest)| {
+            let mut m = marked();
+            m.validate().unwrap();
+            spoil(&mut m);
+            m.validate().expect_err(what);
+        };
+        wrong("no ID", |m| m.log.as_mut().unwrap().log = [0; 16]);
+        wrong("epoch 0", |m| m.log.as_mut().unwrap().epoch = 0);
+        wrong("a later epoch", |m| m.log.as_mut().unwrap().epoch = 4);
+        wrong("not of this commit", |m| {
+            m.log.as_mut().unwrap().change -= 1
+        });
+        wrong("a later change", |m| {
+            let mark = m.log.as_mut().unwrap();
+            (mark.epoch, mark.change) = (2, mark.change + 1);
+        });
+        wrong("a successor", |m| m.successor = Some("node-b".into()));
+        wrong("kept after it", |m| {
+            m.loss.as_mut().unwrap().kept = u64::MAX
+        });
+        wrong("no node", |m| m.loss.as_mut().unwrap().node = "a/b".into());
+        // That of an older epoch is from an older commit.
+        let mut m = marked();
+        let mark = m.log.as_mut().unwrap();
+        (mark.epoch, mark.change) = (2, mark.change - 1);
+        m.validate().unwrap();
+        m.loss.as_mut().unwrap().log = [0; 16];
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn a_mark_follows_the_one_before() {
+        let prev = marked();
+        let commit = |change: fn(&mut LogMark)| {
+            let mut next = prev.next();
+            change(next.log.as_mut().unwrap());
+            next.check_follows(&prev)
+        };
+        commit(|_| {}).unwrap();
+        commit(|m| (m.seq, m.change) = (m.seq + 1, m.change + 1)).unwrap();
+        commit(|m| m.time = 0).expect("a clock that was set back stops nothing");
+        commit(|m| m.seq -= 1).unwrap_err();
+        commit(|m| m.change -= 1).unwrap_err();
+        commit(|m| m.log = [1; 16]).unwrap_err();
+        commit(|m| m.epoch = 2).unwrap_err();
+        let mut next = prev.next();
+        next.log = None;
+        next.check_follows(&prev).unwrap();
+        // The first one of an epoch, also after that of another log.
+        let unmarked = next;
+        let mut next = unmarked.next();
+        next.log = Some(MARK);
+        next.check_follows(&unmarked).unwrap();
+
+        let taken = |from: &Manifest, log| {
+            let mut next = from.next();
+            (next.epoch, next.log) = (from.epoch + 1, log);
+            next.check_follows(from).map(|()| next)
+        };
+        let kept = taken(&prev, prev.log).unwrap();
+        taken(&prev, None).unwrap();
+        taken(&prev, Some(LogMark { epoch: 4, ..MARK })).unwrap_err();
+        taken(&prev, Some(LogMark { seq: 813, ..MARK })).unwrap_err();
+        taken(&unmarked, Some(MARK)).unwrap_err();
+        // Its first commit has a mark of its own or none.
+        let first = |log| {
+            let mut next = kept.next();
+            next.log = log;
+            next.check_follows(&kept)
+        };
+        first(None).unwrap();
+        first(kept.log).unwrap_err();
+        let (log, epoch, seq) = ([1; 16], 4, 1);
+        first(Some(LogMark {
+            log,
+            epoch,
+            seq,
+            ..MARK
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn an_open_loss_is_not_forgotten() {
+        let open = a_loss();
+        let closed = || Loss {
+            open: false,
+            ..a_loss()
+        };
+        let worse = Loss {
+            kept: open.kept - 5,
+            at: open.at + 9,
+            node: "node-b".into(),
+            ..a_loss()
+        };
+        let later = Loss {
+            kept: open.kept + 5,
+            ..worse.clone()
+        };
+        let (none, open, worse, later) = (None, Some(open), Some(worse), Some(later));
+        let changed = Some(Loss { seq: 8, ..closed() });
+        let closed = Some(closed());
+        let follows = |before: &Option<Loss>, after: &Option<Loss>, taken: bool| {
+            let mut prev = marked();
+            (prev.log, prev.loss) = (None, before.clone());
+            let mut next = prev.next();
+            next.loss = after.clone();
+            next.epoch += u64::from(taken);
+            next.check_follows(&prev).is_ok()
+        };
+        // Before, after, in a commit, and in a takeover.
+        for (before, after, commit, takeover) in [
+            (&none, &none, true, true),
+            (&none, &open, true, true),
+            (&none, &closed, false, true),
+            (&open, &open, true, true),
+            (&open, &closed, true, false),
+            (&open, &changed, false, false),
+            (&open, &none, false, false),
+            (&open, &worse, true, true),
+            (&open, &later, false, false),
+            (&closed, &closed, true, true),
+            (&closed, &none, true, true),
+            (&closed, &changed, false, true),
+            (&closed, &later, true, true),
+        ] {
+            let got = [false, true].map(|taken| follows(before, after, taken));
+            assert_eq!(got, [commit, takeover], "{before:?} and then {after:?}");
+        }
+    }
+
     /// Volumes with the first four trees only are stored as they were before
     /// a manifest could have more, but for the version and the section about
     /// the snapshots.
@@ -1325,12 +1772,16 @@ mod tests {
 
     #[test]
     fn every_corruption_is_rejected() {
-        let raw = full().encode();
+        every_corruption_of(&full().encode());
+        every_corruption_of(&marked().encode());
+    }
+
+    fn every_corruption_of(raw: &[u8]) {
         // Flipping any single bit, or truncating anywhere, never
         // decodes to a manifest (header, checksum or body all covered).
         for i in 0..raw.len() {
             for bit in [0, 7] {
-                let mut bad = raw.clone();
+                let mut bad = raw.to_vec();
                 bad[i] ^= 1 << bit;
                 assert!(Manifest::decode(&bad).is_err(), "bit {bit} of byte {i}");
             }
@@ -1619,9 +2070,7 @@ mod tests {
 
     #[test]
     fn an_old_manifest_is_refused() {
-        let hex = NO_TABLE_YET.as_bytes().chunks(2);
-        let digits = hex.map(|h| std::str::from_utf8(h).unwrap());
-        let mut raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
+        let mut raw = from_hex(NO_TABLE_YET);
         let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
         assert!(said(&raw).contains("version 1"));
         // Nor one of this version that looks like it.
