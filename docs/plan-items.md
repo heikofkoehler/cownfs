@@ -1371,7 +1371,7 @@ As built: [how a call works and its limits](architecture.md#snapshots-by-a-call)
 
 - `stored` in server/snapshots.rs asks for the commit with the last change of the snapshots (`Fs::ticket_for_snapshots`). That means the bucket at every level, and the log never answers it: `a_snapshot_is_there_without_the_log` in nfs/tests/p99_log_replies.rs.
 - V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket, with `Fs::ticket_for_snapshots`. `snapshot_make` finds a snapshot with the same ID however old it is, and the hash counts for ten minutes: if `new` is false, read `origin.made` with `snapshot_info` in the same closure, and answer EXIST after that time. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
-- V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. Whatever changes the record calls `snapshots_changed`, as it does, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
+- Whatever changes the record of a snapshot calls `snapshots_changed`, as the calls for forks do, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
 - V4.12 and 5.20: the record has an expiry, and the call refuses the parameter `expiry` until something acts on it.
 - 4.16: a closed volume gets 503, since no node serves it. The call has to open it.
 - K6: TLS goes into admin_client.rs.
@@ -1407,9 +1407,10 @@ A branch reads its parent's segments and never writes or deletes them.
 
 object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.3, 5.4 and V4.2, and after V5.1, since the lineage names volumes by their uuid. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. That counter starts with the nodes and data blocks of the snapshot's record (5.1), is in the manifest, and falls when the last use in the branch ends, its own snapshots included. After a detach it is 0, although the numbers are still below the boundary. All blocks of an extent are in one segment (5.9), so one look at its first block says whether it is inherited, but the counter falls by the number of blocks that go. The length of the extent tree of a branch is the data blocks of the record. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
 
-As built: the format is in [storage-layout.md](storage-layout.md#the-lineage-of-a-branch), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in object/lineage.rs and `SegmentDevice::location`. `Manifest::branch_of` makes manifest 1, and `debug_create_branch` is a way to one for tests. Notes for what comes next:
+As built: the format is in [storage-layout.md](storage-layout.md#the-lineage-of-a-branch), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in object/lineage.rs and `SegmentDevice::location`. `Manifest::branch_of` makes manifest 1. Notes for what comes next:
 
-- V4.4: a server refuses a branch (`not_a_branch` in object/volume.rs, called by `open_volume_with`, by the search for the owner in liveness.rs, and by replica.rs). Tests and tools open one with session 0.
+- V4.4: a server refuses a branch (`not_a_branch` in object/volume.rs, called by `open_volume_with`, by the search for the owner in liveness.rs, and by replica.rs). Tests and tools open one with session 0. Until then a server must not call `first_use` either, which does not refuse.
+- V4.4: `Origin::newest_after(ticket)` reads the newest manifest by a read that began after the one with that number, and shares it. That is the second look: take `begun()` first, then look at what is remembered.
 - V3.6 (rollback): the count of inherited blocks never rises. What a rollback brings back was held by a snapshot, so it was never taken off.
 - V4.15: what a fork uses itself is `blocks_in_use` less `inherited`.
 - Tests: object/tests/branches.rs, and both tests with random orders also run in a branch, each night with new seeds.
@@ -1438,6 +1439,8 @@ From V4.2, for V4.3 to V4.6:
 
 ### V4.5 Branches: fork entry and first use **F** (L)
 
+*Merged.*
+
 A name that costs one record, and becomes a volume when somebody uses it.
 
 New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35, 5.7 (secret key for the hash of names), V3.4 (the record of a snapshot has the number of its forks) and 4.11a: the design stands, if the handle from CREATE never answers MOVED ([F1, F2, F9](#answers-of-411a)). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
@@ -1456,6 +1459,15 @@ From 5.7: the first manifest of a fork copies `name_key` of its parent, or no na
 *Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
 
 From V4.3: `Manifest::branch_of` makes manifest 1 and copies `name_key`. It takes the key of the entry (`entry_key` with the real slot) and the session of its owner, so this item can write it with a takeover in the same request, without a second manifest. It refuses a size that leaves no room to delete anything, unless that is the size of the parent: the call must say so. The first commit after the first use costs one segment and one manifest, also for a fork that is only read, since it stores the empty tree of snapshots; the [request table](volume-scale-design.md#first-use-of-a-fork) does not have them, and nobody waits for them. Remove `debug_create_branch`. Until the entry is there nothing keeps the snapshot of a branch.
+
+As built: the format is in [storage-layout.md](storage-layout.md#fork-entries), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in core/engine/forks.rs and object/branch.rs. Notes for what comes next:
+
+- V4.6: `Fs::fork_remove` only takes the entry away. Whoever calls it has the decision object in the bucket first: `decide` in object/branch.rs, with `Decision::Dropped`. Nothing deletes these objects yet. A first use that finds no entry in step 5 leaves manifest 1, and maybe a decision object made anew; the searches of 4.19 and 7.2 find them. A read-only open at manifest 1 (`open_volume_read_only`, replica.rs, `churnfs-fsck`) does not look for the entry: decide that here.
+- V4.7: `first_use` takes a closure for the call to the owner of the parent. It holds the lock of the volume in this process meanwhile, so give the call a time limit, and answer `Asked::Later` after it. After `LastWord` it reads the parent once more, since a commit may have come between. `FirstUse::Dropped` means that the owner should be told. How many run at once is for the caller to limit.
+- V4.12: `first_use` refuses an entry with an expiry. The due marker goes in before the decision object, and then that refusal goes.
+- 5.20: `first_use` refuses an entry with a level or an allowance, until manifest 1 can store them.
+- V4.13: `fork_add` finds its slot by the tree alone, so a replay finds the same one. It checks the size and the quarter of the slots, and no other limit: that of names, and that a fork has no forks, are for the caller. The same call has the same maker and hash, however old the entry is.
+- Tests: names against a model in core/engine/forks.rs, each night with 2 million; object/tests/forks.rs. tests/common/forks.rs makes a fork in the usual way.
 
 ### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
 

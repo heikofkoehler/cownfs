@@ -617,14 +617,32 @@ commit without it, like a client.
 
 #### Branches of a snapshot
 
-The reading and writing of a branch is built, but no server opens one yet, and nothing but
-tests makes one. What is missing is in the plan, from
+Names of forks, their first use, and the reading and writing of a branch are built. But no
+server opens one yet, and nothing that a client or an operator can call makes one. What is missing is in the plan, from
 [V4.4](plan-items.md#v44-branches-follow-the-parents-compaction-m) on.
 
 A branch is a volume of its own, with its own manifests, segments and owner. Its first
 manifest has the roots of a snapshot of the parent, so making one writes one object, whatever
 the size. Its own block numbers begin at the boundary of the snapshot, so no number means two
 things.
+
+*Names.* A fork begins as an [entry](storage-layout.md#fork-entries) in the tree of snapshots
+of its parent, and the volume is made when somebody uses it. Adding or removing one changes two
+records, in an ordinary commit. At the level `local` these two changes have no record in the log, so
+replies of the volume wait for the bucket until they are stored.
+
+- A name is found from its hash: read from that slot on, up to the first empty one. A removed
+  name in the middle of a row leaves a mark, so that a search goes on behind it. A new name takes the first
+  marked slot, but only after the search has found that it is not there further on.
+- Names and marks may fill a quarter of the slots, so a search reads a few records. With more
+  names the call is refused like one over a quota.
+- The number of entries is in the companion record, and a snapshot with any is not deleted.
+
+*First use.* `first_use` in object/branch.rs makes the volume, without the owner of the parent if
+the entry is in the bucket. The steps, and why their order is safe, are in the
+[design](volume-scale-design.md#first-use-of-a-fork). All first uses in a process share the reads of
+the parent: each read has a number, and a first use that must know what is true after its manifest 1
+takes only a read with a higher number than the last one that had begun by then.
 
 *Reading.* A segment from the first own one on is in the table of the branch. Below that, the
 [lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
@@ -633,7 +651,8 @@ never changes its number. If no table has it, it is lost, and the read gets an e
 does the read of a block that is not live in that table any more: the compaction would leave it
 out, and it would read as zeros. A snapshot that is kept has all its blocks live there.
 
-- Opening a branch asks nothing of the other volumes. Its first owner has one commit to
+- Opening a branch asks nothing of the other volumes, unless its newest manifest is number 1: then
+  the entry must still be there. Its first owner has one commit to
   make, which stores the empty tree of snapshots. The first read of a
   segment of each costs one listing and one manifest, and then the pages of its table on the
   way to the segment.
@@ -644,7 +663,8 @@ out, and it would read as zeros. A snapshot that is kept has all its blocks live
 - Names of objects are only unique within a volume. So the cache has the volume in its
   keys, and each volume its own list of the last pages.
 
-*Writing.* A branch stores and deletes only below its own prefix. When it lets go of an
+*Writing.* A branch stores and deletes only below its own prefix, but for the object of its first
+use that decides. When it lets go of an
 inherited block, and no snapshot of its own has it either, it only lowers the number of inherited
 blocks in its manifest. The parent does not learn of it. The blocks in use are
 those of the own table and the inherited ones, and a commit that does not add up is refused.

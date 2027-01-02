@@ -220,14 +220,14 @@ the part (24 bits). Part 0, all little-endian:
 | 16, 24, 32 | nodes of its inode, directory and extent tree (8 each) |
 | 40 | data blocks (8) |
 | 48, 56, 64 | next inode number, change counter, latest time stamp (8 each), as in the manifest |
-| 72 | change value of the directory with its forks below `.branches` (8): the change counter when the snapshot was made. Forks will raise it (V4.5) |
+| 72 | change value of the directory with its forks below `.branches` (8): the change counter when the snapshot was made, and then that of each change of its [forks](#fork-entries) |
 | 80 | ID of the call that made it (16), chosen by the caller, so that a repeated call finds the snapshot. Zeros: none |
 | 96 | when it was made (8), in seconds since 1970. 0: not said |
 | 104 | when it expires (8), in seconds since 1970. 0: never. Nothing acts on it yet ([V4.12](plan-items.md#v412-checkpoints-forks-and-volumes-that-expire-m)) |
-| 112 | number of its forks (4). Not 0: it cannot be deleted. Nothing counts them yet (V4.5) |
+| 112 | number of its [forks](#fork-entries) (4), used or not. Not 0: it cannot be deleted |
 | 116 | user ID of the caller (4), only if made with `mkdir` |
 | 120 | who made it (1): 0 not said, 1 the schedule, 2 a call on the admin port, 3 `mkdir` (V3.7) |
-| 121–123 | zeros |
+| 121–123 | number of free slots in the middle of its fork entries (3) |
 
 Each further part has the quota usage of 10 users, sorted by uid: uid (4) and
 blocks (8), then 4 zero bytes. Users without blocks are left out. Places that are
@@ -237,6 +237,37 @@ more for every 10 users.
 A record with another version, an unknown flag or an unknown maker is refused when it is
 first read: opening the volume reads none. There is no conversion from version 1, which
 had zeros from byte 72 on. A snapshot without part 0 is damage.
+
+#### Fork entries
+
+A fork begins as a name in the snapshot tree of its parent
+([why](volume-scale-design.md#recording-a-fork)). Only in object volumes: 124 bytes each,
+between the records of the snapshots and the companion records. The key is
+2⁶² + snapshot × 2²³ + slot. All little-endian:
+
+| Bytes | Field |
+|---|---|
+| 0 | version (1), now 1 |
+| 1 | flags (2). Bit 0: a free slot. Bits 1 and 2: who made it, as in byte 120 of a companion record, but not the schedule. Bits 3 and 4: level, 0 not said, 1 `local`, 2 `s3`. Bit 5: the expiry is a time without use |
+| 3 | length of the name (1) |
+| 4–67 | name, filled up with zeros |
+| 68 | uuid of its volume (16), not 0 |
+| 84 | hash of the call that made it (8), so that a repeated call finds it. 0: none |
+| 92 | when it was made (5), in seconds since 1970 |
+| 97 | user ID of the caller (4), only if made with `mkdir` |
+| 101 | size in MiB (4). 0: that of the parent |
+| 105 | expiry in minutes (4): since 1970, or with flag bit 5 without use. 0: never |
+| 109, 113, 117 | [allowance](volume-scale-design.md#limits-for-a-whole-tree): MiB, names, and the number of the last "less" (4 each) |
+| 121–123 | zeros |
+
+Nothing acts on the level and the allowance ([5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m)) or the
+expiry ([V4.12](plan-items.md#v412-checkpoints-forks-and-volumes-that-expire-m)) yet, and a fork with one of them cannot be used.
+
+The slot is the lowest 23 bits of the 55-bit hash of [the directory record](#the-directory-record),
+with 2⁶³ + snapshot in the place of the directory. If the slot is in use, the next one is taken, and after the last one comes the
+first. A name that goes out of the middle of such a row leaves a free slot: version 1, flag bit 0,
+and zeros. A record with another version, flag, maker or level is refused as a later format, and
+anything else that does not fit as damage.
 
 #### Dead lists
 
@@ -381,6 +412,7 @@ so that a listing is in order:
 | `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
 | `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, version (1 byte, 7 today), flags (1; bit 0: the grace period was not over, no other bit may be set), number of generations of IDs (1) and 8 bytes for each, number of records (4), then length (4) and content of each record. Another version, or a file of another volume in it: the new owner runs a grace period, and clients reclaim. [What it is for](architecture.md#when-a-volume-changes-its-owner) | the old owner | for each move. Another try has another generation, so a key of its own | by the new owner after it has read them, and by the old one if the move is given up. One stays if that fails |
+| `forks/<key>-<uuid>` | `used` or `dropped`: whether a [fork](#fork-entries) of this volume, by the key of its entry (16 hex digits) and the uuid of its volume, [comes into being](volume-scale-design.md#first-use-of-a-fork) | the first who uses the fork, on any node | once | by nobody yet ([V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m)) |
 
 How long the owner waits, and how much it keeps, is in
 [garbage-collection.md](garbage-collection.md#7-object-volumes).
@@ -555,6 +587,7 @@ number (2), a length (4) and its content.
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 | 21 | names | [key for the hash of names](#the-directory-record) (16) | does not open |
 | 22 | lineage | the volumes that a branch [reads from](#the-lineage-of-a-branch) | does not open |
+| 23 | forks | version of the section (2) = 1, number of [fork entries](#fork-entries) of all snapshots (8) | read-only |
 
 Only a server at the level `local` sets a mark (section 19), and only in a volume that was
 changed in the last minute or so. Section 20 is written when a volume with a mark is taken
@@ -562,7 +595,7 @@ over.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say, and only a
+Sections 9, 10, 15, 19, 20 and 23 are left out while they have nothing to say, and only a
 branch has section 22. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
@@ -594,7 +627,7 @@ have it. Section 22 says in which:
 |---|---|---|
 | version | 2 | 1 |
 | inherited | 8 | blocks in use, nodes and data, that are in no segment of the own table. In manifest 1 those of the snapshot, and it never rises |
-| entry | 8 | key of the record of this fork in the parent's tree of snapshots: 2⁶² + snapshot × 2²³ + slot |
+| entry | 8 | key of its [entry](#fork-entries) in the last of the volumes below |
 | count | 4 | number of volumes, at most 16 |
 | for each, oldest first, the parent last | 24 | its uuid (16), and the segment that is the first one of the next volume in the list (8). It has the segments from the end of the one before up to there |
 
@@ -611,8 +644,9 @@ the copies read-only.
 Manifest 1 of a branch names a tree of snapshots with 0 nodes, and no other tree and no other
 volume may have that. It means an empty tree, which the first commit stores.
 
-Nothing writes an entry yet ([V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l)): only tests make
-branches, all with slot 0.
+While manifest 1 is the newest one, the entry decides whether the branch exists: its first use may
+have ended before it knew that the name was still there. Without the entry, or with another uuid in
+it, there is no such volume.
 
 ### The segment table
 
@@ -846,7 +880,7 @@ stored. These steps change what this document describes:
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | Done by 5.9: one [extent](#extents) has up to 4 blocks. 5.10 writes them, and changes no format |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
+| [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
 
@@ -862,6 +896,8 @@ The order of these steps is in the
 | Lease | [core/lease.rs](../crates/churnfs-core/src/lease.rs) |
 | Tree node | [core/store.rs](../crates/churnfs-core/src/store.rs) |
 | Inode, extent, snapshot, keys of all trees | [core/engine/mod.rs](../crates/churnfs-core/src/engine/mod.rs) |
+| Fork entry | [core/engine/forks.rs](../crates/churnfs-core/src/engine/forks.rs) |
+| Object that decides about a fork | [object/branch.rs](../crates/churnfs-object/src/branch.rs) |
 | Directory record, hash of names | [core/engine/dirs.rs](../crates/churnfs-core/src/engine/dirs.rs), [core/siphash.rs](../crates/churnfs-core/src/siphash.rs) |
 | Extended attributes, the write path | [core/engine/files.rs](../crates/churnfs-core/src/engine/files.rs) |
 | Commit of an image | [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
