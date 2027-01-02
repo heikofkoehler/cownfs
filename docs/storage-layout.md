@@ -578,6 +578,11 @@ page above, or the manifest, has the length and the checksum too. A page that
 is missing or does not match is an error that names the key. It is never read as
 zeros.
 
+A segment of its own can be in the table without an object: if all its blocks were freed
+in the commit that gave them out, nobody wrote them. All blocks that the table then says
+are in use wait in section 17 of the manifest for their release. Any other
+segment without an object is damage.
+
 A commit does not write a page for each change. Section 16 has up to about 4,096
 changes that wait (32,768 while a deletion frees a lot), and a commit moves them
 to pages when there are more, or when the last time is 30 seconds ago

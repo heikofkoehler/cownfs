@@ -11,7 +11,7 @@ plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
 gate still needs four green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
-3.28a, 3.36a, 3.40, 4.7 to 4.10, 4.11a, 5.7 and V5.1. Being built or reviewed: 3.36b, 3.37, 3.39a, 4.23, 5.6 and V3.4. The work runs in
+3.28a, 3.36a, 3.40, 4.7 to 4.10, 4.11a, 5.6, 5.7 and V5.1. Being built or reviewed: 3.36b, 3.37, 3.39a, 4.23 and V3.4. The work runs in
 [lanes](#lanes).
 
 ## The plan at a glance
@@ -65,7 +65,7 @@ that change a stored format.
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
 | 12 | merged: 5.16, V4.2, 3.36a, 4.7, 5.7; **running**: 3.36b | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | merged: 3.28a, 3.40, 4.10, V5.1; **running**: 3.37, 4.23, 5.6 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
+| 13 | merged: 3.28a, 3.40, 4.10, 5.6, V5.1; **running**: 3.37, 4.23 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | merged: 4.9 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
@@ -241,7 +241,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 5.3 Snapshots 3 of 3 | merged | M3 |
 | 5.7 Directory records | merged | M3 |
-| 5.6 Metadata and data segments | – | M3 |
+| 5.6 Metadata and data segments | merged | M3 |
 | 5.9 Extents 1 of 2 | – | M3 |
 | 5.10 Extents 2 of 2 | 5.9 | M4 |
 | V5.2 Junction inode **F** | 5.7 | M4 |
