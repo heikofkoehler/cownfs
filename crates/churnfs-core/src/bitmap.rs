@@ -332,8 +332,9 @@ impl PagedBitmap {
     }
 
     /// A commit is about to write these blocks as free, although they are in
-    /// use in memory. It may fail in the middle and leave pages of both
-    /// kinds, so the blocks of the last commit stay too.
+    /// use in memory. Until it is done, pages are read from the area of the
+    /// last one, and if it fails, the other area has pages of both kinds. So
+    /// the blocks of the last commit stay too.
     pub fn writing_as_free(&mut self, blocks: &[u64]) {
         self.only_free_on_disk.extend(blocks);
         self.only_free_on_disk.sort_unstable();
