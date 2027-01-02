@@ -794,6 +794,16 @@ impl Fs {
     /// out changes and the end of a commit, and the inflight lock the
     /// beginning of one.
     pub fn ticket_for_state(&self) -> Option<u64> {
+        self.state_ticket(true)
+    }
+
+    /// The same for somebody whom the log of the node will probably answer: it
+    /// does not wake the committer. See [`TxgCoord::ask`].
+    pub fn quiet_ticket_for_state(&self) -> Option<u64> {
+        self.state_ticket(false)
+    }
+
+    fn state_ticket(&self, wake: bool) -> Option<u64> {
         if self.read_only {
             return None;
         }
@@ -804,7 +814,10 @@ impl Fs {
         // commit in flight until a new ticket asks for it.
         let open = self.change_count() != self.staged_changes.load(SeqCst);
         if open || self.txg.is_dirty() || inflight.is_some() && self.txg.has_error() {
-            return Some(self.txg.mark_dirty());
+            return Some(match wake {
+                true => self.txg.mark_dirty(),
+                false => self.txg.mark_quiet(),
+            });
         }
         inflight.as_ref().map(|p| p.txg)
     }

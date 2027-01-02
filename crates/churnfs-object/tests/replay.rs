@@ -1,7 +1,6 @@
 //! A volume whose last changes were confirmed by the log of its node, and then the
 //! process is gone: who opens the volume again, with what, and what is said of it.
-//! No client gets an answer from the log before item 3.37, so the test is the
-//! server: a change counts as confirmed by the same three questions.
+//! The test is the server: a change counts as confirmed by the same three questions.
 
 mod common;
 mod ownership_common;

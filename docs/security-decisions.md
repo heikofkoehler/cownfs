@@ -160,6 +160,21 @@ churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
 - A `ro` client can still take locks and open files so that others may not
   write them (share deny).
 
+### The local log
+
+At the level `local` ([README](../README.md#what-fsync-promises)) a server keeps the last
+changes of its volumes in `--log-dir`, also the contents of files. So data of clients is
+on the disk of the server, not only in its memory and in the bucket.
+
+- The directory has mode 0700 and its files 0600: the user of the server and root can
+  read them.
+- **Nothing in it is encrypted**, not even if the bucket is. Use an encrypted disk if the
+  machine may be stolen or the disk is thrown away.
+- What the bucket has is not wiped from the log at once: a file of 64 MiB is used again or
+  deleted later. Delete the directory, after a clean stop, when a machine gets another
+  purpose.
+- `--log-dir none` keeps everything off the disk, at the level `s3`.
+
 ## 3. No ACLs, No Delegations
 
 ### NFSv4 ACLs (RFC 7530 §5.11)

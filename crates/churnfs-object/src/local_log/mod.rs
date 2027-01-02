@@ -1,8 +1,7 @@
 //! The log of a node on its own disk: one file after the other with the
 //! changes of all its volumes, so that many replies share one sync.
 //!
-//! No server uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
-//! is built like this is in `docs/local-log-design.md`, the layout of its files
+//! Why it is built like this is in `docs/local-log-design.md`, the layout of its files
 //! in `docs/storage-layout.md`.
 //!
 //! It knows volumes, epochs, `seq` and bytes, not what the bytes mean. Each
@@ -23,7 +22,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -175,8 +174,11 @@ pub struct LogStatus {
     pub most: usize,
     pub bytes_on_disk: u64,
     /// Since the start.
+    pub records: u64,
     pub frames: u64,
     pub syncs: u64,
+    /// For writing and syncing those frames.
+    pub sync_time: Duration,
     pub bytes_written: u64,
     /// Records that are in memory only.
     pub bytes_waiting: usize,
@@ -410,6 +412,14 @@ fn segment_of(name: &str) -> Option<u64> {
     (segno < 1 << 62 && segment_name(segno) == name).then_some(segno)
 }
 
+/// Does `dir` have a log? This changes nothing. False if it cannot be read.
+pub fn is_there(dir: &Path) -> bool {
+    let is_ours = |name: &str| name == ID || segment_of(name).is_some();
+    std::fs::read_dir(dir).is_ok_and(|mut files| {
+        files.any(|f| f.is_ok_and(|f| f.file_name().to_str().is_some_and(is_ours)))
+    })
+}
+
 /// Replaces the file `id`. A crash leaves the old or the new one.
 fn write_ids(disk: &dyn Disk, ids: &Ids) -> io::Result<()> {
     remove_if_there(disk, ID_NEW)?;
@@ -626,6 +636,12 @@ impl LocalLog {
         recover::old_records_of(&self.core.state(), volume)
     }
 
+    /// Why the log confirms nothing until the next start: its disk has failed, or it
+    /// is closed.
+    pub fn given_up(&self) -> Option<String> {
+        self.core.state().out.clone()
+    }
+
     /// Hands over the records that recovery has found, in order, from `from_seq`
     /// on and up to the first gap, or until `each` returns false. Returns the
     /// last `seq` that `each` got.
@@ -645,6 +661,23 @@ impl LocalLog {
     /// take the directory. The lock is free once this is dropped.
     pub fn close(&self) -> io::Result<()> {
         self.end(Stop::Close)
+    }
+
+    /// The same, but it waits at most `limit`, since the disk may hang. Nothing that
+    /// was confirmed is lost by that.
+    pub fn close_within(self: &Arc<Self>, limit: Duration) -> io::Result<()> {
+        let (log, (done, closed)) = (Arc::clone(self), mpsc::channel());
+        let close = move || {
+            let result = log.close();
+            // The caller may be the last who has the lock.
+            drop(log);
+            let _ = done.send(result);
+        };
+        std::thread::Builder::new()
+            .name("log-close".into())
+            .spawn(close)?;
+        let hangs = || io::Error::new(io::ErrorKind::TimedOut, "its disk does not answer");
+        closed.recv_timeout(limit).unwrap_or_else(|_| Err(hangs()))
     }
 
     fn end(&self, how: Stop) -> io::Result<()> {

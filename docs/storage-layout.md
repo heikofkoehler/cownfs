@@ -457,10 +457,8 @@ volumes by it. `by` is there if the session is broken, and says who did it.
 
 The other words are about the [local log](#the-local-log) of the node. Each is left out
 if there is nothing to say. Every server writes `run` and `beat`. Only one with a log writes
-`lock` and a `synced` of its own, and no server has one before
-[3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Whoever breaks a session keeps all but
-`beat`. What they are for is in
-[local-log-design.md](local-log-design.md#4-who-may-replay).
+`lock` and a `synced` of its own. Whoever breaks a session keeps all but `beat`. What they
+are for is in [local-log-design.md](local-log-design.md#4-who-may-replay).
 
 | Word | Content |
 |---|---|
@@ -558,9 +556,9 @@ number (2), a length (4) and its content.
 | 21 | names | [key for the hash of names](#the-directory-record) (16) | does not open |
 | 22 | lineage | the volumes that a branch [reads from](#the-lineage-of-a-branch) | does not open |
 
-No server sets a mark (section 19) yet: that comes with
-[3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
-written only when a volume with a mark is taken over, so no volume has one either.
+Only a server at the level `local` sets a mark (section 19), and only in a volume that was
+changed in the last minute or so. Section 20 is written when a volume with a mark is taken
+over.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
@@ -717,7 +715,8 @@ each level of its tree.
 
 ## The local log
 
-Files in a directory of the node, not in the bucket. No server writes them yet (3.37). How the log works is in
+Files in a directory of the node (`--log-dir`), not in the bucket. A server writes them at
+the level `local`. How the log works is in
 [local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
 little-endian.
 

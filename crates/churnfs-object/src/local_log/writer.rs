@@ -94,7 +94,10 @@ impl Writer {
                 let needed = self.used.split_off(&lowest);
                 self.free.extend(std::mem::replace(&mut self.used, needed));
             }
-            match self.next_segment(can_free) {
+            let next = self.next_segment(can_free);
+            // There may be no frame after this: no space, or nobody needs one now.
+            self.core.state().busy = None;
+            match next {
                 Ok(None) => {}
                 Ok(Some(why)) => self.core.state().full = Some(Full { since: now, why }),
                 Err(e) => self.give_up(&e),
@@ -147,6 +150,7 @@ impl Writer {
         st.busy = None;
         st.status.frames += 1;
         st.status.syncs += 1;
+        st.status.sync_time += self.core.disk.now().saturating_sub(now);
         st.status.bytes_written += self.frame.len() as u64;
         drop(st);
         self.tell(answers);

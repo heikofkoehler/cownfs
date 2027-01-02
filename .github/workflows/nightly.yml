@@ -166,7 +166,8 @@ jobs:
         shell: bash
         run: |
           # The tests themselves fail if they checked too few.
-          for run in "ack.log volume" "ack.log image" "ack-server.log server"; do
+          for run in "ack.log volume" "ack.log image" "ack-server.log server" \
+            "ack-server.log server at local"; do
             read -r log kind <<< "$run"
             if ! grep -qE '^running [1-9][0-9]* tests?' "$log"; then
               echo "::error::$log: ran 0 tests"

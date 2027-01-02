@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::FsError;
 use churnfs_core::health::Pauses;
+use churnfs_object::ObjectVolume;
 
 use super::budget::{Budget, Permit, Side};
 use super::outbox::{Outbox, Room, MAX_REPLY};
@@ -997,9 +998,14 @@ pub fn serve_concurrent_until(
         // All at once: a volume that hangs must not take the time of others.
         let commits: Vec<_> = slots
             .into_iter()
-            .map(|slot| start_last_commit(slot, end))
+            .map(|slot| {
+                // Also at the level `s3`: what was replayed and not committed yet.
+                let has_some = |v: &Arc<ObjectVolume>| v.log().is_some() || v.needs_old_records();
+                let logged = slot.volume().is_some_and(has_some);
+                (start_last_commit(slot, end), logged)
+            })
             .collect();
-        let ends = commits.iter().map(|c| end_last_commit(c, end));
+        let ends = (commits.iter()).map(|(c, logged)| end_last_commit(c, *logged, end));
         ends.fold(Ok(()), Result::and)?;
     }
     accepted?;
@@ -1017,6 +1023,11 @@ fn start_last_commit(slot: Arc<VolumeSlot>, end: Instant) -> mpsc::Receiver<Resu
             let Ok(mut fs) = slot.fs.write() else {
                 break Err(std::io::Error::other("a request crashed in a change").into());
             };
+            // The newest manifest shall say that nothing is missing, also if
+            // the log is all that it has to say.
+            if let Some(v) = slot.volume() {
+                v.unmark(&fs);
+            }
             let result = fs.numbers_are_stored();
             drop(fs);
             match &result {
@@ -1034,9 +1045,11 @@ fn start_last_commit(slot: Arc<VolumeSlot>, end: Instant) -> mpsc::Receiver<Resu
 }
 
 /// The result of [`start_last_commit`]. If the store does not answer until
-/// `end`, what is not committed is lost.
+/// `end`, what is not committed is lost, unless it is in the log of this node
+/// (`logged`).
 fn end_last_commit(
     committed: &mpsc::Receiver<Result<(), FsError>>,
+    logged: bool,
     end: Instant,
 ) -> Result<(), ServerError> {
     let left = end.saturating_duration_since(Instant::now());
@@ -1053,7 +1066,14 @@ fn end_last_commit(
         Ok(Err(e)) => format!("{e}"),
         Err(_) => "the store does not answer".to_string(),
     };
-    eprintln!("shutdown: commit failed: {why}; what was not committed is lost");
+    let rest = match logged {
+        true => {
+            "the changes that clients were told of are in the log of this node, and come back \
+             if it starts again with the same log directory"
+        }
+        false => "what was not committed is lost",
+    };
+    eprintln!("shutdown: commit failed: {why}; {rest}");
     Err(ServerError::Io(std::io::Error::other(why)))
 }
 

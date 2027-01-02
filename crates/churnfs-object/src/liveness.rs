@@ -121,6 +121,9 @@ const CLAIM_MAGIC: &str = "conode1";
 /// How often [`NodeLease::stop`] tries to write its last beat.
 const STOP_TRIES: usize = 3;
 
+/// How long the log may take to write its end, in [`NodeLease::stop_clean`].
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
 /// How many beats without an answer a process remembers: about half an hour of
 /// them. If an older one turns up after all, the session is over.
 const MAX_UNRESOLVED: usize = 1024;
@@ -1710,7 +1713,9 @@ impl NodeLease {
             );
             return Ok(());
         }
-        let closed = log.as_ref().map_or(Ok(()), |log| log.close());
+        let closed = log
+            .as_ref()
+            .map_or(Ok(()), |log| log.close_within(CLOSE_LIMIT));
         if let Err(e) = &closed {
             eprintln!("node {}: the log was not closed: {e}", self.node);
         }

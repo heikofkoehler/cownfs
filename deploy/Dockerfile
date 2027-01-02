@@ -27,6 +27,8 @@ USER 10049:10049
 EXPOSE 2049
 # No VOLUME: an anonymous volume looks like a disk that lasts and is gone with
 # the container.
-ENTRYPOINT ["/usr/bin/tini", "--", "churnfs-server"]
+# Nor can the server tell whether a directory in here lasts. So it waits for the
+# bucket (--durability s3) until a --log-dir after this one names a volume that does.
+ENTRYPOINT ["/usr/bin/tini", "--", "churnfs-server", "--log-dir", "none"]
 ARG REVISION=unknown
 LABEL org.opencontainers.image.revision=$REVISION

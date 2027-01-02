@@ -3,10 +3,10 @@
 Date: 2027-01-01. Status: the owner decided the promise on the same day
 ([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
-**Built, but not used by the server yet:** the file (3.34: section 3 without the `tail-…`
-files), records and replay in the engine (3.35: section 2), and the mark, the restart and the
-takeover (3.36: sections 4 and 5 without the locks).
-Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
+**Built:** the file (3.34: section 3 without the `tail-…` files), records and replay in the
+engine (3.35: section 2), the mark, the restart and the takeover (3.36: sections 4 and 5), and
+the replies (3.37: [how they work](architecture.md#replies-from-the-log)).
+Items 3.38, 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
 [plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
 day. Figures marked *est.* are estimates.
 
@@ -260,7 +260,7 @@ whose replay was refused does not hold this up: its records are moved as well. I
 
 | Case | What happens |
 |---|---|
-| The log reaches `--log-size` (default 8 GiB, at most a tenth of the disk), or the disk is full | Replies wait for the bucket until segments are free. A frame goes into blocks that the segment has already. On a filesystem that copies at each write (btrfs, APFS with snapshots) it can lack space too, and then the next row applies |
+| The log reaches `--log-size` (default 8 GiB; at most a tenth of the disk is not built yet, see [3.38](plan-items.md#338-local-log-5-of-5-many-volumes-m)), or the disk is full | Replies wait for the bucket until segments are free. A frame goes into blocks that the segment has already. On a filesystem that copies at each write (btrfs, APFS with snapshots) it can lack space too, and then the next row applies |
 | The write or the sync of a frame fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. A metric, `/status` and the text of `/healthz` say so. Its status stays 200: the node serves correctly, only slower, and a restart does not repair a disk |
 | A sync takes longer than 1 s | The volumes that wait commit to the bucket as well |
 
@@ -280,6 +280,7 @@ reliable there) and on the overlay of a container (gone with the container), unl
 directory: it then counts as `--accept-log-loss` for all volumes, unless the directory cannot be
 locked or read. Without a usable directory it starts all the same, and
 serves every volume as `s3`. It says so at the start, in a metric and on the admin port.
+Only if another process has the directory, or a newer version wrote it, the server ends.
 
 The check cannot see every directory that vanishes: an anonymous volume of Docker and an
 `emptyDir` of Kubernetes look like a disk. So the server image (5.16, 3.37) gets no default
@@ -494,8 +495,8 @@ is answered. If that commit fails, the volume goes on waiting for the bucket. To
 the manifest with the setting and the mark is stored first, and only then does the log
 confirm replies. So a crash at any point finds a manifest that says what was promised.
 
-**`--metadata-sync off`** (3.27) goes away for volumes in a bucket: a third, weaker promise
-that no setting names. It stays for image files.
+**`--metadata-sync off`** (3.27) is refused for volumes in a bucket: it would be a third,
+weaker promise that no setting names. It stays for image files.
 
 ## 7. Image files
 

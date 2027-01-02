@@ -307,7 +307,7 @@ Left open:
 - NFSv4.1 sessions still wait on the thread of their connection.
 - After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
 
-*Local log*: what this item builds is the level `s3`, and the way to wait that `local` uses too. 3.37 lets the same ticket be settled by the log. So a reply asks only "is this ticket settled?" and never looks at a commit itself. `--metadata-sync off` goes away for volumes in a bucket with 3.37; do not build on it.
+*Local log*: what this item builds is the level `s3`, and the way to wait that `local` uses too. 3.37 lets the same ticket be settled by the log. So a reply asks only "is this ticket settled?" and never looks at a commit itself. `--metadata-sync off` is for image files only since 3.37.
 
 ### 3.28 M3 measurement on RustFS (S)
 
@@ -431,7 +431,7 @@ Tests: random operations with records, then replay onto the state of every earli
 
 *Merged*, in two parts.
 
-object/{manifest,volume,liveness,node_log}.rs, liveness/left.rs, nfs/cluster.rs. [Section 4](local-log-design.md#4-who-may-replay) of the log design, and the parts of section 5 on loss. No server opens a log before 3.37, so no manifest has a mark.
+object/{manifest,volume,liveness,node_log}.rs, liveness/left.rs, nfs/cluster.rs. [Section 4](local-log-design.md#4-who-may-replay) of the log design, and the parts of section 5 on loss.
 
 - **3.36a**: the sections `log` and `loss` of the manifest, the words of the session object, the list `past` in the file `id` of the log, and setting and clearing the mark.
 - **3.36b**: continuing the session with the lock as proof, the replay at an opening, volumes of the process before that are assigned to another node now, dropping records that nobody can use, and [what an operator does](architecture.md#a-server-without-its-log) if the log is gone.
@@ -442,18 +442,12 @@ Two models try every order of the steps. object/liveness/model.rs has the sessio
 
 | Item | What | It says |
 |---|---|---|
-| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server, and there `AcceptLoss::of_one` puts its uuid in the place of its name. Call `judge_records(bucket)` after it, also there |
-| 3.37 | `NodeLog::ready()` | The log, once it may confirm. Until then, or for ever, None: serve at `s3`. It can come after a volume was opened: attach the log then, as `attach_log_if_ready` in nfs/cluster.rs does |
-| 3.37 | `ObjectVolume::attach_log(fs, log)` | From now on each change gets a record, and the next commit that has one sets the mark. Also later, under the write lock |
-| 3.37 | `mark_holds()` | Each manifest that may be the newest has our mark. It says nothing about the lease: ask `serving()` too |
-| 3.37 | `unmark(fs)`, `mark_again()` | `unmark` under the write lock: nothing is confirmed from then on, and the first commit that has every change so far clears the mark, also if nothing else has changed |
-| 3.37, 4.14 | `acquire_volume` | It replays what the log has. `replayed()` of the volume says how many changes |
+| 4.14 | `acquire_volume` | It replays what the log has. `replayed()` of the volume says how many changes |
 | V2.1 | `TakeOver` with `Numbers` and `MarkFate`, `Manifest::take` | How a takeover goes on with the numbers and the mark. Nobody uses `Numbers::Known` yet |
 | 4.10 | `loss()`, `end_loss()` | The loss of the newest manifest, `open` from the takeover manifest on. After `end_loss` one commit closes it. For tests without a log there is `debug_set_mark` |
 
 What is left for others:
 
-- 3.37 has to `unmark` at a clean stop. Otherwise a stop leaves marks in the manifests. That does no harm as long as the object of the session is there, which is an hour; after that the next owner reports a loss that was none.
 - A start needs one segment. So a log that is small, and full, stops to confirm after a few crashes without a commit in between. The volumes are then served at `s3`, and the first commits free it.
 - An opening with 10 s of work in the log (10,000 files written anywhere among 40,000), nothing in the cache and 20 ms for each request took 3.3 s on a Mac that was busy, and 11.7 s before the replay read 8 blocks at a time. The test `time_of_an_opening` prints it. 3.28b measures it with a real store.
 - `seq` and the change values do not show an altered time or name in a record. The checksum of the frame does.
@@ -463,29 +457,38 @@ From 4.11a: a program sees no error when its file went back, only the older cont
 
 ### 3.37 Local log (4 of 5): replies from the log, `local` is the default (M)
 
+*Merged.*
+
 From here on a small file costs syncs of the local disk instead of requests to the bucket.
 
-server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36. After 5.16, which makes the image and the example.
+nfs/local_log.rs, server/{commit_loop,waiting}.rs, slot.rs, txg.rs, the binary. How it works is in [architecture.md](architecture.md#replies-from-the-log), the options are in the [README](../README.md#what-fsync-promises), the numbers in [metrics.md](metrics.md#replies-and-the-local-log).
 
-- `--durability local|s3` for the process, `local` by default; per volume with 5.20 and V2.9. `--log-dir` (`none` for no log), `--log-size`, `--log-dir-may-vanish`. Without a directory that lasts the server runs at `s3` and says so.
-- A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
-- **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
-- The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
-- From 4.9: a reply that waits keeps the lease of its client, by a field of `Unsettled`. One that waits for the log must have its `Unsettled` with it until it may be sent.
-- A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
-- The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
-- **Update every node to a build with 3.36 before the first one gets a log directory.** An older build that breaks a session drops `synced`, so a whole log later counts as an old copy and volumes report losses that were none. So does a controller of an older build, which deletes the object of a crashed node after an hour. It also opens volumes with a mark or a loss read-only. The README text on `--log-dir` has to say it.
-- Server image: it starts the server with `--log-dir none`, so at `s3`, unless it is given a directory (decision 24). The example passes `--log-dir` with its named volume. Test both. Two servers must not share a directory: the second finds the lock held and refuses to start.
-- Metrics: age and bytes of what is not in the bucket, time of a sync, changes per sync, replies confirmed by log and by bucket, and why the log was not used.
-- The README says in its first section on durability what a takeover loses, in the words of the log design. The slide of the handoff says for a crash: all kept at `s3`, the last seconds lost at `local`.
+As built, for those who go on here:
 
-Tests: D of the log design; p75 and the e2e ledger at both levels. All present tests that kill a node and let another one take over run at `s3` and say so.
+- A `Ticket` is settled by the txg or by `logged(seq)` of the same `TxgCoord`. `Fate::Logged` is not `Fate::Durable`: `Unsettled::verdict` skips the question for the owner only for what is in the bucket. `Session::ask_owner` keeps that question for a compound that goes on after a reply of the log.
+- `seq` and the ticket are read under the same lock (`Fs::logged_state`, `Fs::quiet_ticket_for_state`). A quiet ticket marks the txg as used and wakes nobody. `TxgCoord::ask` makes it a loud one later. The models are T4.15 to T4.17 in core/tests/t4_loom.rs.
+- `LocalReplies` is the only `LogNotify`. It has an entry for a volume only while somebody waits. `use_log` may be called in one place only, `begin_replies` of the binary: whoever calls it promises that the next start replays the log. `LocalReplies::default` is the level `s3`, so a test without more words runs at `s3`.
+- The thread of the volume looks at its mark when it looks for work: after a minute without a change, or once the log has given up, it commits without the mark.
+- Tests: nfs/tests/p99_log_replies.rs on a disk in memory that can hang, fail or be full (tests/common/log_disk.rs).
+
+Where the log of a server comes from:
+
+- `open_log` of the binary runs before the session. It makes the `LocalReplies` and locks the directory. The directory, or the reason why there is none, goes to `NodeLease::start_with_log`, with the `LocalReplies` as `notify`. At `--durability s3` it takes the directory only if there is a log in it, which is then replayed and not used.
+- `begin_replies` gives the `NodeLog` of the session to `use_log`, before the first volume is served. The log can be ready later. Each volume takes it when it is opened (`make_slot`), or else with its next change that a client waits for.
+- `NodeLease::stop_clean` closes the log, after it has judged the last records and before the session says `stopped`. So nothing else may close it before.
+- `LocalReplies::watch` prints the level, and asks the log once a second whether its disk has failed: the log itself tells only who waits. It is one thread for the process.
+- A debug build has a switch for tests of the whole program: no sync of the log ends while the file exists that `CHURNFS_TEST_LOG_HANGS` names.
+- Tests with a real directory are in nfs/tests/p70_object_volume_server.rs, and those of a cluster in p99_log_replay.rs.
+
+Accepted: a process that is paused for more than 5 s between the last look at its lease and the write to the socket can confirm a change that the new owner never saw. The other limits are under V2.7, V2.9, 3.38, 4.19 and 4.21.
 
 ### 3.38 Local log (5 of 5): many volumes (M)
 
 object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB); today `judge_records` in object/liveness/left.rs drops them. Those of a volume that is not in the bucket go into such a file at once: today they hold their segments for 7 days. `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
 
 Tests: 1,000 volumes of which one never uploads; a restart while records are being moved; a takeover by another node, return of the old one, and its records are listed and not applied; the size of the log stays within its limit for an hour of simulated time.
+
+*From 3.37*: nothing limits the log to a tenth of the disk, as the [design](local-log-design.md#3-one-log-per-node) says; only `--log-size` counts, also with its default of 8 GiB on a small disk. And one volume whose uploads fail holds its records until the log is full, and then the clients of all volumes wait for the bucket.
 
 *From 3.36*: `judge_all` reads one manifest after the other, a LIST and a GET each. With 100,000 volumes and 30 ms per request that is more than an hour (calculated). Read several at a time.
 
@@ -853,7 +856,7 @@ core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types 
 
 A node is to hold 250,000 open volumes (decision 17). Each has two threads today: 4,000 idle volumes keep 7.5 cores busy, and macOS refuses the threads of 10,000.
 
-server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Merges before 4.13, since it also works with one volume. It builds on 3.37 and is built beside 3.39b and 4.10, which merge first: 3.39b finds what goes wrong here, and 4.10 brings one more reason to enter the queue. A small, fixed number of threads serves all volumes. A volume enters a queue when it has something to do: the first change after a commit, a waiting client, garbage that becomes due, a commit or a move whose outcome is unknown. It enters the queue before the change is answered, under the lock of the filesystem. Without that nobody looks at it. Opening a branch whose manifest has no tree of snapshots is a reason too: that makes a node to store, and `Fs::open_volume` marks the filesystem as dirty for it (V4.3). Otherwise a fork that is only read would keep that node, and never rest or close. A volume whose store call hangs takes one of the threads, so commits need more threads than can hang at once, or calls that do not block one; say which, and test it with many hanging volumes. The number of commits that can run at once must be at least commits per second times the length of a commit: 25 for the busy volumes of the density table at 50 ms per PUT, and 250 if each commits once a second. What the commit loop promises must not change: a commit begins when a client waits (3.24), one commit at a time per volume, errors reach the clients that wait, a stop makes the last commit. This is safety-critical code.
+server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Merges before 4.13, since it also works with one volume. It is built beside 3.39b, which merges first: 3.39b finds what goes wrong here, and 4.10 brings one more reason to enter the queue. A small, fixed number of threads serves all volumes. A volume enters a queue when it has something to do: the first change after a commit, a waiting client, garbage that becomes due, a commit or a move whose outcome is unknown. It enters the queue before the change is answered, under the lock of the filesystem. Without that nobody looks at it. Opening a branch whose manifest has no tree of snapshots is a reason too: that makes a node to store, and `Fs::open_volume` marks the filesystem as dirty for it (V4.3). Otherwise a fork that is only read would keep that node, and never rest or close. A volume whose store call hangs takes one of the threads, so commits need more threads than can hang at once, or calls that do not block one; say which, and test it with many hanging volumes. The number of commits that can run at once must be at least commits per second times the length of a commit: 25 for the busy volumes of the density table at 50 ms per PUT, and 250 if each commits once a second. What the commit loop promises must not change: a commit begins when a client waits (3.24), one commit at a time per volume, errors reach the clients that wait, a stop makes the last commit. This is safety-critical code.
 
 Also per volume:
 
@@ -867,6 +870,7 @@ Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR ch
 
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
+From 3.37, what the thread of a volume does for the log and the queue has to take over: it clears the mark a minute after the last change, and at once when the log has failed. And while the log is in use, a change waits at most `Limits::unsaved` (10 s) for its commit, also with a longer interval and if no client asks for anything more (`VolumeSlot::interval`).
 From 4.10: `next_grace_end` says when the next grace period ends, over all volumes, in one step. The hook of a period (`Ended`) is where the reason "the word `open` is to be cleared" enters the queue.
 
 ### 4.20 10,000 connections (S)
@@ -894,11 +898,11 @@ server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics
 
 - `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left. `NodeLease::stop_clean` needs up to 5 s of them to judge old records, after the last beat (`LAST_PASS` in object/liveness/left.rs).
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says `unclean`, and takers search for orphans as after a crash. Exit with an error all the same.
-- 21 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
+- 23 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`) and two from 3.37 (`churnfs_volume_unsaved_seconds` and `churnfs_volume_unsaved_bytes`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
 - A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
 - From 4.7: a counter for LOCK and LOCKU that a limit of ranges refused (`check_limits` in state/locks.rs), with the limit as its only label: of one owner in a file, or of a client. Without it nobody sees why programs get I/O errors.
 
-*Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
+*Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. From 3.37: a volume that is not done within the 30 s of a stop keeps its mark, and its next owner reports a loss that was none. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
 
 From V5.1: the label `volume` is the uuid, and no series says which name belongs to it.
 
@@ -989,6 +993,8 @@ server/commit_loop.rs. After 3.24 and 3.37, which gives the interval its meaning
 
 From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
+From 3.37: at `local` the interval is still 100 ms, so a busy volume makes up to ten commits a second. Once the log is in use, commits begin at most 10 s apart whatever the interval is (`VolumeSlot::interval`). A disk of the log that hangs while it removes old segments or writes its file `id` is not seen by `sync_running` (`Writer::tidy` in object/local_log/writer.rs): `/healthz` says nothing, and each change waits for the shorter of 1 s and the interval. With an interval of 1 s, count that time as busy too.
+
 *Local log*: at level `local` this interval is the usual loss of a failover, so it is a choice between loss and cost, and no longer limits the speed of a client. One second by default, as an option for the node; not below 100 ms. Counted from the oldest unsaved change, not from the end of the last commit, so a slow upload does not add to it. One syncing client then causes about one commit per second instead of 18, about $26 a month instead of $470 (estimate). Measure it: at most 2 PUT per second for one client that syncs all the time.
 
 ### V2.8 Free the memory of a volume at rest (S)
@@ -1026,7 +1032,7 @@ Density (decision 17): a clean stop closes no volume, so before `stopped` the no
 
 Some volumes need `s3` while the node's default is `local` (decision 20).
 
-server/{commit_loop,waiting}.rs, nfs/local_log.rs. After 3.37 and 5.20, which stores the level and brings the command. The earlier plan had three levels here, `full`, `fsync` and `checkpoint`. They are gone: `full` is `s3`, and `local` is as fast as `checkpoint` was to be, without giving up fsync on the same disk. What remains is that each volume follows its own setting instead of the option of the process.
+server/{commit_loop,waiting}.rs, nfs/local_log.rs. After 3.37, where the level is one for the process, and 5.20, which stores the level and brings the command. The earlier plan had three levels here, `full`, `fsync` and `checkpoint`. They are gone: `full` is `s3`, and `local` is as fast as `checkpoint` was to be, without giving up fsync on the same disk. What remains is that each volume follows its own setting instead of the option of the process.
 
 The change of the level at run time, in the order of [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design: to `s3`, stop confirming from the log, then store the setting with everything before it and without the mark, then answer; to `local`, store the setting and the mark, then confirm from the log. An unknown value counts as `s3`. A volume without a setting follows the option of its node, so all nodes of a cluster should have the same. The admin port shows the level asked for and the one in effect, which differ on a node without a log. The namespace volumes of V5.4 are always `s3`.
 
@@ -1263,9 +1269,9 @@ The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 8 s to judge what is left in the log, 5 s to close it, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
 
-- 3.37: the directories are there and empty: `StateDirectory=churnfs/%i` in the unit, which is the default path of `--log-dir`, and one named volume for each server in the example. `--log-dir none` belongs behind `churnfs-server` in the `ENTRYPOINT`. But the server takes the **first** value of an option that is given twice (`position` in churnfs-server.rs), so a directory given later would be ignored: let the last one win, and test it. deploy_files.rs adds up the three limits of today: add every new step of a stop to that sum (the commit that clears the mark, the last sync of the log).
+- 3.37 (done): the log of a server is in `StateDirectory=churnfs/%i` of the unit, which is the default path of `--log-dir`, and in one named volume for each server in the example. The `ENTRYPOINT` ends with `--log-dir none`; of this option alone the last value counts (`last_wins` of `Options::parse`), and any other one given twice is an error. deploy_files.rs adds up the limits of a stop. The sum is over 88 s, so a new step needs a longer stop time in both files: add it there.
 - 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
 - 3.38: `churnfs-log` gets into the image by itself.
 - 4.14, 4.21: status 4 ends a node with all its volumes, and the unit keeps it down. Docker restarts it, since it cannot tell codes apart. Change the unit and the table in deploy/README.md together with the code. The new order of a stop in 4.21 belongs in the sum of deploy_files.rs as well.
@@ -1288,7 +1294,7 @@ As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes
 
 With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
 
-*Local log*: these are tests of `s3`, and 3.37 makes them say so. `RigOptions::level` says what `Ledger` accepts after a crash ([3.39](#339-fault-tests-of-the-two-levels-m)). With `RigOptions::logs` each node has a log, but replies do not come from it before 3.37.
+*Local log*: these are tests of `s3`, and say so. `RigOptions::level` says what `Ledger` accepts after a crash ([3.39](#339-fault-tests-of-the-two-levels-m)). With `RigOptions::logs` each node has a log and answers from it, so set the level too.
 
 ### 5.18 Versioning runbook; fsck names lost objects (S)
 
@@ -1363,7 +1369,7 @@ The snapshot gets in the free bytes of its first companion record (5.1): who mad
 
 As built: [how a call works and its limits](architecture.md#snapshots-by-a-call), [the record](storage-layout.md#companion-records). Notes for what comes next:
 
-- 3.37: the test with the disk needs its level `local` and is still to be written. `stored` in server/snapshots.rs asks for the commit with the last change of the snapshots (`Fs::ticket_for_snapshots`), which must go on to mean the bucket.
+- `stored` in server/snapshots.rs asks for the commit with the last change of the snapshots (`Fs::ticket_for_snapshots`). That means the bucket at every level, and the log never answers it: `a_snapshot_is_there_without_the_log` in nfs/tests/p99_log_replies.rs.
 - V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket, with `Fs::ticket_for_snapshots`. `snapshot_make` finds a snapshot with the same ID however old it is, and the hash counts for ten minutes: if `new` is false, read `origin.made` with `snapshot_info` in the same closure, and answer EXIST after that time. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
 - V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. Whatever changes the record calls `snapshots_changed`, as it does, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
 - V4.12 and 5.20: the record has an expiry, and the call refuses the parameter `expiry` until something acts on it.

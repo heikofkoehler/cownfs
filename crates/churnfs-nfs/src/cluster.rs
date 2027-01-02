@@ -221,8 +221,6 @@ pub struct ClusterAgent {
     /// The newest decision.
     control: Mutex<Option<Arc<Control>>>,
     giving: Mutex<Giving>,
-    /// The changes of each volume go to the log of this node.
-    logs: bool,
     owned: Mutex<Option<Owned>>,
     done: std::sync::atomic::AtomicBool,
     events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
@@ -324,10 +322,10 @@ impl ClusterAgent {
         Self::start(cfg, None, accept, shared, Arc::new(events))
     }
 
-    /// The same with the log of this node, which gets the changes of each volume.
-    /// For tests: no client gets an answer from the log yet.
-    #[doc(hidden)]
-    pub fn with_log_for_tests(
+    /// The same with the directory of the log of this node, or why there is none:
+    /// see [`NodeLease::start_with_log`]. Volumes use the log of `shared`, which the
+    /// caller gives the one of [`Self::lease`] before the first round.
+    pub fn with_log(
         cfg: ClusterConfig,
         log: Result<LogDir, String>,
         notify: Arc<dyn LogNotify>,
@@ -356,7 +354,6 @@ impl ClusterAgent {
         let ctl = Arc::new(ControlLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let (root, node, policy) = (&cfg.root, &cfg.node, cfg.liveness.clone());
         let beats = Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket));
-        let logs = log.is_some();
         let lease = match log {
             None => NodeLease::start_without_log(beats, root, node, policy, None, accept)?,
             Some((log, notify)) => {
@@ -399,7 +396,6 @@ impl ClusterAgent {
             retry: Mutex::default(),
             control: Mutex::default(),
             giving: Mutex::default(),
-            logs,
             owned: Mutex::new(None),
             done: std::sync::atomic::AtomicBool::new(false),
             events,
@@ -540,7 +536,6 @@ impl ClusterAgent {
             self.lease.forget_refused(is_ours);
             self.give_away(control)?;
         }
-        self.attach_log_if_ready();
         self.act(&table, control.as_deref())
     }
 
@@ -627,17 +622,6 @@ impl ClusterAgent {
             }
         }
         true
-    }
-
-    /// The log may not have been ready when the volume was opened.
-    fn attach_log_if_ready(&self) {
-        let (slot, sink) = match self.owned.lock().unwrap().as_ref() {
-            Some(o) if self.logs && !o.sink.has_log() => (Arc::clone(&o.slot), o.sink.clone()),
-            _ => return,
-        };
-        if let Some(log) = self.lease.log().ready() {
-            let _ = sink.attach_log(&mut slot.fs.write().unwrap(), log);
-        }
     }
 
     /// If this node is the controller, trim the logs about once an hour.
@@ -784,7 +768,7 @@ impl ClusterAgent {
             || self.is_unwanted(vol),
         )
         .map_err(|e| std::io::Error::other(format!("take over {vol} at /{name}: {e}")))?;
-        let Some((mut fs, sink, why)) = got else {
+        let Some((fs, sink, why)) = got else {
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: no longer waiting for it"
             )));
@@ -798,11 +782,6 @@ impl ClusterAgent {
                 "volume {vol}: replayed {} changes from the log of this node",
                 sink.replayed()
             )));
-        }
-        if let Some(log) = self.lease.log().ready().filter(|_| self.logs) {
-            // Nobody has used the volume yet.
-            sink.attach_log(&mut fs, log)
-                .expect("a log for a new volume");
         }
         sink.start_gc_thread();
         // Of an earlier time here, before another node had the volume.

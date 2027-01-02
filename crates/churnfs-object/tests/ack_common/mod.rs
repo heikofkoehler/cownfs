@@ -9,6 +9,10 @@
 //! these states, not older than the last acknowledged one. Changes that were
 //! not acknowledged may or may not be there.
 //!
+//! At the level `local` (`World::local`) what was acknowledged may be missing if
+//! the newest manifest says so: by its mark while the owner lives, by its loss
+//! after a takeover. It must still be one of the states.
+//!
 //! A seed fixes the operations and the faults drawn, NOT the timing of the
 //! threads. A failing seed may need several runs to fail again:
 //! `CHURNFS_ACK_SEED=<n>` repeats it up to 100 times.
@@ -189,6 +193,8 @@ pub struct Track {
     floor: u64,
     /// The newest state found in a committed generation.
     seen: u64,
+    /// The newest manifest says that acknowledged changes may be missing.
+    may_lack: bool,
 }
 
 impl Track {
@@ -197,6 +203,7 @@ impl Track {
             states: VecDeque::from([(0, s)]),
             floor: 0,
             seen: 0,
+            may_lack: false,
         }
     }
 
@@ -215,7 +222,7 @@ impl Track {
     /// State `k` was acknowledged.
     pub fn ack(&mut self, k: u64) {
         self.floor = self.floor.max(k);
-        while self.states[0].0 + 20 < self.floor {
+        while self.states[0].0 + 20 < self.floor.min(self.seen) {
             self.states.pop_front();
         }
     }
@@ -224,7 +231,10 @@ impl Track {
     /// equal states (create, then unlink): the lowest valid one counts, so
     /// that this never reports a sound state.
     pub fn judge(&mut self, got: &State) -> Result<u64, String> {
-        let low = self.floor.max(self.seen);
+        let low = match self.may_lack {
+            true => self.seen,
+            false => self.floor.max(self.seen),
+        };
         let of = |(k, s): &(u64, State)| (s == got).then_some(*k);
         if let Some(k) = self.states.iter().filter(|(k, _)| *k >= low).find_map(of) {
             self.seen = k;
@@ -506,10 +516,20 @@ pub struct World {
     pub dirs: Vec<u64>,
     /// Lock order: tracks in ascending order, then the `Fs`.
     pub tracks: Vec<Mutex<Track>>,
+    /// The epoch of the owner, if its log may acknowledge too. 0: it has none.
+    pub local: AtomicU64,
 }
 
 /// `(generation, contents of the directories)`
 type Seen = (u64, Vec<State>);
+
+/// Whether the newest manifest says that changes of `epoch` may be missing.
+fn may_lack(base: &Arc<MemObjectStore>, epoch: u64) -> bool {
+    let bucket = Arc::clone(base) as Arc<dyn Bucket>;
+    let (_, m) =
+        open_volume_read_only(bucket, "r", test_id("v"), None).expect("the newest manifest");
+    m.log.is_some_and(|l| l.epoch == epoch) || m.loss.is_some_and(|l| l.epoch == epoch)
+}
 
 fn read_dirs(fs: &Fs, dirs: &[u64], fsck: bool) -> Result<Seen, FsError> {
     let mut out = Vec::new();
@@ -608,6 +628,7 @@ impl World {
             tracks: (0..DIRS)
                 .map(|_| Mutex::new(Track::new(State::new())))
                 .collect(),
+            local: AtomicU64::new(0),
         }
     }
 
@@ -634,10 +655,19 @@ impl World {
         self.tracks[dir].lock().unwrap()
     }
 
+    /// Asked before the state is read, which only gets newer.
+    fn may_lack(&self) -> bool {
+        match (&self.store, self.local.load(SeqCst)) {
+            (Store::Volume(base), epoch) if epoch > 0 => may_lack(base, epoch),
+            _ => false,
+        }
+    }
+
     /// State `k` of `dir` was acknowledged: it must be committed.
     pub fn check_ack(&self, ctx: &Ctx, life: u64, who: &str, dir: usize, k: u64) {
         let mut t = self.track(dir);
         t.ack(k);
+        t.may_lack = self.may_lack();
         match self.store.view(&self.dirs[dir..=dir], false) {
             Ok(Some((gen, s))) => match t.judge(&s[0]) {
                 Ok(found) => {
@@ -669,6 +699,7 @@ impl World {
     /// Check all directories. `ended`: the bank whose owner is gone.
     pub fn check_all(&self, ctx: &Ctx, life: u64, ended: Option<usize>) {
         let mut tracks: Vec<_> = (0..DIRS).map(|d| self.track(d)).collect();
+        let may_lack = self.may_lack();
         let view = loop {
             match self.store.view(&self.dirs, true) {
                 Ok(None) => continue,
@@ -678,6 +709,7 @@ impl World {
         };
         ctx.event(life, "end check", format!("generation {}", view.0));
         for (d, (t, s)) in tracks.iter_mut().zip(&view.1).enumerate() {
+            t.may_lack = may_lack;
             match t.judge(s) {
                 Ok(k) if ended == Some(d / WORKERS) => t.adopt(k),
                 Ok(_) => {}

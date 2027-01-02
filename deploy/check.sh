@@ -89,6 +89,7 @@ mount_at() {
 exit_code() { docker inspect -f '{{.State.ExitCode}}' "$1"; }
 # Not grep -q, which ends early: that would fail the pipe.
 logged() { docker logs "$1" 2>&1 | grep -F "$2" >/dev/null; }
+logged_line() { docker logs "$1" 2>&1 | grep -Fx "$2" >/dev/null; }
 # has_no_secret <name>: reads from stdin. The secret does not go to a command line.
 has_no_secret() {
   cat >"$tmp/seen"
@@ -156,6 +157,12 @@ server() {
 docker run -d --name "$p-client" --init --privileged --network host "$tester" sleep infinity
 server solo --grace-period-secs 5 s3://churnfs/solo/vol
 solo=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$p-solo")
+
+begin "where the log of a server is"
+until_ok 300 logged "$p-solo" "durability: s3, because of --log-dir none"
+for n in n1 n2; do
+  until_ok 300 logged_line "$p-$n-1" "durability: local, log in /var/lib/churnfs"
+done
 
 begin "mount: through both nodes, so once by a referral, and a server alone"
 mount_at client "$net.11" /mnt/n1

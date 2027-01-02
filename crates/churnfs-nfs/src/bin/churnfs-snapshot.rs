@@ -197,7 +197,7 @@ fn new_id() -> Result<String, String> {
 
 /// The forms with --admin.
 fn ask(what: &str, args: &[String]) -> Result<(), String> {
-    let mut o = cli::Options::parse(args, &["--admin", "--token-file", "--id"], &[], &[]);
+    let mut o = cli::Options::parse(args, &["--admin", "--token-file", "--id"], &[], &[], &[]);
     let addr = o.address("--admin");
     if let Some(e) = o.errors.first() {
         eprintln!("error: {e}\n{USAGE}");

@@ -54,6 +54,8 @@ struct TxgInner {
     /// Nothing more will be staged or written (see [`TxgCoord::fail`]):
     /// `error` stays set.
     failed: bool,
+    /// See [`TxgCoord::logged`].
+    logged: u64,
     /// See [`TxgCoord::on_settle`].
     hook: Option<Hook>,
 }
@@ -113,6 +115,7 @@ impl TxgCoord {
                 error: None,
                 syncing: None,
                 failed: false,
+                logged: 0,
                 hook: None,
             }),
             cv: Condvar::new(),
@@ -167,6 +170,36 @@ impl TxgCoord {
             }
             s = Self::sleep(&self.cv, s, left);
         }
+    }
+
+    /// Wait until the fate of txg `id` is known, or change `seq` is safe in the
+    /// log of the node, but at most `slice`.
+    pub fn wait_for_either(&self, id: u64, seq: u64, slice: Duration) {
+        let end = Instant::now() + slice;
+        let mut s = self.state.lock().unwrap();
+        while s.outcome(id) == Synced::NotYet && s.logged < seq {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            s = Self::sleep(&self.cv, s, left);
+        }
+    }
+
+    /// Every change up to `seq` is safe in the log of the node, or in the
+    /// bucket. That alone confirms nothing: who waits for a ticket looks at
+    /// the rest. Takes no lock but the one of this type and what the hook takes.
+    pub fn logged(&self, seq: u64) {
+        let mut s = self.state.lock().unwrap();
+        if seq > s.logged {
+            s.logged = seq;
+            self.settled(s);
+        }
+    }
+
+    /// The highest change that [`Self::logged`] was told of.
+    pub fn logged_to(&self) -> u64 {
+        self.state.lock().unwrap().logged
     }
 
     /// For the committer: does somebody wait for a commit that has not
@@ -248,11 +281,26 @@ impl TxgCoord {
     /// committer.
     #[doc(hidden)]
     pub fn mark_dirty(&self) -> u64 {
+        self.take_ticket(true)
+    }
+
+    /// The same for somebody whom the log of the node will probably answer: the
+    /// next commit by the clock is soon enough. [`Self::ask`] if it is not.
+    #[doc(hidden)]
+    pub fn mark_quiet(&self) -> u64 {
+        self.take_ticket(false)
+    }
+
+    fn take_ticket(&self, wake: bool) -> u64 {
         let mut t = self.state.lock().unwrap();
         t.dirty = true;
-        t.wanted = true;
         t.tickets += 1;
-        self.work.notify_all();
+        // Somebody may still wait who was not told of the error that this one
+        // clears below.
+        if wake || t.error.is_some() && !t.failed {
+            t.wanted = true;
+            self.work.notify_all();
+        }
         // T9: new transaction, old errors are stale. A persistent failure
         // will set the error again on the next background attempt.
         t.clear_error();
@@ -262,6 +310,18 @@ impl TxgCoord {
         // disk (FILE_SYNC returning OK for non-durable data).
         t.current += 1;
         t.current
+    }
+
+    /// Somebody needs txg `id` from a commit after all. Wakes the committer, unless
+    /// that commit has begun. Clears no error, so that everyone hears of it.
+    pub fn ask(&self, id: u64) {
+        let mut t = self.state.lock().unwrap();
+        if t.failed || id <= t.synced || t.syncing.is_some_and(|s| s >= id) {
+            return;
+        }
+        t.dirty = true;
+        t.wanted = true;
+        self.work.notify_all();
     }
 
     #[doc(hidden)]
@@ -386,5 +446,61 @@ mod tests {
             txg.finish(t);
             assert_eq!(waiter.join().unwrap(), Synced::Yes);
         });
+    }
+    /// A quiet ticket needs a commit, but asks for none.
+    #[test]
+    fn a_quiet_ticket_waits_for_the_clock() {
+        let txg = TxgCoord::new();
+        let id = txg.mark_quiet();
+        assert!(!txg.wait_wanted(Duration::ZERO));
+        assert!(txg.is_dirty() && !txg.close_empty() && txg.tickets() == 1);
+        txg.ask(id);
+        assert!(txg.wait_wanted(Duration::ZERO));
+        let t = txg.close();
+        assert!(t >= id);
+        // The commit under way has it, and then it is done.
+        txg.ask(id);
+        assert!(!txg.wait_wanted(Duration::ZERO) && !txg.is_dirty());
+        txg.finish(t);
+        txg.ask(id);
+        assert!(!txg.wait_wanted(Duration::ZERO) && !txg.is_dirty());
+
+        // Who waited for the commit that failed must not be forgotten.
+        let first = txg.mark_dirty();
+        txg.set_error("io".into());
+        assert!(!txg.wait_wanted(Duration::ZERO));
+        txg.ask(first);
+        assert_eq!(
+            txg.wait_for(first, Duration::ZERO),
+            Synced::Failed("io".into())
+        );
+        txg.set_error("io".into());
+        txg.mark_quiet();
+        assert!(txg.wait_wanted(Duration::ZERO));
+
+        txg.fail("gone".into());
+        txg.ask(first);
+        txg.mark_quiet();
+        assert!(!txg.wait_wanted(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_log_only_goes_up() {
+        let txg = TxgCoord::new();
+        let id = txg.mark_quiet();
+        let calls = Arc::new(Mutex::new(0));
+        let c = Arc::clone(&calls);
+        txg.on_settle(move || *c.lock().unwrap() += 1);
+        txg.logged(5);
+        txg.logged(3);
+        txg.logged(5);
+        assert_eq!((txg.logged_to(), *calls.lock().unwrap()), (5, 1));
+        // It says nothing about the commit.
+        assert_eq!(txg.wait_for(id, Duration::ZERO), Synced::NotYet);
+        txg.wait_for_either(id, 5, Duration::from_secs(600));
+        txg.wait_for_either(id, 6, Duration::from_millis(5));
+        let t = txg.close();
+        txg.finish(t);
+        txg.wait_for_either(id, 6, Duration::from_secs(600));
     }
 }

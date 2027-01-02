@@ -143,6 +143,9 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         let mut text = shared.metrics.render(&shared.connections, &shared.throttle);
         crate::metrics::render_waits(shared.state.health(), &mut text);
         crate::metrics::render_drc(&shared.drc, &mut text);
+        if shared.uses_a_bucket() {
+            crate::metrics::render_local(&shared.local, &mut text);
+        }
         churnfs_object::StoreStats::global().render(&mut text);
         crate::metrics::render_compactions(&mut text);
         if let Some(cache) = churnfs_object::process_cache() {
@@ -156,7 +159,12 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
     } else if req.starts_with("GET /status") {
         ("200 OK", "text/plain", render_status(shared))
     } else if req.starts_with("GET /healthz") {
-        ("200 OK", "text/plain", "ok\n".to_string())
+        // Always ok: without the log the server is slower, and not wrong.
+        let text = match shared.local.trouble() {
+            None => "ok\n".to_string(),
+            Some(why) => format!("ok\n{why}\n"),
+        };
+        ("200 OK", "text/plain", text)
     } else if let (Some(rest), Some(handoff)) =
         (req.strip_prefix("POST /handoff?to="), &shared.admin_handoff)
     {
@@ -218,6 +226,9 @@ fn render_status(shared: &Shared) -> String {
         "churnfs_read_only {}\n",
         shared.read_only.load(std::sync::atomic::Ordering::Relaxed) as u8
     ));
+    if shared.uses_a_bucket() {
+        out.push_str(&format!("churnfs_durability {}\n", shared.local.describe()));
+    }
     render_losses(shared, &mut out);
     out
 }

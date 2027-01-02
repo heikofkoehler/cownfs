@@ -319,7 +319,7 @@ impl Stamp {
     }
 
     /// The time since then, by the clock that says more.
-    fn age(&self) -> Duration {
+    pub(crate) fn age(&self) -> Duration {
         let now = Self::now();
         let mono = now.at.saturating_duration_since(self.at);
         mono.max(now.wall.duration_since(self.wall).unwrap_or_default())
@@ -678,10 +678,6 @@ impl ObjectVolume {
         Ok(())
     }
 
-    pub fn has_log(&self) -> bool {
-        self.hook.get().is_some()
-    }
-
     fn set_log(&self, fs: &mut Fs, id: LogId, hook: Arc<dyn ChangeLog>) -> Result<(), FsError> {
         fs.set_change_log(hook)?;
         self.mark.lock().unwrap().set_log(id);
@@ -737,6 +733,21 @@ impl ObjectVolume {
     /// and once one is stored the log may confirm.
     pub fn mark_again(&self) {
         self.mark.lock().unwrap().mark_again();
+    }
+
+    /// What gives the changes to the log of this node, if there is one.
+    pub fn log(&self) -> Option<&Arc<VolumeLog>> {
+        self.hook.get()
+    }
+
+    /// Is the next commit to clear the mark? See [`Self::unmark`].
+    pub fn mark_clears(&self) -> bool {
+        self.mark.lock().unwrap().clears()
+    }
+
+    /// Does the newest manifest have a mark?
+    pub fn is_marked(&self) -> bool {
+        self.head().manifest.log.is_some()
     }
 
     /// The last change that the log did not get, or 0: [`VolumeLog::last_barrier`].
@@ -1595,6 +1606,10 @@ struct Sink(Arc<ObjectVolume>);
 
 impl VolumeSink for Sink {
     fn seal_below(&self, boundary: u64) -> io::Result<()> {
+        // In every stage, and no change can come between it and the rest.
+        if let Some(log) = self.0.hook.get() {
+            log.staged();
+        }
         self.0.dev.seal_below(boundary)
     }
 
@@ -2121,6 +2136,10 @@ pub struct VolumeStats {
     /// segments that are not in the store.
     pub uploads_pending: u64,
     pub buffered_bytes: u64,
+    /// The age of the oldest change that the log of this node got and the bucket
+    /// does not have, and the bytes of all of them in the log. 0 without a log.
+    pub unsaved_for: Duration,
+    pub unsaved_bytes: u64,
     /// Since the last commit was sent.
     pub since_commit: Duration,
     /// Since the beat that last confirmed the ownership began. None:
@@ -2147,6 +2166,7 @@ impl ObjectVolume {
         let m = &head.manifest;
         let done_to = gc.retired_done_to.load(Ordering::SeqCst);
         let lease = look(&self.own.lease).clone();
+        let (unsaved_for, unsaved_bytes) = self.hook.get().map(|l| l.waiting()).unwrap_or_default();
         VolumeStats {
             generation: m.generation,
             commits: read(&gc.commits),
@@ -2161,6 +2181,8 @@ impl ObjectVolume {
                 .saturating_sub(done_to.saturating_sub(m.table.retired_from())),
             uploads_pending: self.dev.pending_uploads() as u64,
             buffered_bytes: self.dev.buffered_bytes(),
+            unsaved_for,
+            unsaved_bytes,
             since_commit: look(&gc.last_commit).age(),
             since_confirmed: lease.map(|l| l.at().map_or(gc.opened.elapsed(), |c| c.age())),
             serving: self.serving(),

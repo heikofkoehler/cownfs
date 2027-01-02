@@ -1,5 +1,6 @@
 //! P96: the reply to a change of names or attributes comes after the commit
-//! that has the change (item 3.27).
+//! that has the change (item 3.27). That is the level `s3`; p99_log_replies.rs
+//! has the level `local`.
 //!
 //! What a crash would leave is read from the store with a read-only open while
 //! the server still runs.

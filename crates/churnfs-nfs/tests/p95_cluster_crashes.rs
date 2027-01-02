@@ -6,7 +6,8 @@
 //! what the new owners answer, and with what is in the store after all nodes
 //! have died. Each test also proves that what it is about did happen, and that
 //! the volumes it is not about went on meanwhile. Nothing is asserted about how
-//! long anything takes. The cluster is in common/nodes.rs.
+//! long anything takes. The cluster is in common/nodes.rs. Its nodes have no
+//! log: what is confirmed must survive at the level `s3`.
 
 #[path = "common/mod.rs"]
 mod common;

@@ -24,11 +24,12 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::health::unavailable;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use churnfs_nfs::local_log::{Durability, Limits, LocalReplies};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
 use churnfs_object::keys::test_id;
 use churnfs_object::local_log::sim::SimDisk;
-use churnfs_object::local_log::{LogDir, LogNotify, LogOptions, Outcome};
+use churnfs_object::local_log::{LogDir, LogOptions};
 use churnfs_object::namespace::{ControlLog, MembersTable, NamespaceLog};
 use churnfs_object::{
     create_volume, open_volume_read_only, AcceptLoss, Bucket, CreateError, ETag, Fetched, GcPolicy,
@@ -50,13 +51,6 @@ pub fn policy() -> LivenessPolicy {
         stale_after: Duration::from_millis(400),
         margin: Duration::from_millis(200),
     }
-}
-
-/// Nobody waits for the log.
-struct Silent;
-
-impl LogNotify for Silent {
-    fn logged(&self, _: [u8; 16], _: u64, _: Outcome) {}
 }
 
 pub struct Node {
@@ -109,7 +103,7 @@ impl Node {
     }
 
     /// Also returns the thread that runs `serve`. With `log` the changes of each
-    /// volume go there, but no client gets an answer from it.
+    /// volume go there, and clients get their answers from it.
     fn launch(
         cfg: ClusterConfig,
         log: Option<&SimDisk>,
@@ -131,8 +125,14 @@ impl Node {
                     may_vanish: false,
                 };
                 let dir = LogDir::on(Arc::new(disk.clone()), &options).map_err(|e| e.to_string());
-                let notify = Arc::new(Silent);
-                ClusterAgent::with_log_for_tests(cfg, dir, notify, accept, &mut shared, report)
+                let local = LocalReplies::new(Durability::Local, Limits::default());
+                shared.set_local_replies(Arc::clone(&local));
+                let notify = Arc::clone(&local);
+                let agent = ClusterAgent::with_log(cfg, dir, notify, accept, &mut shared, report);
+                if let Ok(agent) = &agent {
+                    local.use_log(Arc::clone(agent.lease().log()), "a disk in memory");
+                }
+                agent
             }
         };
         let agent = agent.expect("start node");

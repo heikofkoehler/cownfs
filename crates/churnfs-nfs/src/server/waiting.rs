@@ -4,7 +4,7 @@
 //! [`Settler`] keeps the finished reply. docs/architecture.md has the rules
 //! ("Replies that wait").
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -38,6 +38,9 @@ pub(super) struct Ticket {
     /// The coordinator of the `Fs` that has the data.
     pub(super) coord: Arc<TxgCoord>,
     pub(super) id: u64,
+    /// The log of this node may answer instead of the commit, once it has this
+    /// change.
+    pub(super) log: Option<u64>,
     /// Nothing in the compound had changed before this operation, and no
     /// other one has joined it.
     pub(super) only: bool,
@@ -57,6 +60,10 @@ pub(super) struct Ticket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fate {
     Durable,
+    /// It is on the disk of this node, and the next start here would find it.
+    /// Another node that takes the volume over might not, so the reply is good
+    /// only while the volume is ours.
+    Logged,
     Open,
     /// It does not become durable here, and the operation has this error.
     Lost(u32),
@@ -71,18 +78,28 @@ impl Ticket {
             // Another node has the volume, or will soon: it has another write
             // verifier, so the client sends its data again.
             _ if gone => Fate::Lost(NFS4ERR_DELAY),
+            // No owner of the volume would repeat what the log has.
+            Synced::Closed(_) => Fate::Lost(NFS4ERR_IO),
+            _ if self.is_logged() && self.slot.log_confirms() => Fate::Logged,
             Synced::NotYet => Fate::Open,
             // The background thread hit a persistent error (disk failure):
             // report it, don't hang.
-            Synced::Failed(_) | Synced::Closed(_) => Fate::Lost(NFS4ERR_IO),
+            Synced::Failed(_) => Fate::Lost(NFS4ERR_IO),
         }
+    }
+
+    fn is_logged(&self) -> bool {
+        self.log.is_some_and(|seq| self.coord.logged_to() >= seq)
     }
 
     /// Wait for `later` too, a later ticket for the same `Fs`.
     pub(super) fn join(&mut self, later: Ticket) {
         debug_assert!(Arc::ptr_eq(&self.coord, &later.coord));
-        // Txgs become durable in their order.
-        self.id = self.id.max(later.id);
+        // Txgs become durable in their order, and so do the changes in the log.
+        // An older ID says that all was on its way before.
+        if later.id >= self.id {
+            (self.id, self.log) = (later.id, later.log);
+        }
         self.only = false;
         self.opened.extend(later.opened);
     }
@@ -105,8 +122,38 @@ impl Ticket {
     /// Wait on this thread until the fate is known, or for a while. If it is
     /// lost, its opens are taken back.
     pub(super) fn wait(&self) -> Fate {
-        self.coord.wait_for(self.id, SLICE);
+        self.sleep();
         self.decided(|| self.fate(), |fate| matches!(fate, Fate::Lost(_)))
+    }
+
+    /// The wait alone: until the log or a commit has answered, or for a while.
+    fn sleep(&self) {
+        self.ask_if_slow();
+        match self.log.filter(|_| !self.is_logged()) {
+            Some(seq) => {
+                let slice = SLICE.min(self.slot.local.limits.slow);
+                self.coord.wait_for_either(self.id, seq, slice);
+            }
+            None => {
+                self.coord.wait_for(self.id, SLICE);
+            }
+        }
+    }
+
+    /// The ticket may have asked for no commit, because the log was to answer. If
+    /// the disk hangs or the answer got lost, a commit has to.
+    fn ask_if_slow(&self) {
+        if self.log.is_some() && self.start.elapsed() >= self.slot.local.limits.slow {
+            self.coord.ask(self.id);
+        }
+    }
+
+    /// Count the reply by what confirmed it.
+    pub(super) fn count(&self, by_log: bool) {
+        // An image has neither.
+        if self.slot.volume().is_some() {
+            self.slot.local.count(by_log);
+        }
     }
 }
 
@@ -178,6 +225,7 @@ impl Unsettled {
             match t.fate() {
                 Fate::Open => return wait(Verdict::Wait),
                 Fate::Durable => durable = Some(&t.slot),
+                Fate::Logged => {}
                 Fate::Lost(NFS4ERR_DELAY) if t.only => return Verdict::Delay,
                 // The error may come from an old state.
                 Fate::Lost(_) if t.only && self.used.iter().any(|s| !s.serving()) => {
@@ -233,9 +281,7 @@ impl Unsettled {
         loop {
             let verdict = self.verdict(give_up());
             match (verdict, &self.ticket) {
-                (Verdict::Wait, Some(t)) => {
-                    t.coord.wait_for(t.id, SLICE);
-                }
+                (Verdict::Wait, Some(t)) => t.sleep(),
                 (Verdict::Wait | Verdict::WaitForOwner, _) => std::thread::sleep(OWNER_SLICE),
                 _ => return verdict,
             }
@@ -255,6 +301,9 @@ impl Unsettled {
         if let Some(t) = &self.ticket {
             let failed = verdict != Verdict::Send(None);
             metrics.record(t.opnum, t.start.elapsed(), failed);
+            if !failed {
+                t.count(t.fate() != Fate::Durable);
+            }
         }
     }
 }
@@ -338,7 +387,7 @@ struct Desk {
 struct Inbox {
     new: Vec<Entry>,
     /// Coordinators that decided something.
-    decided: Vec<usize>,
+    decided: HashSet<usize>,
     /// Connections whose client did not take all.
     unsent: Vec<Arc<Outbox>>,
     /// The bell was rung since the thread last looked.
@@ -483,9 +532,7 @@ impl Desks {
     fn decided(&self, key: usize) {
         for desk in self.0.iter() {
             desk.put(|inbox| {
-                if !inbox.decided.contains(&key) {
-                    inbox.decided.push(key);
-                }
+                inbox.decided.insert(key);
             });
         }
     }
@@ -642,6 +689,9 @@ impl Worker {
         for entries in self.commits.values_mut().flat_map(|c| c.values_mut()) {
             entries.retain_mut(|e| {
                 e.reply.what.keep_leases(Verdict::Wait, health);
+                if let Some(t) = &e.reply.what.ticket {
+                    t.ask_if_slow();
+                }
                 !e.is_useless(metrics)
             });
         }
@@ -709,7 +759,7 @@ mod tests {
     fn a_failed_open_is_taken_back_before_a_move() {
         let fs = crate::cluster::placeholder_fs();
         let (id, coord) = (fs.mark_txg_dirty(), fs.txg());
-        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default()));
+        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default(), Arc::default()));
         let state = Arc::new(StateManager::new());
         let (client, confirm) = state.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
         state.confirm(client, confirm, 0).unwrap();
@@ -727,6 +777,7 @@ mod tests {
             slot: Arc::clone(&slot),
             coord: Arc::clone(&coord),
             id,
+            log: None,
             only: true,
             names: true,
             opened: Vec::new(),

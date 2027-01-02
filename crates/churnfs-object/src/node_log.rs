@@ -4,14 +4,16 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use churnfs_core::engine::ChangeLog;
 
 #[cfg(not(test))]
 use crate::lab::{off, Rule};
-use crate::local_log::{LastBeat, LocalLog, LogId, VolumeId};
+use crate::local_log::{LastBeat, LocalLog, LogId, Outcome, VolumeId};
 use crate::manifest::{LogMark, Manifest};
+use crate::volume::Stamp;
 
 /// The log of this process, for all of its volumes. It is read in the
 /// background, see [`NodeLease::start_with_log`](crate::NodeLease::start_with_log).
@@ -183,6 +185,17 @@ pub struct VolumeLog {
     /// The newest change that the bucket has.
     stored: AtomicU64,
     barrier: AtomicU64,
+    unsaved: Mutex<Unsaved>,
+}
+
+/// Changes that no commit has stored yet, by the time of the oldest one: those
+/// of the open txg, and those of the commit that is under way.
+#[derive(Default)]
+struct Unsaved {
+    first: Option<Stamp>,
+    staged: Option<Stamp>,
+    bytes: u64,
+    staged_bytes: u64,
 }
 
 impl VolumeLog {
@@ -193,12 +206,66 @@ impl VolumeLog {
             epoch,
             stored: AtomicU64::new(0),
             barrier: AtomicU64::new(0),
+            unsaved: Mutex::default(),
         })
+    }
+
+    /// What the log calls this volume.
+    pub fn key(&self) -> (VolumeId, u64) {
+        (self.volume, self.epoch)
+    }
+
+    /// Ask the log to make every change up to `seq` safe: see [`LocalLog::want`].
+    pub fn want(&self, seq: u64) -> Option<Outcome> {
+        self.log.want(self.volume, self.epoch, seq)
+    }
+
+    /// The bucket has every change up to here.
+    pub fn stored_to(&self) -> u64 {
+        self.stored.load(SeqCst)
+    }
+
+    /// Is it certain that the oldest change that is not in the bucket was made
+    /// less than `d` ago? Also if there is none.
+    pub fn younger_than(&self, d: Duration) -> bool {
+        let u = self.unsaved();
+        u.staged.or(u.first).is_none_or(|at| at.is_within(d))
+    }
+
+    /// For the metrics: how long the oldest change has waited for the bucket, and
+    /// the bytes of all records that wait.
+    pub fn waiting(&self) -> (Duration, u64) {
+        let u = self.unsaved();
+        let age = u.staged.or(u.first).map_or(Duration::ZERO, |at| at.age());
+        (age, u.bytes + u.staged_bytes)
+    }
+
+    /// Every change so far is in the commit that is being staged. If that fails
+    /// and is done again, the changes are as old as before.
+    pub(crate) fn staged(&self) {
+        let mut u = self.unsaved();
+        let first = u.first.take();
+        u.staged = u.staged.or(first);
+        u.staged_bytes += std::mem::take(&mut u.bytes);
+    }
+
+    fn changed(&self, bytes: usize) {
+        let mut u = self.unsaved();
+        u.first.get_or_insert_with(Stamp::now);
+        u.bytes += bytes as u64;
+    }
+
+    fn unsaved(&self) -> MutexGuard<'_, Unsaved> {
+        self.unsaved.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A commit of `epoch` with every change up to `seq` is known to be stored.
     pub fn stored(&self, epoch: u64, seq: u64) {
         self.stored.store(seq, SeqCst);
+        {
+            let mut u = self.unsaved();
+            (u.staged, u.staged_bytes) = (None, 0);
+        }
         self.log.committed(self.volume, epoch, seq);
     }
 
@@ -211,12 +278,14 @@ impl VolumeLog {
 
 impl ChangeLog for VolumeLog {
     fn record(&self, seq: u64, head: &[u8], data: &[u8]) {
+        self.changed(head.len() + data.len());
         let stored = self.stored.load(SeqCst);
         // If it refuses, whoever asks for this change hears of it.
         let _ = (self.log).append(self.volume, self.epoch, seq, stored, head, data);
     }
 
     fn barrier(&self, seq: u64) {
+        self.changed(0);
         self.barrier.store(seq, SeqCst);
     }
 }

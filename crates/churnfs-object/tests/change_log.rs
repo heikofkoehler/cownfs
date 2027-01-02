@@ -1,6 +1,6 @@
 //! The changes of a volume in the log of a node (`local_log`), and repeated by
-//! the next owner of the volume, which takes it over in the bucket. The server
-//! does this from item 3.36 on; here the test is the server.
+//! the next owner of the volume, which takes it over in the bucket. Here the
+//! test is the server.
 
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};

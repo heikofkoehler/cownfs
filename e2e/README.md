@@ -28,6 +28,12 @@ and on demand in the Compose e2e workflow (`.github/workflows/e2e.yml`); it is
 not a required PR check. On pull requests the "Object store (RustFS)" CI job
 covers the object tests without kernel mounts.
 
+The servers on a bucket run at the level [`s3`](../README.md#what-fsync-promises):
+`server-entrypoint.sh` gives them no directory for a log. So a write that was confirmed has
+to be there after every takeover. Only `churnfs-obj` has a log, on the volume `obj-log`, and
+runs at the level `local`: what it confirmed has to be there when it starts again itself.
+More tests at that level come with [3.39](../docs/plan-items.md).
+
 Tests that need no kernel client are described
 [at the end](#tests-without-the-compose-suite).
 
@@ -96,8 +102,8 @@ flowchart LR
 | `rustfs` | `object`, `cluster`, `ns` | `rustfs/rustfs:1.0.7` | S3-compatible store |
 | `rustfs-init` | `object`, `cluster`, `ns` | `curlimages/curl:8.24.0` | Creates the bucket `churnfs-test`, then exits |
 | `toxiproxy` | `cluster`, `ns` | `ghcr.io/shopify/toxiproxy:2.12.0` | Between the cluster and namespace nodes and RustFS; slows the store down when told to |
-| `churnfs-obj` | `object` | `churnfs-e2e-server` | Server on `s3://churnfs-test/e2e-<run>/vol1` |
-| `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
+| `churnfs-obj` | `object` | `churnfs-e2e-server` | Server on `s3://churnfs-test/e2e-<run>/vol1`, with its log on the volume `obj-log` |
+| `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover --accept-log-loss` for the fencing step |
 | `churnfs-ro` | `object` | `churnfs-e2e-server` | `--read-only` replica of the same volume |
 | `obj-tools` | `object` | `churnfs-e2e-server` | Runs `churnfs-fsck` on the object volume; never a server |
 | `object-tests` | `object` | `churnfs-e2e-builder` | Runs the `churnfs-object` store tests against RustFS |
@@ -237,14 +243,15 @@ Additional steps with `--object`:
    at least 40, `remove` the file, and wait for the count to return to within
    8 of the start with nothing pending or unreferenced. Counts come from the
    `segments:` line of `churnfs-fsck s3://...`.
-4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again (it waits
-   15 s before it serves), verify the tree, and wait until no unreferenced
-   segments are left.
+4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again, verify the tree,
+   and wait until no unreferenced segments are left. Then the same 10 s into a `ledger`: the
+   server must have read its log, and `ledger-verify` must pass.
 5. **Read replica**: start `churnfs-ro`, write a tree on the owner, and verify
    it through the replica (retried for up to 20 s).
 6. **Takeover and fencing**: start `churnfs-obj2` on the same volume with
-   `--force-takeover`. `poke` the old owner so it attempts a commit; it must
-   exit with status 3. Both trees are then verified through the new owner.
+   `--force-takeover`, and with `--accept-log-loss`, because the log of the old owner may
+   have changes that are not in the bucket yet. `poke` the old owner so it attempts a
+   commit; it must exit with status 3. Both trees are then verified through the new owner.
 7. Stop the new owner and run `churnfs-fsck` on the volume.
 
 Steps with `--cluster`:
