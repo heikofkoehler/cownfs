@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::block::{BlockDevice, FaultInjector, RecordedOp};
+use crate::block::{BlockDevice, Committed, FaultInjector, RecordedOp};
 use crate::volume::VolumeSink;
 use crate::{wanted, Block};
 
@@ -415,13 +415,16 @@ impl BlockDevice for PatientDevice {
     fn sync(&self) -> io::Result<()> {
         self.dev.sync()
     }
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
-        let mut generation = None;
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
+        let mut committed = None;
         self.wait_for(|| {
-            generation = self.dev.committed_live(visit)?;
+            committed = self.dev.committed_live(visit)?;
             Ok(())
         })?;
-        Ok(generation)
+        Ok(committed)
     }
     fn lock_exclusive(&self) -> io::Result<()> {
         self.dev.lock_exclusive()

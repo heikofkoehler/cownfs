@@ -16,7 +16,7 @@ use churnfs_core::store::StoreError;
 use crate::keys::{VolumeId, VolumeKeys};
 use crate::manifest::ManifestLog;
 use crate::pins::PinGuard;
-use crate::volume::open_volume_read_only;
+use crate::volume::{not_a_branch, open_volume_read_only};
 use crate::Bucket;
 
 /// Default pin lifetime; the pin is renewed at a third of it.
@@ -63,6 +63,7 @@ pub fn open_replica_with_ttl(
     // no longer the head; retry from the new one.
     for _ in 0..8 {
         let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
+        not_a_branch(&head)?;
         pin.set(head.generation, ttl).map_err(io_err)?;
         match open_volume_read_only(Arc::clone(&bucket), root, vol, Some(head.generation)) {
             Ok((fs, _)) => {

@@ -195,18 +195,30 @@ impl Fs {
         let Some(committed) = committed.map_err(io)? else {
             return Ok(report);
         };
+        // Those of a branch are only counted: which of them its parent has is
+        // not looked at here.
+        let (own_from, mut inherited) = (committed.own_from, committed.inherited);
+        let is_inherited = |recorded: &BTreeMap<u64, [u64; 8]>, segno| {
+            segno * sb < own_from && !recorded.contains_key(&segno)
+        };
         // The changes are those of the commit in flight and of the one after
         // it. Commits may have ended since they were copied.
         let (staged, collected) = changes;
         let last = (staged.iter().map(|s| s.0)).fold(self.sb.generation, u64::max);
         let deltas = staged.into_iter().chain([(last + 1, collected)]);
-        for (_, delta) in deltas.filter(|(generation, _)| *generation > committed) {
+        for (_, delta) in deltas.filter(|(generation, _)| *generation > committed.generation) {
             for a in &delta.added {
                 for b in 0..a.held as u64 {
                     set_bit(&mut recorded, a.segno * sb + b, sb);
                 }
             }
             for b in delta.freed.iter().cloned().flatten() {
+                if is_inherited(&recorded, b / sb) {
+                    inherited = inherited.checked_sub(1).ok_or_else(|| {
+                        FsError::Invalid("more inherited blocks are freed than are in use".into())
+                    })?;
+                    continue;
+                }
                 let live = recorded.entry(b / sb).or_default();
                 let (word, bit) = ((b % sb / 64) as usize, 1 << (b % sb % 64));
                 if live[word] & bit == 0 {
@@ -215,7 +227,20 @@ impl Fs {
                 live[word] &= !bit;
             }
         }
+        let mut foreign = 0;
+        in_use.retain(|&segno, live| {
+            let inherited = is_inherited(&recorded, segno);
+            if inherited {
+                foreign += live.iter().map(|w| w.count_ones() as u64).sum::<u64>();
+            }
+            !inherited
+        });
         recorded.retain(|_, live| *live != [0; 8]);
+        if foreign != inherited {
+            return Err(FsError::Invalid(format!(
+                "{inherited} inherited blocks recorded, {foreign} in use"
+            )));
+        }
         if in_use != recorded {
             let none = [0; 8];
             let of = |m: &BTreeMap<u64, [u64; 8]>, segno| *m.get(segno).unwrap_or(&none);

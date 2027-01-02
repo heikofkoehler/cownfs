@@ -221,6 +221,15 @@ impl VolumeKeys {
         })
     }
 
+    /// The keys of another volume below the same root.
+    pub(crate) fn of_volume(&self, id: VolumeId) -> Self {
+        let vol = &self.base[..self.base.len() - self.id.to_string().len()];
+        Self {
+            base: format!("{vol}{id}"),
+            id,
+        }
+    }
+
     /// `<root>/vol/<uuid>`.
     pub fn base(&self) -> &str {
         &self.base

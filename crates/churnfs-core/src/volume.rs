@@ -90,6 +90,15 @@ pub struct RootState {
     pub live_nodes: u64,
 }
 
+impl RootState {
+    /// An empty tree that has no node, not even a root. Only the tree of
+    /// snapshots may be one, in the first manifest of a branch: nothing is
+    /// uploaded before that.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Which tree a root belongs to. Stored in manifests: never use a number
 /// for another tree.
 pub type TreeId = u16;

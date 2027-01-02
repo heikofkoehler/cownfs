@@ -11,7 +11,7 @@ use super::{
 use crate::btree::{NodeId, Step};
 use crate::store::BlockCodec;
 use crate::superblock;
-use crate::volume::SnapHead;
+use crate::volume::{RootState, SnapHead};
 use crate::wanted::is_noting;
 
 /// Which data blocks the snapshots need.
@@ -229,6 +229,7 @@ pub struct SnapInfo {
     pub closing: bool,
     /// Nodes of the trees of inodes, names and extents.
     pub nodes: [u64; 3],
+    /// Blocks, not extents: a branch starts to count with them.
     pub data_blocks: u64,
     pub next_inode: u64,
     pub change_counter: u64,
@@ -241,6 +242,14 @@ pub struct SnapInfo {
     pub forks: u32,
     /// Blocks used by each user that has any, ascending.
     pub usage: Vec<(u32, u64)>,
+}
+
+/// What a branch begins with. See [`Fs::snapshot_start`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapStart {
+    pub info: SnapInfo,
+    /// Of the trees of inodes, names and extents.
+    pub roots: [RootState; 3],
 }
 
 /// The first companion record of a snapshot that is being deleted from now on.
@@ -446,6 +455,20 @@ impl Fs {
         self.not_image()?;
         self.snap_record(id)?;
         self.stored_info(id)
+    }
+
+    /// What a volume that starts from snapshot `id` of this object volume takes
+    /// over: its trees, and what was stored about it.
+    pub fn snapshot_start(&self, id: u64) -> Result<SnapStart, FsError> {
+        let info = self.snapshot_info(id)?;
+        let rec = self.snap_record(id)?;
+        let roots = [0, 1, 2].map(|i| RootState {
+            block: rec.roots[i],
+            gen: rec.root_gens[i],
+            len: rec.lens[i],
+            live_nodes: info.nodes[i],
+        });
+        Ok(SnapStart { info, roots })
     }
 
     /// The same for one that may be being deleted.

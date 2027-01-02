@@ -332,6 +332,22 @@ fn check_generation(
         m.logical_size_blocks,
         m.table.segments(),
     ));
+    if let Some(l) = &m.lineage {
+        let ancestors = l.ancestors.iter();
+        let ancestors: Vec<_> = ancestors
+            .map(|a| format!("{}:{}", hex_uuid(&a.volume), a.end))
+            .collect();
+        out.push(format!(
+            "lineage: inherited={} entry={} ancestors={}",
+            l.inherited,
+            l.entry,
+            ancestors.join(","),
+        ));
+        if !ancestors.is_empty() {
+            let only = "of the objects of ancestors, only those that the trees need are read";
+            out.push(format!("lineage: {only}"));
+        }
+    }
     out.push(format!(
         "gc: dead_segments={} dead_packs={} deletion_list={}",
         sums.dead,
@@ -665,6 +681,65 @@ mod tests {
         let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let status = check_in_bucket(store, "r", &keys, None, Orphans::Count, Duration::ZERO);
         assert_eq!(status, 0);
+    }
+
+    /// Its own objects are all there, but one of its parent is not.
+    #[test]
+    fn a_branch_that_lost_an_object_of_its_parent() {
+        let store = Arc::new(MemObjectStore::new());
+        let bucket: Arc<dyn Bucket> = store.clone();
+        let (p, b) = (test_id("p"), test_id("b"));
+        let (mut fs, _sink) = create_volume(store.clone(), "r", p, "n", 1 << 20).unwrap();
+        for i in 0..2000 {
+            let f = fs.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0);
+            fs.write(f.unwrap(), 0, &[1; 5000]).unwrap();
+        }
+        let snap = fs.snapshot_create(b"s").unwrap();
+        fs.commit().unwrap();
+        let of_p = VolumeKeys::new("r", p).unwrap();
+        let entry = ManifestLog::in_bucket(bucket.clone(), &of_p)
+            .head(0)
+            .unwrap()
+            .unwrap()
+            .next_block
+            / 512;
+        drop(fs);
+        let m = churnfs_object::debug_create_branch(bucket.clone(), "r", p, snap, b, "n", None);
+        let m = m.unwrap();
+        let keys = VolumeKeys::new("r", b).unwrap();
+        let check = || {
+            let mut out = Vec::new();
+            let r = check_generation(&bucket, "r", &keys, None, Orphans::Count, &mut out);
+            (r.is_ok(), out.join("\n"))
+        };
+        let (healthy, out) = check();
+        assert!(healthy, "{out}");
+        let lineage = m.lineage.as_ref().unwrap();
+        let end = lineage.ancestors[0].end;
+        assert!(end <= entry);
+        let line = format!(
+            "lineage: inherited={} entry={} ancestors={p}:{end}\n",
+            m.blocks_in_use, lineage.entry
+        );
+        assert!(out.contains(&line), "{out}");
+
+        let segments: Vec<String> = (store.object_keys().into_iter())
+            .filter(|k| k.contains("/seg/") || k.contains("/pack/"))
+            .collect();
+        // One with a tree: fsck does not read file data.
+        let lost = segments.iter().filter(|key| {
+            let object = store.get(key).unwrap().unwrap();
+            store.delete(key).unwrap();
+            let (healthy, out) = check();
+            store.put(key, object).unwrap();
+            assert!(
+                healthy || out.contains(&format!("{key} is missing")),
+                "{out}"
+            );
+            !healthy
+        });
+        assert!(lost.count() > 0);
+        assert!(check().0);
     }
 
     /// A name, a junction and the uuid lead to the same volume, and none of

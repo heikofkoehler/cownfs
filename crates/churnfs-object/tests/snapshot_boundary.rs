@@ -18,8 +18,9 @@ use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
-    FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, debug_create_branch, open_volume, open_volume_read_only, Bucket, BucketOp,
+    CreateError, ETag, Fault, FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectVolume,
+    VolumeKeys,
 };
 use common::live_map::assert_live_map;
 
@@ -737,10 +738,100 @@ fn same(fs: &Fs, world: &World) {
     fs.check().unwrap();
 }
 
+/// The volume that the one of [`model`] is a branch of. It goes on meanwhile:
+/// changes, snapshots and new owners. But it deletes and moves nothing: its
+/// branches do not look for a newer table of it yet (item V4.4 of the plan).
+struct Parent {
+    fs: Fs,
+    volume: Arc<ObjectVolume>,
+    now: World,
+    /// What the branch is of.
+    base: u64,
+}
+
+impl Parent {
+    fn policy() -> GcPolicy {
+        GcPolicy {
+            min_delay: Duration::from_secs(3600),
+            ..GcPolicy::eager()
+        }
+    }
+
+    fn new(net: &Arc<FaultBucket>, rng: &mut Rng) -> Self {
+        let (fs, volume) = create_volume(net.clone(), "r", test_id("p"), "p0", 1 << 20).unwrap();
+        volume.set_gc_policy(Self::policy());
+        let now = World::default();
+        let mut p = Parent {
+            fs,
+            volume,
+            now,
+            base: 0,
+        };
+        for _ in 0..15 {
+            p.step(net, rng);
+        }
+        p.base = p.fs.snapshot_create(b"s").unwrap();
+        p.now.snaps.insert(p.base, p.now.files.clone());
+        p.fs.commit().unwrap();
+        p
+    }
+
+    fn step(&mut self, net: &Arc<FaultBucket>, rng: &mut Rng) {
+        if rng.below(3) == 0 {
+            self.fs.debug_join_extents(1 + rng.below(4) as u64).unwrap();
+        }
+        let name = format!("f{}", rng.below(5));
+        let found = self.fs.lookup(ROOT_INO, name.as_bytes()).unwrap();
+        match rng.below(8) {
+            0..=2 => {
+                let ino = match found {
+                    Some((ino, _)) => ino,
+                    None => self
+                        .fs
+                        .create(ROOT_INO, name.as_bytes(), 0o644, 5, 0)
+                        .unwrap(),
+                };
+                let at = rng.below(200) * B;
+                let data = vec![100 + rng.below(100) as u8; 1 + rng.below(60 * B)];
+                self.fs.write(ino, at as u64, &data).unwrap();
+                let file = self.now.files.entry(name).or_default();
+                file.resize(file.len().max(at + data.len()), 0);
+                file[at..at + data.len()].copy_from_slice(&data);
+            }
+            3 if found.is_some() => {
+                self.fs.unlink(ROOT_INO, name.as_bytes()).unwrap();
+                self.now.files.remove(&name).unwrap();
+            }
+            4 if self.now.snaps.len() < 4 => {
+                let id = self.fs.snapshot_create(b"s").unwrap();
+                self.now.snaps.insert(id, self.now.files.clone());
+            }
+            5 => {
+                let mut ids = self.now.snaps.keys().copied().filter(|id| *id != self.base);
+                if let Some(id) = ids.next() {
+                    self.fs.snapshot_delete(id).unwrap();
+                    self.now.snaps.remove(&id).unwrap();
+                }
+            }
+            6 if rng.below(4) == 0 => {
+                self.fs.commit().unwrap();
+                let (fs, volume) = open_volume(net.clone(), "r", test_id("p"), "p1").unwrap();
+                volume.set_gc_policy(Self::policy());
+                (self.fs, self.volume) = (fs, volume);
+            }
+            _ => {
+                self.fs.snapshot_work().unwrap();
+                self.fs.commit().unwrap();
+                self.volume.wait_gc();
+            }
+        }
+    }
+}
+
 /// Random changes, commits, lost ones, owners that replace each other,
-/// compaction and garbage collection. Returns how many segments were
-/// compacted.
-fn model(seed: u64, steps: usize) -> usize {
+/// compaction and garbage collection, in a new volume or in a branch. Returns
+/// how many segments were compacted.
+fn model(seed: u64, steps: usize, branch: bool) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let inner = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(inner.clone()));
@@ -748,14 +839,27 @@ fn model(seed: u64, steps: usize) -> usize {
         compact_live_percent: 90,
         ..GcPolicy::eager()
     };
-    let (mut fs, mut volume) =
-        create_volume(net.clone(), "r", test_id("v"), "n0", 1 << 20).unwrap();
+    let mut parent = branch.then(|| Parent::new(&net, &mut rng));
+    let (v, mut now) = (test_id("v"), World::default());
+    let (mut fs, mut volume) = match &parent {
+        None => create_volume(net.clone(), "r", v, "n0", 1 << 20).unwrap(),
+        Some(p) => {
+            now.files = p.now.snaps[&p.base].clone();
+            debug_create_branch(net.clone(), "r", test_id("p"), p.base, v, "n0", None).unwrap();
+            open_volume(net.clone(), "r", v, "n0").unwrap()
+        }
+    };
     volume.set_gc_policy(policy.clone());
-    let mut now = World::default();
     // By the generation that holds it.
     let mut stored = HashMap::from([(fs.generation(), now.clone())]);
     let mut compacted = 0;
     for step in 0..steps {
+        if let Some(p) = &mut parent {
+            p.step(&net, &mut rng);
+        }
+        if rng.below(3) == 0 {
+            fs.debug_join_extents(1 + rng.below(4) as u64).unwrap();
+        }
         let name = format!("f{}", rng.below(5));
         let ids: Vec<u64> = now.snaps.keys().copied().collect();
         match rng.below(22) {
@@ -859,6 +963,9 @@ fn model(seed: u64, steps: usize) -> usize {
         .object_keys()
         .iter()
         .filter(|k| {
+            if !k.contains(&v.to_string()) {
+                return false;
+            }
             let blocks = ["/seg/", "/pack/", "/cpack/"];
             blocks.iter().any(|dir| k.contains(dir))
         })
@@ -866,11 +973,16 @@ fn model(seed: u64, steps: usize) -> usize {
         .sum();
     let most = blocks * B * 100 / 90 + 200 * B;
     assert!(stored < most, "{stored} bytes stored for {blocks} blocks");
+    if let Some(p) = &mut parent {
+        p.fs.commit().unwrap();
+        same(&p.fs, &p.now);
+        assert_live_map(inner.clone(), "r", "p");
+    }
     compacted
 }
 
 /// Run the seeds for which `more` is true. Returns their number.
-fn models(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
+fn models(first: u64, steps: usize, branch: bool, more: impl Fn(u64) -> bool + Sync) -> u64 {
     let (more, run) = (&more, &AtomicU64::new(0));
     let compacted: usize = std::thread::scope(|s| {
         let parts = (first..first + 4).map(|from| {
@@ -878,7 +990,7 @@ fn models(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
                 let mut compacted = 0;
                 for seed in (from..).step_by(4).take_while(|seed| more(*seed)) {
                     run.fetch_add(1, SeqCst);
-                    let run = || model(seed, steps);
+                    let run = || model(seed, steps, branch);
                     compacted += std::panic::catch_unwind(run).unwrap_or_else(|e| {
                         eprintln!("seed {seed}, {steps} steps");
                         std::panic::resume_unwind(e)
@@ -897,7 +1009,12 @@ fn models(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
 
 #[test]
 fn snapshots_against_whole_copies() {
-    models(0, 60, |seed| seed < 40);
+    models(0, 60, false, |seed| seed < 40);
+}
+
+#[test]
+fn a_branch_against_whole_copies() {
+    models(0, 60, true, |seed| seed < 40);
 }
 
 /// New random seeds for CHURNFS_SNAPSHOT_SECS seconds (default 60), or only the
@@ -907,13 +1024,15 @@ fn snapshots_against_whole_copies() {
 fn snapshots_against_whole_copies_nightly() {
     let env = |name| Some(std::env::var(name).ok()?.parse::<u64>().expect(name));
     if let Some(seed) = env("CHURNFS_SNAPSHOT_SEED") {
-        model(seed, 200);
+        model(seed, 200, false);
+        model(seed, 200, true);
         return;
     }
     let limit = Duration::from_secs(env("CHURNFS_SNAPSHOT_SECS").unwrap_or(60));
     let first = RandomState::new().build_hasher().finish() >> 32;
     println!("snapshot model: seeds from {first}");
     let begin = Instant::now();
-    let n = models(first, 200, |_| begin.elapsed() < limit);
+    let n = models(first, 200, false, |_| begin.elapsed() < limit / 2)
+        + models(first, 200, true, |_| begin.elapsed() < limit);
     println!("snapshot model: {n} seeds of volumes checked");
 }

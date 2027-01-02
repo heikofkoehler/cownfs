@@ -556,6 +556,7 @@ number (2), a length (4) and its content.
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
 | 21 | names | [key for the hash of names](#the-directory-record) (16) | does not open |
+| 22 | lineage | the volumes that a branch [reads from](#the-lineage-of-a-branch) | does not open |
 
 No server sets a mark (section 19) yet: that comes with
 [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
@@ -563,7 +564,8 @@ written only when a volume with a mark is taken over, so no volume has one eithe
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
+Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say, and only a
+branch has section 22. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18 or without section 21, which
@@ -582,6 +584,37 @@ section 3. Number 5 are the [dead lists](#dead-lists); a volume that never had a
 snapshot has no section 15. A volume with a tree that a build does not know, or with
 another version of this section, opens read-only. So does one that has snapshots and
 no dead lists: a test build from before them made it.
+
+#### The lineage of a branch
+
+A branch starts with the three roots of a snapshot, as [it was recorded](#companion-records),
+and goes on with the block numbers at the boundary of it. What has a lower number is
+*inherited*: it is in a segment of another volume, and the segment table of the branch does not
+have it. Section 22 says in which:
+
+| Field | Bytes | Content |
+|---|---|---|
+| version | 2 | 1 |
+| inherited | 8 | blocks in use, nodes and data, that are in no segment of the own table. In manifest 1 those of the snapshot, and it never rises |
+| entry | 8 | key of the record of this fork in the parent's tree of snapshots: 2⁶² + snapshot × 2²³ + slot |
+| count | 4 | number of volumes, at most 16 |
+| for each, oldest first, the parent last | 24 | its uuid (16), and the segment that is the first one of the next volume in the list (8). It has the segments from the end of the one before up to there |
+
+So the volume of a segment is found without reading the others. The last end is the first
+own segment in section 16. Two ends are the same if the volume between them had no
+segment of its own yet when it was branched.
+
+Section 22 is there from manifest 1 on, or never, and its volumes do not change. A
+branch that has copied all that it inherits ([V4.9](plan-items.md#v49-detach-a-branch-m)) keeps the section,
+with no volumes, entry 0 and 0 blocks. The table may have a segment below the first own one: that
+is such a copy, and it wins over the other volume. This build opens a volume with half of
+the copies read-only.
+
+Manifest 1 of a branch names a tree of snapshots with 0 nodes, and no other tree and no other
+volume may have that. It means an empty tree, which the first commit stores.
+
+Nothing writes an entry yet ([V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l)): only tests make
+branches, all with slot 0.
 
 ### The segment table
 
@@ -608,7 +641,8 @@ zeros.
 A segment of its own can be in the table without an object: if all its blocks were freed
 in the commit that gave them out, nobody wrote them. All blocks that the table then says
 are in use wait in section 17 of the manifest for their release. Any other
-segment without an object is damage.
+segment without an object is damage. So is a segment below the first own one of a branch that
+no table has.
 
 A commit does not write a page for each change. Section 16 has up to about 4,096
 changes that wait (32,768 while a deletion frees a lot), and a commit moves them
@@ -813,7 +847,6 @@ stored. These steps change what this document describes:
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | Done by 5.9: one [extent](#extents) has up to 4 blocks. 5.10 writes them, and changes no format |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |

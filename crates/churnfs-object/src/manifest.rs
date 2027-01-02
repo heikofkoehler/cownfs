@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
+use churnfs_core::engine::{SnapStart, SHORT};
 use churnfs_core::space::in_both;
 use churnfs_core::volume::{
     now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
@@ -45,6 +46,7 @@ use crate::liveness::Free;
 use crate::local_log::LogId;
 use crate::node_log::{wrong, Holds, Wrong};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
+use crate::volume::{from_root, NS_PER_SEC};
 use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
@@ -71,6 +73,7 @@ const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
 const TAG_LOG: u16 = 19 | TAG_WRITE_CRITICAL;
 const TAG_LOSS: u16 = 20 | TAG_WRITE_CRITICAL;
 const TAG_NAMES: u16 = 21 | TAG_READ_CRITICAL;
+const TAG_LINEAGE: u16 = 22 | TAG_READ_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -91,6 +94,7 @@ const DEFERRED_FREE_VERSION: u16 = 1;
 const SNAPSHOTS_VERSION: u16 = 1;
 const LOG_VERSION: u16 = 1;
 const LOSS_VERSION: u16 = 1;
+const LINEAGE_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -300,6 +304,41 @@ pub fn utc(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
+/// What a branch reads from other volumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lineage {
+    /// Blocks in use that are in no segment of the own table.
+    pub inherited: u64,
+    /// Oldest first, the last one is the parent. A segment from the `end`
+    /// before up to `end` is in `volume`. Empty once the branch has a copy of
+    /// all that it uses.
+    pub ancestors: Vec<Ancestor>,
+    /// Key of the fork entry in the parent's tree of snapshots:
+    /// `1 << 62 | snapshot << 23 | slot`. 0 without ancestors.
+    pub entry: u64,
+}
+
+/// A volume that a branch reads from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ancestor {
+    pub volume: [u8; 16],
+    /// A segment number.
+    pub end: u64,
+}
+
+/// A branch of a branch of a branch, and so on, at most so often.
+pub const MAX_ANCESTORS: usize = 16;
+
+/// In the key of every fork entry.
+const ENTRY_BIT: u64 = 1 << 62;
+/// Bits of the slot in that key, below the number of the snapshot.
+const SLOT_BITS: u32 = 23;
+
+/// The key of the entry of a fork of snapshot `snap` in `slot`.
+pub(crate) fn entry_key(snap: u64, slot: u64) -> u64 {
+    ENTRY_BIT | snap << SLOT_BITS | slot
+}
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -349,6 +388,11 @@ pub struct Manifest {
     /// The next NFS change value; all that were issued before this manifest
     /// was made are below. Never decreases.
     pub change_counter: u64,
+    // --- of a branch
+    /// There from manifest 1 on, or never. Blocks below
+    /// `table.first_own() * segment_blocks` are of the other volumes, but for
+    /// segments that were copied.
+    pub lineage: Option<Lineage>,
     // --- space
     pub logical_size_blocks: u64,
     pub blocks_in_use: u64,
@@ -400,6 +444,7 @@ impl Manifest {
             old_epochs: Vec::new(),
             ts_high_water_ns: 0,
             change_counter: 0,
+            lineage: None,
             logical_size_blocks,
             blocks_in_use: 0,
             quota_usage: Vec::new(),
@@ -408,6 +453,85 @@ impl Manifest {
             loss: None,
             writable: true,
         }
+    }
+
+    /// Manifest 1 of the branch `id`, which starts from snapshot `at` of
+    /// `parent` and belongs to the process `session` of `owner`. `entry` is the
+    /// key of its fork entry. It has the size of `parent` unless `blocks` says
+    /// another, which must leave room to delete something. It names no tree of
+    /// snapshots: the first commit stores one.
+    pub fn branch_of(
+        parent: &Manifest,
+        entry: u64,
+        at: &SnapStart,
+        id: VolumeId,
+        owner: &str,
+        session: u64,
+        blocks: Option<u64>,
+    ) -> Result<Manifest, String> {
+        if !parent.writable {
+            return Err("the parent has sections that this build does not know".into());
+        }
+        let info = &at.info;
+        let sb = parent.segment_blocks as u64;
+        if info.boundary % sb != 0 {
+            return Err(format!("{} is not the start of a segment", info.boundary));
+        }
+        let first_own = info.boundary / sb;
+        let mut ancestors = match &parent.lineage {
+            Some(l) => l.ancestors.clone(),
+            None => Vec::new(),
+        };
+        if ancestors.len() >= MAX_ANCESTORS {
+            return Err(format!(
+                "the parent is a branch of {MAX_ANCESTORS} others already"
+            ));
+        }
+        ancestors.push(Ancestor {
+            volume: parent.uuid,
+            end: first_own,
+        });
+        let inherited = info.nodes.iter().sum::<u64>() + info.data_blocks;
+        // With the size of the parent there is the room that it keeps itself.
+        let size = blocks.unwrap_or(parent.logical_size_blocks);
+        let least = (inherited + SHORT).min(parent.logical_size_blocks);
+        if size < least {
+            return Err(format!(
+                "a branch with {inherited} blocks of its parent needs a size of at least \
+                 {least}, not {size}"
+            ));
+        }
+        let mut m = Self::genesis(id, owner, size);
+        m.session = session;
+        m.name_key = parent.name_key;
+        let [inodes, dirs, extents] = at.roots.each_ref().map(from_root);
+        (m.roots.inodes, m.roots.dirs, m.roots.extents) = (inodes, dirs, extents);
+        m.next_inode = info.next_inode;
+        m.next_snap = 1;
+        m.next_block = info.boundary;
+        m.segment_blocks = parent.segment_blocks;
+        m.table = Arc::new(TableRoot::new(parent.segment_blocks as u16, first_own));
+        m.ts_high_water_ns = info.time_high_water.saturating_mul(NS_PER_SEC);
+        m.change_counter = info.change_counter;
+        m.lineage = Some(Lineage {
+            inherited,
+            ancestors,
+            entry,
+        });
+        m.blocks_in_use = inherited;
+        m.quota_usage = info.usage.clone();
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Blocks in use that other volumes have.
+    pub fn inherited(&self) -> u64 {
+        self.lineage.as_ref().map_or(0, |l| l.inherited)
+    }
+
+    /// The volumes that this one reads from, oldest first.
+    pub fn ancestors(&self) -> &[Ancestor] {
+        self.lineage.as_ref().map_or(&[], |l| &l.ancestors)
     }
 
     /// Which volume it is of.
@@ -601,11 +725,14 @@ impl Manifest {
                 self.table.seg_blocks()
             ));
         }
-        let live = self.table.live_blocks();
-        // A branch frees blocks of its parent, which are not in its table.
-        if self.table.first_own() == 0 && live != self.blocks_in_use {
+        self.check_lineage()?;
+        let (live, inherited) = (self.table.live_blocks(), self.inherited());
+        // A table with copied segments does not give an exact number while freed
+        // inherited blocks wait in it. Nothing copies any yet (V4.9).
+        let apart = self.table.lowest() == self.table.first_own();
+        if apart && live.checked_add(inherited) != Some(self.blocks_in_use) {
             return Err(format!(
-                "{live} live blocks in the segment table, but {} in use",
+                "{live} live blocks in the segment table and {inherited} inherited, but {} in use",
                 self.blocks_in_use
             ));
         }
@@ -638,6 +765,12 @@ impl Manifest {
         }
         if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
             return Err(format!("the newest snapshot {newest} does not exist"));
+        }
+        // Only a branch begins without that tree, and one that nothing was
+        // stored of yet has none at all.
+        let begins = self.lineage.is_some() || self.next_block == 0;
+        if self.roots.snaps.live_nodes == 0 && !begins {
+            return Err("the tree of snapshots has no node".into());
         }
         let lists = self.roots.more.iter().find(|r| r.0 == tree::DEAD);
         if work && lists.is_none_or(|(_, r)| r.len == 0) {
@@ -691,6 +824,62 @@ impl Manifest {
         Ok(())
     }
 
+    fn check_lineage(&self) -> Result<(), String> {
+        let first_own = self.table.first_own();
+        let Some(l) = &self.lineage else {
+            return match first_own {
+                0 => Ok(()),
+                _ => Err(format!(
+                    "the first own segment is {first_own}, but nothing says whose the others are"
+                )),
+            };
+        };
+        if first_own == 0 {
+            return Err("a branch without segments of other volumes".into());
+        }
+        if l.inherited > self.blocks_in_use {
+            return Err(format!(
+                "{} inherited blocks, but {} in use",
+                l.inherited, self.blocks_in_use
+            ));
+        }
+        let Roots {
+            inodes,
+            dirs,
+            extents,
+            ..
+        } = &self.roots;
+        if [inodes, dirs, extents].iter().any(|r| r.live_nodes == 0) {
+            return Err("a branch with a tree that has no node".into());
+        }
+        let Some(parent) = l.ancestors.last() else {
+            return match (l.inherited, l.entry) {
+                (0, 0) => Ok(()),
+                _ => Err("blocks or an entry of other volumes, but no such volume".into()),
+            };
+        };
+        if l.ancestors.len() > MAX_ANCESTORS {
+            return Err(format!("a branch of {} volumes", l.ancestors.len()));
+        }
+        // One without a segment of its own before the next branch was made has
+        // the same end as the one before.
+        let ordered = l.ancestors.windows(2).all(|w| w[0].end <= w[1].end);
+        if !ordered || l.ancestors[0].end == 0 || parent.end != first_own {
+            return Err("wrong segments of other volumes".into());
+        }
+        for (i, a) in l.ancestors.iter().enumerate() {
+            let twice = l.ancestors[..i].iter().any(|b| b.volume == a.volume);
+            if twice || a.volume == [0; 16] || a.volume == self.uuid {
+                return Err(format!("a branch of volume {}", VolumeId(a.volume)));
+            }
+        }
+        // The highest bits say what kind of record it is.
+        if l.entry >> 62 != 1 || (l.entry ^ ENTRY_BIT) >> SLOT_BITS == 0 {
+            return Err(format!("{:#x} is not the key of a fork entry", l.entry));
+        }
+        Ok(())
+    }
+
     /// Check that `self` may follow `prev` in the log: the next
     /// generation, and nothing that must never decrease does.
     pub fn check_follows(&self, prev: &Manifest) -> Result<(), String> {
@@ -737,8 +926,30 @@ impl Manifest {
         if self.epoch == prev.epoch && self.session != prev.session {
             return Err("session changed without a new epoch".into());
         }
+        self.lineage_follows(prev)?;
         self.mark_follows(prev)?;
         self.loss_follows(prev)
+    }
+
+    fn lineage_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let (before, after) = match (&prev.lineage, &self.lineage) {
+            (None, None) => return Ok(()),
+            (Some(before), Some(after)) => (before, after),
+            _ => return Err("the volumes that a branch reads from appeared or went".into()),
+        };
+        if after.inherited > before.inherited {
+            return Err(format!(
+                "the inherited blocks rose from {} to {}",
+                before.inherited, after.inherited
+            ));
+        }
+        let same = after.ancestors == before.ancestors && after.entry == before.entry;
+        // It needs them no more once the newest generation has none of theirs.
+        let over = before.inherited == 0 && after.ancestors.is_empty() && after.entry == 0;
+        match same || over {
+            true => Ok(()),
+            false => Err("the volumes that a branch reads from changed".into()),
+        }
     }
 
     /// Nothing here depends on [`LogMark::time`]: a manifest that breaks a rule
@@ -914,6 +1125,19 @@ impl Manifest {
             section(&mut body, TAG_LOSS, s)?;
         }
 
+        if let Some(l) = &self.lineage {
+            let mut s = W::default();
+            s.bytes(&LINEAGE_VERSION.to_le_bytes());
+            s.u64(l.inherited);
+            s.u64(l.entry);
+            s.u32(l.ancestors.len() as u32);
+            for a in &l.ancestors {
+                s.bytes(&a.volume);
+                s.u64(a.end);
+            }
+            section(&mut body, TAG_LINEAGE, s)?;
+        }
+
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
         out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
@@ -1075,6 +1299,26 @@ impl Manifest {
                         node: s.str()?,
                     });
                 }
+                TAG_LINEAGE => {
+                    if s.u16()? != LINEAGE_VERSION {
+                        return Err(bad("the manifest is of a branch in a later format"));
+                    }
+                    let (inherited, entry) = (s.u64()?, s.u64()?);
+                    let n = s.count(24)?;
+                    if n > MAX_ANCESTORS {
+                        return Err(bad(&format!("a branch of {n} volumes")));
+                    }
+                    let mut ancestors = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let (volume, end) = (s.id()?, s.u64()?);
+                        ancestors.push(Ancestor { volume, end });
+                    }
+                    m.lineage = Some(Lineage {
+                        inherited,
+                        ancestors,
+                        entry,
+                    });
+                }
                 TAG_HOUSEKEEPING => {
                     m.copy_from = s.u64()?;
                     let n = s.count(44)?;
@@ -1122,6 +1366,10 @@ impl Manifest {
                  directories have whole names; create the volume again"));
         }
         m.validate().map_err(|e| bad(&e))?;
+        // Segments are being copied into it. This build cannot go on with that.
+        if !m.ancestors().is_empty() && m.table.lowest() < m.table.first_own() {
+            m.writable = false;
+        }
         Ok(m)
     }
 }
@@ -1521,7 +1769,7 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
-    use crate::segtable::{Change, Object, ObjectName};
+    use crate::segtable::{Change, Entry, Live, Object, ObjectName};
     use crate::MemObjectStore;
 
     thread_local! {
@@ -1555,6 +1803,7 @@ mod tests {
         let before = store.object_keys();
         let mut next = first.next();
         next.next_block = 1000;
+        next.roots.snaps.live_nodes = 1;
         next.deferred_free[0] = (0..400).map(|i| 2 * i..2 * i + 1).collect();
         MAX_SECTION.set(500);
         let r = log.commit(&first, &next);
@@ -2250,6 +2499,7 @@ mod tests {
     fn every_corruption_is_rejected() {
         every_corruption_of(&full().encode());
         every_corruption_of(&marked().encode());
+        every_corruption_of(&branch().encode());
     }
 
     fn every_corruption_of(raw: &[u8]) {
@@ -2644,11 +2894,268 @@ mod tests {
         let (no, len) = (0, 100);
         table.record(Change::Pack { no, name, len }).unwrap();
         m.next().check_follows(&m).unwrap();
-        for first_own in [0, 1] {
-            let mut n = m.next();
-            n.table = Arc::new(TableRoot::new(512, first_own));
-            assert!(n.check_follows(&m).is_err(), "{first_own}");
+        let mut n = m.next();
+        n.table = Arc::new(TableRoot::new(512, 0));
+        let e = n.check_follows(&m).unwrap_err();
+        assert!(e.contains("next_pack decreased"), "{e}");
+
+        let m = branch();
+        let mut n = m.next();
+        n.table = Arc::new(TableRoot::new(512, 5));
+        let e = n.check_follows(&m).unwrap_err();
+        assert!(e.contains("first own segment changed"), "{e}");
+    }
+
+    /// A branch of volume 2, which is one of volume 1. It has 300 blocks of
+    /// them, and 20 in a segment of its own.
+    fn branch() -> Manifest {
+        let mut m = Manifest {
+            generation: 4,
+            next_snap: 1,
+            snaps: SnapHead::default(),
+            deferred_free: [vec![], vec![700..702]],
+            copy_from: 0,
+            old_epochs: vec![],
+            successor: None,
+            next_block: 8 * 512,
+            blocks_in_use: 320,
+            table: Arc::new(TableRoot::new(512, 6)),
+            ..full()
+        };
+        m.lineage = Some(Lineage {
+            inherited: 300,
+            ancestors: [(1, 2), (2, 6)]
+                .map(|(n, end)| Ancestor {
+                    volume: [n; 16],
+                    end,
+                })
+                .to_vec(),
+            entry: entry_key(5, 3),
+        });
+        add_segment(&mut m, 7, 20);
+        m
+    }
+
+    fn add_segment(m: &mut Manifest, segno: u64, held: u16) {
+        let entry = Entry {
+            held,
+            live: Live::first(held),
+            at: at_epoch(3),
+            dead: None,
+        };
+        let table = Arc::make_mut(&mut m.table);
+        table.record(Change::Add { segno, entry }).unwrap();
+    }
+
+    /// `m` with a copy of all that it used of other volumes, in segment 3.
+    fn detached(m: &Manifest) -> Manifest {
+        let mut m = m.clone();
+        add_segment(&mut m, 3, 300);
+        m.lineage = Some(Lineage {
+            inherited: 0,
+            ancestors: vec![],
+            entry: 0,
+        });
+        m
+    }
+
+    #[test]
+    fn a_lineage_is_stored_and_read_back() {
+        let plain = Manifest {
+            lineage: None,
+            ..branch()
+        };
+        let plain = plain.encode().len();
+        let mut many = branch();
+        let l = many.lineage.as_mut().unwrap();
+        let volume = |n| [n as u8 + 1; 16];
+        l.ancestors = (0..MAX_ANCESTORS)
+            .map(|n| Ancestor {
+                volume: volume(n + 20),
+                end: 1 + n as u64 / 3,
+            })
+            .collect();
+        let mut one = branch();
+        one.lineage.as_mut().unwrap().ancestors.remove(0);
+        for (m, ancestors) in [(&one, 1), (&branch(), 2), (&many, 16)] {
+            assert_eq!(m.ancestors().len(), ancestors);
+            let raw = m.encode();
+            assert_eq!(raw.len(), plain + 6 + 46 + 24 * (ancestors - 1));
+            let got = Manifest::decode(&raw).unwrap();
+            assert_eq!(&got, m);
+            assert_eq!((got.inherited(), got.writable), (300, true));
         }
+        let m = detached(&branch());
+        let got = Manifest::decode(&m.encode()).unwrap();
+        assert_eq!(got, m);
+        assert!(got.writable && got.ancestors().is_empty());
+
+        // The first one of a branch, with one user.
+        let first = Manifest {
+            generation: 1,
+            epoch: 1,
+            deferred_free: Default::default(),
+            next_block: 6 * 512,
+            table: Arc::new(TableRoot::new(512, 6)),
+            blocks_in_use: 300,
+            quota_usage: vec![(1000, 290)],
+            roots: Roots {
+                snaps: TreeRoot::default(),
+                ..full().roots
+            },
+            ..one
+        };
+        let raw = first.encode();
+        assert!(raw.len() < 600, "{} bytes", raw.len());
+        assert_eq!(Manifest::decode(&raw).unwrap(), first);
+    }
+
+    #[test]
+    fn validate_rejects_a_wrong_lineage() {
+        fn of(m: &mut Manifest) -> &mut Lineage {
+            m.lineage.as_mut().unwrap()
+        }
+        let good = branch();
+        good.validate().unwrap();
+        detached(&good).validate().unwrap();
+        let wrong = |what: &str, spoil: fn(&mut Manifest)| {
+            let mut m = good.clone();
+            spoil(&mut m);
+            m.validate().expect_err(what);
+        };
+        wrong("none", |m| m.lineage = None);
+        let mut m = full();
+        m.lineage = good.lineage.clone();
+        m.validate().expect_err("no segments of others");
+        wrong("17 ancestors", |m| {
+            let other = |n: u8| Ancestor {
+                volume: [n + 20; 16],
+                end: 6,
+            };
+            of(m).ancestors = (0..17).map(other).collect()
+        });
+        wrong("not in order", |m| of(m).ancestors[0].end = 7);
+        wrong("an end of 0", |m| of(m).ancestors[0].end = 0);
+        wrong("a gap before the own ones", |m| of(m).ancestors[1].end = 5);
+        wrong("beyond the own ones", |m| of(m).ancestors[1].end = 7);
+        wrong("no uuid", |m| of(m).ancestors[0].volume = [0; 16]);
+        wrong("twice", |m| of(m).ancestors[0].volume = [2; 16]);
+        wrong("of itself", |m| of(m).ancestors[1].volume = m.uuid);
+        wrong("no entry", |m| of(m).entry = 0);
+        wrong("no bit 62", |m| of(m).entry ^= 1 << 62);
+        wrong("bit 63", |m| of(m).entry |= 1 << 63);
+        wrong("snapshot 0", |m| of(m).entry = entry_key(0, 7));
+        wrong("blocks of nobody", |m| of(m).ancestors.clear());
+        wrong("an entry of nobody", |m| {
+            *m = detached(m);
+            of(m).entry = entry_key(5, 3);
+        });
+        wrong("inherited, but of nobody", |m| {
+            *m = detached(m);
+            of(m).inherited = 1;
+        });
+        wrong("more inherited than in use", |m| of(m).inherited = 321);
+        wrong("one inherited too many", |m| of(m).inherited += 1);
+        wrong("one in use too many", |m| m.blocks_in_use += 1);
+        wrong("no inodes", |m| m.roots.inodes = TreeRoot::default());
+        wrong("no names", |m| m.roots.dirs = TreeRoot::default());
+        wrong("no extents", |m| m.roots.extents = TreeRoot::default());
+        let mut m = good.clone();
+        m.roots.snaps = TreeRoot::default();
+        m.validate().expect("no tree of snapshots yet");
+        // Two branches, and nothing written between them.
+        of(&mut m).ancestors[0].end = 6;
+        m.validate().expect("an empty range");
+        // No other volume is without that tree, but for one without anything.
+        let mut m = full();
+        m.validate().unwrap();
+        m.snaps = SnapHead::default();
+        m.validate().unwrap();
+        m.roots.snaps = TreeRoot::default();
+        let e = m.validate().unwrap_err();
+        assert_eq!(e, "the tree of snapshots has no node");
+        let none = Manifest::genesis(VolumeId([1; 16]), "n", 10);
+        none.validate().expect("the template");
+    }
+
+    #[test]
+    fn a_lineage_changes_only_by_falling() {
+        fn of(m: &mut Manifest) -> &mut Lineage {
+            m.lineage.as_mut().unwrap()
+        }
+        let prev = branch();
+        let next = |change: fn(&mut Manifest)| {
+            let mut n = prev.next();
+            change(&mut n);
+            n.check_follows(&prev)
+        };
+        next(|_| {}).unwrap();
+        next(|m| of(m).inherited -= 300).unwrap();
+        next(|m| of(m).inherited += 1).unwrap_err();
+        next(|m| m.lineage = None).unwrap_err();
+        next(|m| of(m).entry += 1).unwrap_err();
+        next(|m| of(m).ancestors[0].end = 1).unwrap_err();
+        next(|m| of(m).ancestors[0].volume = [3; 16]).unwrap_err();
+        next(|m| *m = detached(m)).expect_err("the last generation used them");
+        let m = full();
+        let mut n = m.next();
+        n.lineage = prev.lineage.clone();
+        n.check_follows(&m).expect_err("no volume becomes a branch");
+
+        // With nothing left of them they go, both at once.
+        let mut prev = branch();
+        of(&mut prev).inherited = 0;
+        detached(&prev).next().check_follows(&prev).unwrap();
+        let mut n = detached(&prev).next();
+        of(&mut n).entry = of(&mut prev).entry;
+        n.check_follows(&prev).unwrap_err();
+        let gone = detached(&prev).next();
+        prev.next().next().check_follows(&gone).unwrap_err();
+        gone.next().check_follows(&gone).unwrap();
+        for m in [gone.takeover("node-b"), gone.next()] {
+            assert_eq!(m.lineage, gone.lineage);
+        }
+    }
+
+    /// It would read zeros where the blocks of the parent are.
+    #[test]
+    fn a_build_without_the_section_refuses_it() {
+        let raw = branch().encode();
+        let p = &raw[raw.len() - (46 + 24)..];
+        let rest = map_sections(&raw, |tag, p| (tag != TAG_LINEAGE).then(|| p.to_vec()));
+        let with = |tag, p: &[u8]| {
+            let raw = with_extra_section(&rest, tag, p);
+            Manifest::decode(&raw).map_err(|e| e.to_string())
+        };
+        assert_eq!(with(TAG_LINEAGE, p).unwrap(), branch());
+        // For a build that has never heard of it, its number is like this one.
+        let e = with(TAG_LINEAGE + 0x100, p).unwrap_err();
+        assert!(e.contains("manifest needs unknown section 0x8116"), "{e}");
+        let e = with(TAG_LINEAGE, &[b"\x02\0", &p[2..]].concat()).unwrap_err();
+        assert!(e.contains("a branch in a later format"), "{e}");
+        let e = with(TAG_LINEAGE, &[p, b"\0"].concat()).unwrap_err();
+        assert!(e.contains("trailing bytes"), "{e}");
+        with(TAG_LINEAGE, &p[..p.len() - 1]).unwrap_err();
+        let mut many = [p, &[7; 15 * 24]].concat();
+        many[18..22].copy_from_slice(&17u32.to_le_bytes());
+        let e = with(TAG_LINEAGE, &many).unwrap_err();
+        assert!(e.contains("a branch of 17 volumes"), "{e}");
+        // Without the section nobody knows whose the blocks are.
+        let e = with(0x100, p).unwrap_err();
+        assert!(e.contains("nothing says whose"), "{e}");
+    }
+
+    /// This build cannot go on with the copies, and can read the volume.
+    #[test]
+    fn a_detach_under_way_is_not_writable() {
+        let mut m = branch();
+        add_segment(&mut m, 3, 30);
+        // The sum is not checked once a segment was copied.
+        m.validate().unwrap();
+        let got = Manifest::decode(&m.encode()).unwrap();
+        assert!(!got.writable);
+        m.writable = false;
+        assert_eq!(got, m);
     }
 
     /// Whoever reads a manifest under a key gets that one of that volume, or an

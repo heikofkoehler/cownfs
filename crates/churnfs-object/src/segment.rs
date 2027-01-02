@@ -94,6 +94,11 @@
 //! Zeros are only what was never written: a segment that the table does not
 //! have and this device did not store, and the offsets that an object does not
 //! hold.
+//!
+//! A branch has the segments below its first own one from other volumes
+//! ([`crate::manifest::Lineage`]). The tables of those say where they are (module
+//! `lineage`). One that nobody has is an error, and so is a block that is not
+//! live there any more: never zeros.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -102,7 +107,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
+use churnfs_core::block::{BlockDevice, Committed, FaultInjector, RecordedOp};
 use churnfs_core::checksum::checksum32;
 use churnfs_core::health::{missing, missing_object, MissingObject};
 use churnfs_core::{Block, BLOCK_SIZE};
@@ -110,9 +115,10 @@ use churnfs_core::{Block, BLOCK_SIZE};
 use crate::blocks::Blocks;
 use crate::bucket::{object_name, Bucket, CreateError};
 use crate::gc::SEGMENTS_PER_PACK;
-use crate::keys::VolumeKeys;
-use crate::manifest::Manifest;
-use crate::segcache::{process_cache, CacheKey, Cached, SegmentCache, ENTRY_COST};
+use crate::keys::{VolumeId, VolumeKeys};
+use crate::lineage::{origin, Need, Origin};
+use crate::manifest::{Ancestor, Manifest};
+use crate::segcache::{process_cache, Cached, SegmentCache, ENTRY_COST};
 use crate::segtable::{
     self, Live, Location, ObjectName, Page, PageRef, PageSource, TableRoot, MAX_SEG_BLOCKS,
 };
@@ -144,6 +150,8 @@ pub struct TableView {
     pub table: Arc<TableRoot>,
     /// The table knows all segments below this number.
     pub end: u64,
+    /// How many blocks of other volumes are in use.
+    pub inherited: u64,
 }
 
 impl TableView {
@@ -152,6 +160,7 @@ impl TableView {
             generation: m.generation,
             table: Arc::clone(&m.table),
             end: m.next_block.div_ceil(m.segment_blocks as u64),
+            inherited: m.inherited(),
         }
     }
 }
@@ -162,7 +171,7 @@ impl TableView {
 /// one that it gives up is not found here either, so this needs no budget. A
 /// page never changes, so nothing here gets old.
 #[derive(Default)]
-struct RecentPages(RwLock<HashMap<ObjectName, Recent>>);
+pub(crate) struct RecentPages(RwLock<HashMap<ObjectName, Recent>>);
 
 struct Recent {
     page: Weak<Page>,
@@ -177,6 +186,10 @@ const RECENT_PAGES: usize = 256;
 const RECENT_USES: u32 = 16;
 
 impl RecentPages {
+    fn clear(&self) {
+        self.0.write().unwrap().clear();
+    }
+
     fn get(&self, name: &ObjectName) -> Option<Arc<Page>> {
         let pages = self.0.read().unwrap();
         let found = pages.get(name)?;
@@ -599,9 +612,11 @@ fn private_cache(segments: usize, segment_blocks: u64) -> Arc<SegmentCache> {
 /// A [`BlockDevice`] over write-once segment objects in a [`Bucket`].
 pub struct SegmentDevice {
     bucket: Arc<dyn Bucket>,
-    keys: VolumeKeys,
-    /// The volume's uuid, for the cache.
-    volume: [u8; 16],
+    /// The volume itself. Only its keys are written or deleted.
+    own: Origin,
+    /// Those that it reads from, oldest first, each with the segment where the
+    /// next one begins.
+    ancestors: Box<[(Ancestor, Arc<Origin>)]>,
     segment_blocks: u64,
     /// Epoch new segments are written under.
     epoch: u64,
@@ -610,7 +625,6 @@ pub struct SegmentDevice {
     view: RwLock<Arc<TableView>>,
     writes: Mutex<WriteState>,
     cache: RwLock<Arc<SegmentCache>>,
-    recent: RecentPages,
     /// Uploads for a commit that failed, for the metrics.
     failed_syncs: AtomicU64,
     faults: Mutex<Option<FaultInjector>>,
@@ -644,9 +658,9 @@ impl SegmentDevice {
         }
         let cache = process_cache().unwrap_or_else(|| private_cache(DEFAULT_CACHE_SEGMENTS, sb));
         Ok(Self {
+            own: Origin::own(Arc::clone(&bucket), keys, volume),
             bucket,
-            keys,
-            volume,
+            ancestors: Box::default(),
             segment_blocks: sb,
             epoch,
             block_limit,
@@ -656,7 +670,6 @@ impl SegmentDevice {
                 ..Default::default()
             }),
             cache: RwLock::new(cache),
-            recent: RecentPages::default(),
             failed_syncs: AtomicU64::new(0),
             faults: Mutex::new(None),
             recorder: Mutex::new(None),
@@ -672,15 +685,9 @@ impl SegmentDevice {
         m: &Manifest,
         block_limit: u64,
     ) -> io::Result<Self> {
-        Self::new(
-            bucket,
-            keys,
-            m.uuid,
-            m.epoch,
-            TableView::of(m),
-            m.next_block,
-            block_limit,
-        )
+        let (view, first) = (TableView::of(m), m.next_block);
+        let dev = Self::new(bucket, keys, m.uuid, m.epoch, view, first, block_limit)?;
+        Ok(dev.branch_as(m))
     }
 
     /// A device to read generation `m`, which writes nothing.
@@ -688,7 +695,18 @@ impl SegmentDevice {
         let view = TableView::of(m);
         let first = view.end * m.segment_blocks as u64;
         let limit = crate::volume::VOLUME_BLOCK_LIMIT;
-        Self::new(bucket, keys, m.uuid, m.epoch, view, first, limit)
+        let dev = Self::new(bucket, keys, m.uuid, m.epoch, view, first, limit)?;
+        Ok(dev.branch_as(m))
+    }
+
+    /// Read from the volumes that `m` is a branch of. Asks for nothing yet.
+    fn branch_as(mut self, m: &Manifest) -> Self {
+        let of = |a: &Ancestor| {
+            let keys = self.own.keys.of_volume(VolumeId(a.volume));
+            (*a, origin(&self.bucket, keys))
+        };
+        self.ancestors = m.ancestors().iter().map(of).collect();
+        self
     }
 
     /// Give this device an empty cache of its own for `cap` whole segments
@@ -700,20 +718,12 @@ impl SegmentDevice {
     /// Use `cache` from now on.
     pub fn set_cache(&self, cache: Arc<SegmentCache>) {
         *self.cache.write().unwrap() = cache;
-        self.recent.0.write().unwrap().clear();
+        self.own.recent.clear();
+        self.ancestors.iter().for_each(|(_, o)| o.recent.clear());
     }
 
     fn cache(&self) -> Arc<SegmentCache> {
         Arc::clone(&self.cache.read().unwrap())
-    }
-
-    /// The key of what is at `offset` of an object: 0 but for packs.
-    fn cache_key(&self, object: &str, offset: u64) -> CacheKey {
-        CacheKey {
-            volume: self.volume,
-            object: object.into(),
-            offset,
-        }
     }
 
     /// Read through the table of a newer generation from now on. What is
@@ -795,18 +805,77 @@ impl SegmentDevice {
         self.failed_syncs.load(Relaxed)
     }
 
-    /// Where segment `segno` is in the generation of `v`. Those after the
-    /// ones it knows can only be uploads of this device for the next commit.
+    /// Which volume has the segment of `blocks`, which are all in one, in the
+    /// generation of `v`, and where. Those after the ones it knows can only be
+    /// uploads of this device for the next commit. None: it was never written.
+    /// An error if another volume has it, but not all of `blocks` any more.
+    /// `ask`: what is not in memory is fetched, else it is the error
+    /// [`NotResident`].
     fn location(
         &self,
-        pages: &dyn PageSource,
         v: &TableView,
-        segno: u64,
-    ) -> io::Result<Option<Location>> {
+        blocks: &Range<u64>,
+        ask: bool,
+    ) -> io::Result<Option<(&Origin, Location)>> {
+        let segno = blocks.start / self.segment_blocks;
+        let of = |origin| Pages {
+            dev: self,
+            origin,
+            ask,
+        };
         if segno >= v.end {
-            return Ok(self.new_place(segno));
+            return Ok(self.new_place(segno).map(|at| (&self.own, at)));
         }
-        Ok(v.table.locate(pages, segno)?)
+        let first_own = v.table.first_own();
+        // A copy of an inherited segment wins.
+        if segno >= first_own || v.table.lowest() < first_own {
+            let found = v.table.locate(&of(&self.own), segno)?;
+            if found.is_some() || segno >= first_own {
+                return Ok(found.map(|at| (&self.own, at)));
+            }
+        }
+        let i = self.ancestors.partition_point(|(a, _)| a.end <= segno);
+        if let Some((a, origin)) = self.ancestors.get(i) {
+            let before = &self.ancestors[..i];
+            let segment_blocks = self.segment_blocks;
+            let need = Need {
+                end: a.end,
+                before,
+                segment_blocks,
+            };
+            let view = match ask {
+                true => origin.view_for(&need)?,
+                false => origin.known(&need).ok_or_else(not_resident)?,
+            };
+            if let Some((at, live)) = view.table.locate_live(&of(origin), segno)? {
+                // A snapshot that is kept has its blocks live there. Without
+                // it the compaction leaves them out, and they read as zeros.
+                let free = |b: &u64| !live.has((b % segment_blocks) as u16);
+                let Some(block) = blocks.clone().find(free) else {
+                    return Ok(Some((origin, at)));
+                };
+                let object = self.object_name(&origin.keys.location(segno, &at));
+                return Err(self.inherited_lost(
+                    v,
+                    format!(
+                        "block {block} is not in use any more in volume {}, generation {}, \
+                         which has its segment in {object}",
+                        origin.keys.id(),
+                        view.generation
+                    ),
+                ));
+            }
+        }
+        let first = segno * self.segment_blocks;
+        let what = format!("no volume has segment {segno}, block {first} and those after it");
+        Err(self.inherited_lost(v, what))
+    }
+
+    /// Something in use is lost. Zeros would hide that.
+    fn inherited_lost(&self, v: &TableView, what: String) -> io::Error {
+        let (id, generation) = (self.own.keys.id(), v.generation);
+        let what = format!("volume {id}, generation {generation}: {what}");
+        io::Error::new(io::ErrorKind::InvalidData, what)
     }
 
     /// Where this device stored a segment that the table does not know. None:
@@ -833,21 +902,10 @@ impl SegmentDevice {
     /// The error for an object that the store does not have.
     fn lost(&self, key: &str, block: Option<u64>) -> io::Error {
         missing(MissingObject {
-            volume: self.keys.id().to_string().into(),
+            volume: self.own.keys.id().to_string().into(),
             object: self.object_name(key).into(),
             block,
         })
-    }
-
-    /// The object at `at`, which holds segment `segno`, and its cache key.
-    fn segment_key(&self, segno: u64, at: &Location) -> (String, CacheKey) {
-        let object = self.keys.location(segno, at);
-        let offset = match at {
-            Location::Pack { offset, .. } => *offset,
-            _ => 0,
-        };
-        let key = self.cache_key(&object, offset);
-        (object, key)
     }
 
     /// Create `key`, or find that an earlier request of this device did.
@@ -891,14 +949,14 @@ impl SegmentDevice {
             // They leave the buffer together.
             if w.sealed.contains_key(&p.parts[0].segno) {
                 all.push(Upload {
-                    key: self.keys.pack(&p.name),
+                    key: self.own.keys.pack(&p.name),
                     parts: p.parts.iter().map(|s| part(s.segno, s.offset)).collect(),
                 });
             }
         }
         for &segno in w.sealed.keys().filter(|s| !packed.contains(s)) {
             all.push(Upload {
-                key: self.keys.segment(self.epoch, segno),
+                key: self.own.keys.segment(self.epoch, segno),
                 parts: vec![part(segno, 0)],
             });
         }
@@ -933,7 +991,7 @@ impl SegmentDevice {
         // The cache first: no reader may miss it in both.
         let cache = self.cache();
         for p in &u.parts {
-            let key = self.cache_key(&u.key, p.offset);
+            let key = self.own.cache_key(&u.key, p.offset);
             cache.insert(key, Cached::Bytes(Arc::clone(&p.data)));
         }
         // In one step with that: a reader finds it in the buffer, or finds
@@ -952,7 +1010,7 @@ impl SegmentDevice {
     /// exist.
     pub(crate) fn upload_pages(&self, pages: &[NewPage]) -> io::Result<()> {
         for chunk in pages.chunks(UPLOAD_CONCURRENCY) {
-            at_once(chunk, |p| self.create(&self.keys.page(&p.name), &p.raw))
+            at_once(chunk, |p| self.create(&self.own.keys.page(&p.name), &p.raw))
                 .into_iter()
                 .collect::<io::Result<()>>()?;
         }
@@ -962,23 +1020,24 @@ impl SegmentDevice {
     /// Keep pages that were just stored, so that nobody has to get them.
     pub(crate) fn cache_pages(&self, pages: &[NewPage]) {
         for p in pages {
-            let key = self.cache_key(&self.keys.page(&p.name), 0);
+            let key = self.own.cache_key(&self.own.keys.page(&p.name), 0);
             self.cache().insert(key, Cached::Page(Arc::clone(&p.page)));
         }
     }
 
-    /// The content of segment `segno`, for a reader of block `block`. None: it
+    /// The content of the segment of `blocks`, for a reader of those. None: it
     /// was never written.
-    fn fetch(&self, segno: u64, block: u64) -> io::Result<Option<Arc<Blocks>>> {
+    fn fetch(&self, blocks: &Range<u64>) -> io::Result<Option<Arc<Blocks>>> {
+        let (segno, block) = (blocks.start / self.segment_blocks, blocks.start);
         let found = self.with_view(|v| {
-            let Some(at) = self.location(self, v, segno)? else {
+            let Some((origin, at)) = self.location(v, blocks, true)? else {
                 return Ok(None);
             };
             let epoch = match at {
                 Location::Own { epoch } => Some(epoch as u64),
                 Location::Pack { name, .. } => Some(name.epoch as u64),
             };
-            let (object, key) = self.segment_key(segno, &at);
+            let (object, key) = origin.segment_key(segno, &at);
             let found = self.cache().get_or_load(&key, || {
                 let raw = match at {
                     Location::Pack { offset, len, .. } => {
@@ -1000,8 +1059,10 @@ impl SegmentDevice {
             }
         });
         found.map_err(|e| match missing_object(&e) {
-            // A page on the way to the segment.
+            // A page on the way to the segment, or the manifest of a volume
+            // that this is a branch of.
             Some(m) if m.block.is_none() => missing(MissingObject {
+                volume: self.own.keys.id().to_string().into(),
                 block: Some(block),
                 ..m.clone()
             }),
@@ -1031,24 +1092,20 @@ impl SegmentDevice {
         }
     }
 
-    fn page_key(&self, r: &PageRef) -> (String, CacheKey) {
-        let object = self.keys.page(&r.name);
-        let key = self.cache_key(&object, 0);
-        (object, key)
-    }
-
-    /// The content of segment `segno` if nothing has to be asked for it.
-    fn cached(&self, segno: u64) -> io::Result<Option<Arc<Blocks>>> {
-        let at = match self.location(&Resident(self), &self.view(), segno) {
+    /// The content of the segment of `blocks` if nothing has to be asked for it.
+    fn cached(&self, blocks: &Range<u64>) -> io::Result<Option<Arc<Blocks>>> {
+        let segno = blocks.start / self.segment_blocks;
+        let v = self.view();
+        let at = match self.location(&v, blocks, false) {
             Err(e) if e.get_ref().is_some_and(|e| e.is::<NotResident>()) => None,
             at => at?,
         };
         // A segment without a place may have one in a newer table: `with_view`
         // decides that.
-        let Some(at) = at else {
+        let Some((origin, at)) = at else {
             return Ok(None);
         };
-        match self.cache().get(&self.segment_key(segno, &at).1) {
+        match self.cache().get(&origin.segment_key(segno, &at).1) {
             Some(Cached::Bytes(data)) => Ok(Some(data)),
             None => Ok(None),
             Some(Cached::Page(_)) => unreachable!("a segment has another key than a page"),
@@ -1081,6 +1138,12 @@ impl SegmentDevice {
             (n, rest) = (n + blocks, later);
         }
         Ok(())
+    }
+
+    /// The blocks of a part that [`Self::by_segment`] gives.
+    fn blocks_at(&self, segno: u64, off: usize, part: &[u8]) -> Range<u64> {
+        let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
+        first..first + (part.len() / BLOCK_SIZE) as u64
     }
 
     /// Read from byte `off` of segment `segno` on if it is not uploaded yet.
@@ -1121,12 +1184,22 @@ fn view_hook() {}
 #[cfg(test)]
 use tests::view_hook;
 
-/// The table pages that are in memory.
-struct Resident<'a>(&'a SegmentDevice);
+/// The pages of the table of `origin`, for `dev`. Without `ask` only those that
+/// are in memory.
+struct Pages<'a> {
+    dev: &'a SegmentDevice,
+    origin: &'a Origin,
+    ask: bool,
+}
 
-/// The error for one that is not.
+/// The error for a page that is not in memory, and for the table of another
+/// volume that was not read yet.
 #[derive(Debug)]
 struct NotResident;
+
+fn not_resident() -> io::Error {
+    io::Error::other(NotResident)
+}
 
 impl fmt::Display for NotResident {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1136,19 +1209,29 @@ impl fmt::Display for NotResident {
 
 impl std::error::Error for NotResident {}
 
-impl PageSource for Resident<'_> {
+impl PageSource for Pages<'_> {
     fn page(&self, r: &PageRef) -> Result<Arc<Page>, segtable::TableError> {
-        let dev = self.0;
-        if let Some(page) = dev.recent.get(&r.name) {
+        let (dev, origin) = (self.dev, self.origin);
+        if let Some(page) = origin.recent.get(&r.name) {
             return Ok(page);
         }
-        match dev.cache().get(&dev.page_key(r).1) {
+        let (object, key) = origin.page_key(r);
+        let found = match self.ask {
+            true => dev.cache().get_or_load(&key, || {
+                let raw = dev.bucket.get(&object)?;
+                let page = raw.map(|raw| Page::decode(&raw, r)).transpose()?;
+                Ok(page.map(|p| Cached::Page(Arc::new(p))))
+            })?,
+            false => dev.cache().get(&key),
+        };
+        match found {
             Some(Cached::Page(page)) => {
-                dev.recent.insert(r.name, &page);
+                origin.recent.insert(r.name, &page);
                 Ok(page)
             }
             Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
-            None => Err(io::Error::other(NotResident).into()),
+            None if self.ask => Err(dev.lost(&object, None).into()),
+            None => Err(not_resident().into()),
         }
     }
 }
@@ -1174,32 +1257,23 @@ pub(crate) fn at_once<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync)
     })
 }
 
+/// Those of the own table.
 impl PageSource for SegmentDevice {
     fn page(&self, r: &PageRef) -> Result<Arc<Page>, segtable::TableError> {
-        if let Some(page) = self.recent.get(&r.name) {
-            return Ok(page);
+        let (origin, ask) = (&self.own, true);
+        Pages {
+            dev: self,
+            origin,
+            ask,
         }
-        let (object, key) = self.page_key(r);
-        let found = self.cache().get_or_load(&key, || {
-            let raw = self.bucket.get(&object)?;
-            let page = raw.map(|raw| Page::decode(&raw, r)).transpose()?;
-            Ok(page.map(|p| Cached::Page(Arc::new(p))))
-        })?;
-        match found {
-            Some(Cached::Page(page)) => {
-                self.recent.insert(r.name, &page);
-                Ok(page)
-            }
-            Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
-            None => Err(self.lost(&object, None).into()),
-        }
+        .page(r)
     }
 
     /// Those that are not in the cache come side by side.
     fn pages(&self, refs: &[PageRef]) -> Result<Vec<Arc<Page>>, segtable::TableError> {
         let cache = self.cache();
         let mut found: Vec<Option<Arc<Page>>> = (refs.iter())
-            .map(|r| match cache.get(&self.page_key(r).1) {
+            .map(|r| match cache.get(&self.own.page_key(r).1) {
                 Some(Cached::Page(page)) => Some(page),
                 _ => None,
             })
@@ -1229,8 +1303,7 @@ impl BlockDevice for SegmentDevice {
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         self.by_segment(start, buf, |segno, off, part| {
             if !self.read_buffered(segno, off, part) {
-                let block = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
-                match self.fetch(segno, block)? {
+                match self.fetch(&self.blocks_at(segno, off, part))? {
                     Some(data) => data.copy_to(off / BLOCK_SIZE, part),
                     None => part.fill(0),
                 }
@@ -1252,12 +1325,10 @@ impl BlockDevice for SegmentDevice {
             if self.read_buffered(segno, off, part) {
                 return Ok(());
             }
-            match self.cached(segno)? {
+            let blocks = self.blocks_at(segno, off, part);
+            match self.cached(&blocks)? {
                 Some(data) => data.copy_to(off / BLOCK_SIZE, part),
-                None => {
-                    let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
-                    missing.push(first..first + (part.len() / BLOCK_SIZE) as u64);
-                }
+                None => missing.push(blocks),
             }
             Ok(())
         })
@@ -1316,16 +1387,24 @@ impl BlockDevice for SegmentDevice {
         Ok(())
     }
 
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
         let found = self.with_view(|v| {
             let mut live = Vec::new();
             let mut each = |segno, e: &segtable::Entry| live.push((segno, *e.live.words()));
             v.table.live_maps(self, &mut each)?;
-            Ok(Some((v.generation, live)))
+            let committed = Committed {
+                generation: v.generation,
+                own_from: v.table.first_own() * self.segment_blocks,
+                inherited: v.inherited,
+            };
+            Ok(Some((committed, live)))
         })?;
-        Ok(found.map(|(generation, live)| {
+        Ok(found.map(|(committed, live)| {
             live.iter().for_each(|(segno, live)| visit(*segno, live));
-            generation
+            committed
         }))
     }
 
@@ -1411,6 +1490,7 @@ mod tests {
             generation,
             table: Arc::new(table(SB, &segments.collect::<Vec<_>>())),
             end: places.len() as u64,
+            inherited: 0,
         }
     }
 
@@ -1650,6 +1730,7 @@ mod tests {
             generation: v.generation + 1,
             table: Arc::new(table),
             end,
+            inherited: 0,
         }
     }
 
@@ -2027,7 +2108,7 @@ mod tests {
         }
         assert_eq!(bucket.calls(BucketOp::Get), 3);
         let moved = encode_sparse(1, 1, &blk(0x55), &[0]);
-        let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+        let to = move_to_pack(store.as_ref(), &dev.own.keys, moved);
         dev.set_table(view(2, &[at_epoch(1), to, at_epoch(1)]));
         assert_eq!((read(&dev, 0), read(&dev, 16)), (blk(0), blk(16)));
         assert_eq!(bucket.calls(BucketOp::SegmentRead), 3);
@@ -2039,7 +2120,7 @@ mod tests {
     #[test]
     fn a_segment_that_moves_during_its_download_is_found() {
         let (store, bucket, dev) = uploaded(1);
-        let old = dev.keys.segment(1, 0);
+        let old = dev.own.keys.segment(1, 0);
         bucket.set_delay(BucketOp::Get, Duration::from_millis(500));
         let got = std::thread::scope(|s| {
             let reader = s.spawn(|| read(&dev, 3));
@@ -2048,7 +2129,7 @@ mod tests {
             }
             let payload: Vec<u8> = (0..4).flat_map(blk).collect();
             let moved = encode_sparse(0, 1, &payload, &[3]);
-            let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+            let to = move_to_pack(store.as_ref(), &dev.own.keys, moved);
             dev.set_table(view(2, &[to]));
             store.delete(&old).unwrap();
             reader.join().unwrap()
@@ -2060,8 +2141,9 @@ mod tests {
     /// has read nothing.
     fn uploaded_paged(n: u64) -> (Arc<MemObjectStore>, Arc<FaultBucket>, SegmentDevice, String) {
         let (store, bucket, dev) = uploaded(n);
-        let v = paged(&dev.view(), store.as_ref(), &dev.keys);
+        let v = paged(&dev.view(), store.as_ref(), &dev.own.keys);
         let page = dev
+            .own
             .keys
             .page(&v.table.tree(segtable::Kind::Segments).root.unwrap().name);
         dev.set_table(v);
@@ -2111,9 +2193,9 @@ mod tests {
         // goes to the new place.
         let payload: Vec<u8> = (0..4).flat_map(blk).collect();
         let moved = encode_sparse(0, 1, &payload, &[3]);
-        let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+        let to = move_to_pack(store.as_ref(), &dev.own.keys, moved);
         dev.set_table(view(2, &[to, at_epoch(1), at_epoch(1)]));
-        store.delete(&dev.keys.segment(1, 0)).unwrap();
+        store.delete(&dev.own.keys.segment(1, 0)).unwrap();
         assert_eq!(missing(&dev, 3, 1).1, [3..4]);
         assert_eq!(read(&dev, 3), blk(3));
         assert_eq!(missing(&dev, 3, 1), (blk(3).to_vec(), vec![]));
@@ -2137,7 +2219,7 @@ mod tests {
     #[test]
     fn a_missing_segment_is_an_error_not_zeros() {
         let (store, bucket, dev) = uploaded(3);
-        let key = dev.keys.segment(1, 1);
+        let key = dev.own.keys.segment(1, 1);
         store.delete(&key).unwrap();
         assert_eq!(lost(&dev, 9), gone(&key, Some(9)));
         // Of a run, the first block in that segment.
@@ -2234,6 +2316,7 @@ mod tests {
             generation: 2,
             table: Arc::new(table),
             end: 3,
+            inherited: 0,
         };
         dev.set_table(known.clone());
         let reader = device(bucket.clone(), &keys, 2, known);
@@ -2281,7 +2364,7 @@ mod tests {
     #[test]
     fn readers_of_a_missing_segment_each_name_their_block() {
         let (store, bucket, dev) = uploaded(1);
-        let key = dev.keys.segment(1, 0);
+        let key = dev.own.keys.segment(1, 0);
         store.delete(&key).unwrap();
         bucket.set_delay(BucketOp::Get, Duration::from_millis(300));
         std::thread::scope(|s| {
@@ -2317,7 +2400,10 @@ mod tests {
         assert_eq!(read(&dev, 3), blk(3), "no failure is remembered");
         let mut seen = Vec::new();
         let gen = dev.committed_live(&mut |segno, live| seen.push((segno, live[0])));
-        assert_eq!((gen.unwrap(), seen), (Some(1), vec![(0, 0xff), (1, 0xff)]));
+        assert_eq!(
+            (gen.unwrap().map(|c| c.generation), seen),
+            (Some(1), vec![(0, 0xff), (1, 0xff)])
+        );
     }
 
     /// Commits and the collector overtake a reader that has the table of an
@@ -2332,7 +2418,7 @@ mod tests {
                 std::thread::yield_now();
             }
             let newer = view(2, &[at_epoch(1); 2]);
-            dev.set_table(paged(&newer, store.as_ref(), &dev.keys));
+            dev.set_table(paged(&newer, store.as_ref(), &dev.own.keys));
             store.delete(&page).unwrap();
             reader.join().unwrap()
         });
@@ -2409,10 +2495,10 @@ mod tests {
         // The cache owns the pages: it can give one up.
         let name = dev.view().table.tree(segtable::Kind::Segments).root;
         let name = name.unwrap().name;
-        assert_eq!(dev.keys.page(&name), page);
-        assert!(dev.recent.get(&name).is_some());
+        assert_eq!(dev.own.keys.page(&name), page);
+        assert!(dev.own.recent.get(&name).is_some());
         dev.set_cache_segments(0);
-        assert!(dev.recent.get(&name).is_none());
+        assert!(dev.own.recent.get(&name).is_none());
     }
 
     #[test]
@@ -2443,7 +2529,7 @@ mod tests {
             let keys = VolumeKeys::new("r", test_id("v")).unwrap();
             let open = |first: &[Location]| {
                 let mut dev = device(store.clone(), &keys, 1, view(0, first));
-                dev.volume = uuid;
+                dev.own.volume = uuid;
                 dev.set_cache(Arc::clone(&cache));
                 dev
             };
@@ -2467,7 +2553,7 @@ mod tests {
         let cache = SegmentCache::new(3 * one);
         let (_, a_gets, a) = uploaded(4);
         let (_, b_gets, mut b) = uploaded(4);
-        b.volume = [2; 16];
+        b.own.volume = [2; 16];
         a.set_cache(Arc::clone(&cache));
         b.set_cache(Arc::clone(&cache));
         for n in [0, 8, 16, 24] {

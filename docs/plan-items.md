@@ -853,7 +853,7 @@ core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types 
 
 A node is to hold 250,000 open volumes (decision 17). Each has two threads today: 4,000 idle volumes keep 7.5 cores busy, and macOS refuses the threads of 10,000.
 
-server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Merges before 4.13, since it also works with one volume. It builds on 3.37 and is built beside 3.39b and 4.10, which merge first: 3.39b finds what goes wrong here, and 4.10 brings one more reason to enter the queue. A small, fixed number of threads serves all volumes. A volume enters a queue when it has something to do: the first change after a commit, a waiting client, garbage that becomes due, a commit or a move whose outcome is unknown. It enters the queue before the change is answered, under the lock of the filesystem. Without that nobody looks at it. A volume whose store call hangs takes one of the threads, so commits need more threads than can hang at once, or calls that do not block one; say which, and test it with many hanging volumes. The number of commits that can run at once must be at least commits per second times the length of a commit: 25 for the busy volumes of the density table at 50 ms per PUT, and 250 if each commits once a second. What the commit loop promises must not change: a commit begins when a client waits (3.24), one commit at a time per volume, errors reach the clients that wait, a stop makes the last commit. This is safety-critical code.
+server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Merges before 4.13, since it also works with one volume. It builds on 3.37 and is built beside 3.39b and 4.10, which merge first: 3.39b finds what goes wrong here, and 4.10 brings one more reason to enter the queue. A small, fixed number of threads serves all volumes. A volume enters a queue when it has something to do: the first change after a commit, a waiting client, garbage that becomes due, a commit or a move whose outcome is unknown. It enters the queue before the change is answered, under the lock of the filesystem. Without that nobody looks at it. Opening a branch whose manifest has no tree of snapshots is a reason too: that makes a node to store, and `Fs::open_volume` marks the filesystem as dirty for it (V4.3). Otherwise a fork that is only read would keep that node, and never rest or close. A volume whose store call hangs takes one of the threads, so commits need more threads than can hang at once, or calls that do not block one; say which, and test it with many hanging volumes. The number of commits that can run at once must be at least commits per second times the length of a commit: 25 for the busy volumes of the density table at 50 ms per PUT, and 250 if each commits once a second. What the commit loop promises must not change: a commit begins when a client waits (3.24), one commit at a time per volume, errors reach the clients that wait, a stop makes the last commit. This is safety-critical code.
 
 Also per volume:
 
@@ -1001,6 +1001,8 @@ nfs/slot.rs, core/engine/mod.rs, object/volume.rs. After 4.15 and V2.3. A volume
 
 About 9 KB are left of a small volume at rest. The manifest can be larger: it holds up to 32,768 changes of the segment table. If it takes more than 8 KB in memory, drop it too and keep only its number and ETag; going back then costs one GET.
 
+From V4.3: the tables of the volumes that a branch reads from count too (`Origin` in object/lineage.rs). A process keeps one for each such volume, as it was when it was read, as long as a branch of it is open: 140 KB with 4,096 waiting changes and 1.1 MB with 32,768 (measured in the review of V4.3, the root alone). All branches of one volume share it, but those of many volumes, or a chain of 16, have many. Drop one when no branch of that volume is busy, or when it takes more than 8 KB. Going back costs one LIST and one GET for each of these volumes. The test below includes branches of different volumes.
+
 Tests: a lost answer to the last manifest, then rest, then a COMMIT; a quota that still holds after a rest; an open file and a lock that survive it. Done when: after 10,000 volumes have been used, each with 4,096 changes in its table, resident memory on Linux is back within 20% of what it was before.
 
 *Local log*: one more condition: the manifest has no mark. Then nothing is in the log alone, and the filesystem can be made again from the manifest without a replay. The commit that clears the mark runs after a minute, so this item's 5 minutes need no work of their own.
@@ -1061,9 +1063,9 @@ From 3.30: the root is tree 5, `tree::DEAD` in core/volume.rs. Adding it to `TRE
 
 As built: how it works and why it is right is in [architecture.md](architecture.md#deleting-a-snapshot), the rows in [storage-layout.md](storage-layout.md#dead-lists), the code in core/engine/dead_lists.rs. The key has the generation between snapshot and block. Notes for what comes next:
 
-- `Newest::fate` (engine/snapshots.rs) is the one place that decides whether a block that leaves the live volume is free or goes on a list, for data and tree nodes. `Batch::of` decides the same for the rows of a deleted snapshot. V4.3 changes these two.
+- `Newest::fate` (engine/snapshots.rs) is the one place that decides whether a block that leaves the live volume is free or goes on a list, for data and tree nodes. `Batch::of` decides the same for the rows of a deleted snapshot. Both are the same in a branch.
 - V3.6: the list of a snapshot is the prefix of its number, so it can be dropped as a whole. What lies above the boundary is released by work of kind 2, which finds the nodes of the two trees that stay by walking them; they are small. The model does a rollback this way (`go_back` in snapshot_model.rs).
-- V4.3 to V4.6: rows have plain block numbers. A fork starts with no tree 5 and knows its first own block B0, so `block < B0` says that a block is inherited. Such a block may be on a list of the fork, but when its row is worked on, or `fate` says it is free, the fork lowers its count of inherited blocks instead of freeing it. A run is cut at B0 as it is at a boundary. Searches for snapshots end below 2⁶², since V4.5 puts its entries above.
+- V4.3 to V4.6: rows have plain block numbers. A fork starts with no tree 5. An inherited block may be on a list of the fork, and is freed like any other. Only the commit (`change_live` in object/volume.rs) tells them apart, by the first own block: it lowers the count of inherited blocks. Searches for snapshots end below 2⁶², since V4.5 puts its entries above.
 - V4.6: the closing mark hides a snapshot, and a row of work removes it. Whoever keeps one because of its forks refuses before `begin_deletion`.
 - A volume with snapshots from a build before this one is refused for writing.
 - 4.19: each volume that deletes takes up to half the time of its commits. Nothing limits how many do so on a node.
@@ -1393,19 +1395,30 @@ From 3.21: a request fetches blocks without the lock (`Session::look`), so a blo
 
 ### V4.3 Branches: lineage in the manifest **F** (M)
 
+*Merged.*
+
 A branch reads its parent's segments and never writes or deletes them.
 
 object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.3, 5.4 and V4.2, and after V5.1, since the lineage names volumes by their uuid. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. That counter starts with the nodes and data blocks of the snapshot's record (5.1), is in the manifest, and falls when the last use in the branch ends, its own snapshots included. After a detach it is 0, although the numbers are still below the boundary. All blocks of an extent are in one segment (5.9), so one look at its first block says whether it is inherited, but the counter falls by the number of blocks that go. The length of the extent tree of a branch is the data blocks of the record. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
+
+As built: the format is in [storage-layout.md](storage-layout.md#the-lineage-of-a-branch), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in object/lineage.rs and `SegmentDevice::location`. `Manifest::branch_of` makes manifest 1, and `debug_create_branch` is a way to one for tests. Notes for what comes next:
+
+- V4.4: a server refuses a branch (`not_a_branch` in object/volume.rs, called by `open_volume_with`, by the search for the owner in liveness.rs, and by replica.rs). Tests and tools open one with session 0.
+- V3.6 (rollback): the count of inherited blocks never rises. What a rollback brings back was held by a snapshot, so it was never taken off.
+- V4.15: what a fork uses itself is `blocks_in_use` less `inherited`.
+- Tests: object/tests/branches.rs, and both tests with random orders also run in a branch, each night with new seeds.
 
 ### V4.4 Branches: follow the parent's compaction (M)
 
 The parent moves segments, the branch must find them.
 
-object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited segments in the table of the parent's newest manifest. On "not found" it reads that manifest again and retries once; then it is an error.
+object/{lineage,segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited segments in the table of the parent's newest manifest. On "not found" it reads that manifest again and retries once; then it is an error.
 
 Since 5.5: `TableRoot::locate` on that table gives the object, the offset and the length of a segment (`Location`), also after several moves. No other index is needed, since segment numbers never change. The parent compacts by its own table, so its live map must count what its branches use (V4.3). A branch must not compact inherited segments: its searches start at its first own number.
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
+
+From V4.3: that copy and the test are there (`Origin`, `many_branches_read_the_parent_once`). It is read again only for a later snapshot. This item adds the second look to `Origin`, also shared by all who miss something at the same time, and then takes out `not_a_branch` and its three calls. In tests/snapshot_boundary.rs the parent deletes nothing while its branch is read; let it compact and collect garbage then.
 
 From V4.2, for V4.3 to V4.6:
 
@@ -1413,7 +1426,8 @@ From V4.2, for V4.3 to V4.6:
 - `SegmentDevice::with_view` is the only place where "not found" leads to a second look. This item extends it: after a miss of an object of the parent, read the parent's newest manifest, look again if it is newer, and only then return the error.
 - [Why a second miss means loss](architecture.md#reads-and-the-lock) holds for a fork only with that step, because the parent's compaction does not give the fork a new table. So V4.3 must not serve forks without this item, or must keep the parent's objects until it is there.
 - Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`; for a page that a commit misses, `sync_cycle`).
-- A hole still reads as zeros. In a fork, a segment without an entry in its own table must mean "ask the table of the parent". Only without an entry in any table is it a hole.
+- A hole still reads as zeros. Below the first own segment of a fork there are none: a segment that no table has is an error, and so is a block that is not live in the table that has its segment (V4.3).
+- Both of these are `InvalidData` and not a missing object (`SegmentDevice::inherited_lost`), so `with_view` does not take them for "not found". This item and V4.9 must make them lead to the second look too: an older copy of the table may be the reason.
 - V4.8 can print `SegmentAudit::missing_objects`.
 
 ### V4.5 Branches: fork entry and first use **F** (L)
@@ -1429,9 +1443,13 @@ New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35
 
 Tests: names with the same slot, added and removed in random order, against a model; the last slot of a snapshot; two nodes at the same first use; a crash at every request.
 
+From V4.3: `Fs::begin_replay` refuses a branch that has made no commit of its own, since opening it makes the empty tree of snapshots, which counts as a change. So the first manifest of a fork must have no mark of a log, or the takeover stores that tree first.
+
 From 5.7: the first manifest of a fork copies `name_key` of its parent, or no name in the inherited directories is found. The engine refuses a key of zeros, but a wrong one shows only in `churnfs-fsck`. The slots of entries use `siphash::name_hash` with a scope that is no inode, such as 2⁶³ plus the number of the snapshot.
 
 *Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
+
+From V4.3: `Manifest::branch_of` makes manifest 1 and copies `name_key`. It takes the key of the entry (`entry_key` with the real slot) and the session of its owner, so this item can write it with a takeover in the same request, without a second manifest. It refuses a size that leaves no room to delete anything, unless that is the size of the parent: the call must say so. The first commit after the first use costs one segment and one manifest, also for a fork that is only read, since it stores the empty tree of snapshots; the [request table](volume-scale-design.md#first-use-of-a-fork) does not have them, and nobody waits for them. Remove `debug_create_branch`. Until the entry is there nothing keeps the snapshot of a branch.
 
 ### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
 
@@ -1469,6 +1487,8 @@ From V5.1: until `/.volumes/...` is there, the path in the referral of a volume 
 ### V4.8 Branches: check with lineage, and kill tests (M)
 
 fsck, core/engine/check.rs, object tests, nightly.yml. After V4.6 and 5.12. Before the freeze, because a mistake in the lineage found later would need a migration. The check of a branch reads its one entry in the parent. The check of a parent compares its entries with one listing of `forks/`; to look into each fork as well costs a request for each, and needs an option.
+
+From V4.3: the check of a branch compares only the number of inherited blocks with the trees. To do: each inherited block must be live in the table of the volume that has it. A commit refuses a block that it frees twice by the table, but an inherited one is in no table: freed by two commits, it lowers the count twice, and only the check finds that. The check of a parent knows nothing of its branches yet.
 
 ### V4.13 Fork by mkdir **F** (M)
 
@@ -1731,7 +1751,7 @@ Tests: simulated clock; an expired volume that is in use stays; a crash at every
 
 Lets the parent go while the branch stays.
 
-object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the entry, so the branch needs one in the namespace first. The entry goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too. Here the owner of the parent drops the entry without removing the fork, and then deletes the decision object. The branch becomes a tree of its own: the call gives its limits (V4.15), and is refused if they are too small for the copied blocks.
+object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the entry, so the branch needs one in the namespace first. The entry goes only when no reader pin from before the detach is left and the delay has passed. As V4.3 laid it out: a copy goes into the own table under its old number, and the same commit lowers the count of inherited blocks by the live ones of that segment. Once the count is 0, a later commit empties the list of volumes and the entry. From the first copy on `change_live` must ask the table whether a freed block below the first own segment was copied, and the manifest must stay writable (`decode` makes such a volume read-only today). The check that live and inherited blocks are together the blocks in use, at each commit (`change_live`) and in `Manifest::validate`, is skipped once the table has a segment below the first own one, since freed inherited blocks that wait in the table make its number wrong. It is the only one at each commit, and `lowest` never rises again. So bring it back here, at the latest when the list of volumes is empty and no such block waits. Segments that the branch's own snapshots use are copied too. Here the owner of the parent drops the entry without removing the fork, and then deletes the decision object. The branch becomes a tree of its own: the call gives its limits (V4.15), and is refused if they are too small for the copied blocks.
 
 *Access*: from K3 on a fork that has a list of rights, or inherits one, cannot be detached. K8 copies the list and allows it.
 

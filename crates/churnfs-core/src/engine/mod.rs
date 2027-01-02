@@ -46,7 +46,9 @@ pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
 pub use dirs::Listed;
 pub use record::{ChangeLog, LogPosition, Op, Record};
-pub use snapshots::{check_snapshot_name, Made, MadeBy, SnapEntry, SnapInfo, SnapOrigin};
+pub use snapshots::{
+    check_snapshot_name, Made, MadeBy, SnapEntry, SnapInfo, SnapOrigin, SnapStart,
+};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
@@ -91,7 +93,7 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
 /// Free blocks from which on space is short. More than one change of the trees
 /// can need, so that their height is looked up only below.
-const SHORT: u64 = 1024;
+pub const SHORT: u64 = 1024;
 
 /// Levels of the trees.
 #[derive(Clone, Copy)]
@@ -688,6 +690,13 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The tree of snapshots of an object volume that has none.
+fn no_snapshots(shared: &Arc<Mutex<Shared>>) -> Result<SnapTree, FsError> {
+    let arena = BlockArena::new(Arc::clone(shared), T_SNAP).apart_from_snapshots();
+    let (arena, root) = arena.with_root()?;
+    Ok(SnapTree::open(arena, root, 0).counted(1))
 }
 
 /// The tree of an object volume with root `r`. `apart`: no snapshot has nodes
@@ -1542,8 +1551,7 @@ impl Fs {
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
         let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
-        let sa = BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots();
-        let (sa, sroot) = sa.with_root()?;
+        let snaps = no_snapshots(&shared)?;
         let mut sb = Superblock::blank(logical_size, 0, 0);
         sb.uuid = uuid;
         let mut fs = Fs::assemble(
@@ -1554,7 +1562,7 @@ impl Fs {
                 InodeTree::open(ia, iroot, 0).counted(1),
                 DirTree::open(da, droot, 0).counted(1),
                 ExtentTree::open(ea, eroot, 0).counted(1),
-                SnapTree::open(sa, sroot, 0).counted(1),
+                snaps,
             ),
             ROOT_INO + 1,
             1,
@@ -1595,9 +1603,10 @@ impl Fs {
                 "the volume has no key for its names".into(),
             ));
         }
+        let no_root = |id| FsError::Invalid(format!("the volume has no root of tree {id}"));
         let root = |id| {
-            meta.root(id)
-                .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
+            let root = meta.root(id).filter(|r| !r.is_none());
+            root.ok_or_else(|| no_root(id))
         };
         // The deferred-free queues hold blocks the committed generation
         // no longer references; release them, as an image open does.
@@ -1625,7 +1634,12 @@ impl Fs {
             volume_tree(&shared, root(tree::INODES)?, false),
             volume_tree(&shared, root(tree::DIRS)?, false),
             volume_tree(&shared, root(tree::EXTENTS)?, false),
-            volume_tree(&shared, root(tree::SNAPS)?, true),
+            match meta.root(tree::SNAPS).ok_or_else(|| no_root(tree::SNAPS))? {
+                // A branch that no commit of its own has changed. The first
+                // one stores this node.
+                none if none.is_none() => no_snapshots(&shared)?,
+                stored => volume_tree(&shared, stored, true),
+            },
         );
         let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
@@ -1652,6 +1666,11 @@ impl Fs {
             fs.next_change()
         };
         fs.all_is_staged();
+        // The node that `no_snapshots` made is no change that anybody waits
+        // for. Without this nobody would know that there is one to store.
+        if !fs.read_only && meta.root(tree::SNAPS).is_some_and(|r| r.is_none()) {
+            fs.mark_txg_dirty();
+        }
         Ok(fs)
     }
 
