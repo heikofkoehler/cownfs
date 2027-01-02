@@ -57,8 +57,9 @@ none.
 
 ## Volumes
 
-One series per object volume this node owns. They end when the volume is moved
-away. Image files and read replicas have none.
+One series per object volume this node owns; its label `volume` is the uuid. They end when the volume is moved
+away. Image files and read replicas have none. Which name a uuid has is in the log of the node: `serving volume <uuid>
+at /<name>`, or `took over <uri> ... (volume <uuid>)` on a single server.
 
 | Name | Type | For |
 |---|---|---|

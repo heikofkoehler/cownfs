@@ -194,7 +194,7 @@ GC rule.
 ## Global namespace and routing
 
 - **Namespace map**: `cluster/ns/<gen>` is a write-once log of the
-  junction table (path → volume id). It is small and changes rarely.
+  junction table (path → [uuid of the volume](storage-layout.md#the-junction-table)). It is small and changes rarely.
   Nodes poll it. It takes the place of the static `--referrals` file and the
   `churnfs-shard` map file, which remain for shards of image files.
 - **Routing**: every node serves the namespace root and all junctions.

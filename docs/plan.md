@@ -241,7 +241,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 5.6 Metadata and data segments | – | M3 |
 | 5.9 Extents 1 of 2 | – | M3 |
 | 5.10 Extents 2 of 2 | 5.9 | M4 |
-| V5.2 Junction inode **F** | 5.7, V5.1 | M4 |
+| V5.2 Junction inode **F** | 5.7 | M4 |
 | 5.11 Large deletes in batches | – | M4 |
 | 5.12 Streaming check | 5.6, 5.10, 5.11 | M4 |
 | 5.8 READDIR by hash | 5.7 | M4 |
@@ -252,10 +252,10 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 5.23 Remove etcd | merged | M3 |
 | V4.2 Missing segment is an error | merged | M3 |
-| V5.1 Volume ID is the uuid **F** | – | M3 |
+| V5.1 Volume ID is the uuid **F** | merged | M3 |
 | V2.1 Released manifest **F** | 3.36a; merges after 3.36b | M3 |
 | V3.4 Snapshots through the cluster **F** | – | M4 |
-| V4.3 Lineage **F** | V5.1 | M4 |
+| V4.3 Lineage **F** | – | M4 |
 | V4.4 Follow the parent's compaction | V4.3 | M4 |
 | V4.5 Fork entry and first use **F** | 4.11a, 5.7, V3.4, V4.3 | M4 |
 | V3.7 Checkpoint by mkdir | V3.4 | M4 |

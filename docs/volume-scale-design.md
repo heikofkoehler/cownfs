@@ -336,6 +336,8 @@ the filesystem.
   its uuid, so the uuid in a handle leads to `vol/<uuid>/` without a table. IDs
   chosen by hand (`keys.rs:20`) disappear; names live in the namespace. Random
   IDs also spread the load over S3's key prefixes.
+  **Since then** (V5.1) this is so. A volume outside a cluster has its name in an
+  object `names/<name>`, and `mkfs` makes the volume before the name.
 - **The path in a referral.** `fs_locations` needs the path of the volume. The
   manifest stores its *home*: the namespace volume and inode of its junction. The
   path is found by walking up the parents. A rename keeps the inode and needs no
