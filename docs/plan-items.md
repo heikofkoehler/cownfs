@@ -749,29 +749,23 @@ server/{mod,exec,commit_loop}.rs, new nfs/slot.rs, cluster.rs, state.rs (key typ
 
 ### 4.13 Volume slots (2 of 2): serve several (M)
 
+*Merged.*
+
 The namespace layer picks the slot at PUTFH and at a junction.
 
-nfs/ns_exec.rs, server/exec.rs. Directly after 4.10. Built beside 4.19 and merged after it, so that no second volume ever has threads of its own. RENAME and LINK between slots give XDEV. Behind --max-volumes with default 1. Test: same inode number in two volumes, one gate closed while the other serves.
+nfs/{slot,cluster,ns_exec}.rs, server/{mod,exec,commit_loop}.rs, object/{namespace,liveness}.rs, binary. How it works is in [architecture.md](architecture.md#several-volumes-on-a-node). Behind `--max-volumes`, 1 by default and 1,000 at most, because each beat lists all volumes (about 37 KB then, est.). Tests: `cluster/many.rs`, and steps with several volumes for each node in `p71`, `p95`, `p99_log_replay`, `scale_cluster` and `p70`. What a round costs at rest has not changed: 5 requests, and the number of nodes more for the controller.
 
-From 3.10: a request that starts at the root and changes something looks at every volume of the node to see whether it holds too many uncommitted changes (`Session::hold_back`). Decide this at the junction instead. With 250,000 volumes this look takes 105 ms, in every such request.
+Decided here:
 
-Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, mod.rs, admin.rs). `Agent::act` takes one volume per round, which for 250,000 would take six days. Take many at once, within a limit for the node (start with 256), and first those that a client waits for.
+- No request looks at all volumes. How much a volume has unsaved is asked at its junction (`Session::hold_back`, `ns_root_op`).
+- Takeovers run in threads that end with them, 256 at most, so a node at rest has none. They are not in the queue of 4.19, since a takeover can wait 15 s for its owner.
+- A fenced volume enters itself in a list of the lease (`NodeLease::take_lost`), so that no round looks at all of them.
+- A node that comes back after a crash gives a volume away only after three rounds, unless a move is marked. Until then the controller sees that the volume is there, and corrects itself.
+- `--state-wal` is refused for a volume in a bucket.
 
-From 4.23: a node that serves no volume sends an idle client of an earlier start to look for its volumes (`Session::sends_away`, LEASE_MOVED). One that serves a volume says STALE_CLIENTID, because the client may have something to reclaim in it. With several volumes per node that is the usual case, and an open file in a volume that went elsewhere is lost then. So know for each served volume whether its last owner was this node: only then may a client have something to reclaim here. STALE_CLIENTID is right once the client has been told where its other volumes are.
-
-Also from 4.23: a node exits after it handed its volume over, and a client's question for the new place can be lost with it. The client had sent it on an open connection, got no answer and no end of the connection, and asked again after 60 s (`timeo`). A read waited 57 s then, without an error (once in six runs of a move by hand, Linux 6.8). It goes when a node stays up after a move; a stop or a crash keeps it.
-
-*Local log*: one log for all slots. Nothing in `Session::hold_back` or at the junction looks at the log of other volumes.
-
-From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
-
-The same happens to more clients once the process goes on after a move: node A hands a volume to B, B crashes, and A takes it back. Every state ID that A itself has issued for the volume then gets `EXPIRED` in the grace period, also on a new connection, and RENEW is answered with OK while the lease at A lives. So nobody reclaims, and all locks of the volume are lost although nobody else can have them. That is safe, but with two or three nodes it is the usual way back. A possible repair: while a volume is in a grace period that began with a crash, answer `STALE_STATEID` for state IDs of its earlier time here (`missing_state`), unless the client is known on this connection.
-
-A record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. One that holds nothing any more could go with the volume (`drop_volume`).
+What is left is under 4.14, 4.15, 4.16, 4.21 and 6.7.
 
 A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
-
-Not repaired, and older than 4.10: a single server on `s3://` with `--state-wal` replays its file also if another node had the volume meanwhile, and may have given the locks to others. Tie the file to the epoch of the volume, or refuse the option for a volume in a bucket, as `--cluster` does.
 
 ### 4.14 Losing or moving one volume does not end the process (M)
 
@@ -782,6 +776,14 @@ nfs/{cluster,slot}.rs, binary. Close the gate, drop Fs, state, threads and cache
 From 4.5: an owner can have opens in several volumes, and its last step may be in the one that goes. Whoever drops the opens of a volume has to set `Owner::loose`, so that the owner can go on with any number ahead.
 
 Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
+
+From 4.13: until this item a move, a fenced volume and a half-applied change stop all volumes of the node. In the first two cases the binary stops cleanly (`stops` in `run_cluster`), so nothing is lost and the others come back at once. `ClusterAgent::has_lost` already takes one volume out and leaves the others; it only has to go on then.
+
+From 4.23: a node exits after it handed its volume over, and a client's question for the new place can be lost with it. The client had sent it on an open connection, got no answer and no end of the connection, and asked again after 60 s (`timeo`). A read waited 57 s then, without an error (once in six runs of a move by hand, Linux 6.8). It goes when a node stays up after a move; a stop or a crash keeps it.
+
+From 4.10: once the process goes on after a move, node A can hand a volume to B, B crashes, and A takes it back. Every state ID that A itself has issued for the volume then gets `EXPIRED` in the grace period, also on a new connection, and RENEW is answered with OK while the lease at A lives. So nobody reclaims, and all locks of the volume are lost although nobody else can have them. That is safe, but with two or three nodes it is the usual way back. A possible repair: while a volume is in a grace period that began with a crash, answer `STALE_STATEID` for state IDs of its earlier time here (`missing_state`), unless the client is known on this connection.
+
+Also from 4.10: a record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. `drop_volume` can remove one that holds nothing any more, if it came by a move (`confirm: None`) and no request of it runs.
 
 *Local log*: a half-applied change reopens the volume from the newest manifest and this node's own log, by the rule of 3.36. Records of this run have to be read for that, which `LocalLog::read` refuses today (`WrittenHere`). The half-applied change has no record, since a record is made only at its end, so nothing confirmed is lost. Everything confirmed before it must be on the disk first: write the buffer of the volume, then drop the `Fs`. If the replay differs (rule 6), this volume stays closed and the others go on.
 
@@ -805,7 +807,7 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, also since 5.6. [Measured](garbage-collection.md#compaction), two passes manage 770 commits of one block with 20 ms per request and 390 with 50 ms, 630 and 320 of 16 blocks (fsyncs of 64 KiB), and only 200 and 150 of 100 blocks. So two are hardly enough on a slow store, and too few for larger commits. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
-From 3.36: a replay holds up to 8 MB of records, and the blocks that `read_for_replay` fetches for them, up to 128 MiB for one batch. Nothing limits that over all openings. With 256 at once (V2.2) it can be several GB after a crash, so it counts towards the budget, and an opening waits for its share before it replays.
+From 3.36: a replay holds up to 8 MB of records, and the blocks that `read_for_replay` fetches for them, up to 128 MiB for one batch. Nothing limits that over all openings. With 256 at once, which 4.13 allows, it can be several GB after a crash, so it counts towards the budget, and an opening waits for its share before it replays.
 
 From 3.40: [cached and unsaved segments](architecture.md#memory-of-segments) take what is in use and at most 16 MiB more (`blocks::memory`). What is left to count or to limit:
 - Downloads: up to 8 for each request, each with its object and its blocks. Uploads: two copies of each object, 16 at a time for each volume.
@@ -836,7 +838,9 @@ A node that comes back after a crash finds the volumes that it had in `vols=`, a
 
 Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
 
-From 4.23: the lines `m <volume>` of the control log go with the map: a volume with a live owner stays there by itself. So should one whose node comes back with its log: today that node gives a volume away if the controller has assigned it to another one meanwhile (`Giving` in nfs/cluster.rs), also if nobody has it yet, and each such move can crash the kernel of a busy client. For each mounted volume that leaves a node, each connection that uses it causes two look-ups there, whatever the number of requests on it, and connections that ask at the same time share them. A look-up is a LIST and two GETs. At most 32 run at once (`MAX_LOOKUPS` in ns_exec.rs), about 500 a second at 20 ms per request, and clients beyond that wait. Raise it if a drain of many volumes needs it. A node that was killed is named as the owner until its session is broken; see 6.5.
+From 4.13: the limit has to be the same on all nodes, since the controller places by its own (`Controller::set_max_volumes`). If one has a smaller limit, the volumes beyond it are served by nobody, and the node says so once per decision. The controller looks at 1,024 manifests in a round (`LOOKS` in object/namespace.rs) in the order of the names, and does not know for which volume a client waits. Nobody serves what has no place. The queue for takeovers (`Takeovers` in nfs/cluster.rs) is filled from the decision; with this item a request fills it.
+
+From 4.23: the lines `m <volume>` of the control log go with the map: a volume with a live owner stays there by itself. So does one whose node comes back with its log, if that has room and nobody moves the volume (`Giving` in nfs/cluster.rs): it waits three rounds for the controller to see that, and a controller that needs longer causes a move all the same, which can crash the kernel of a busy client. Without the map there is nothing to wait for. For each mounted volume that leaves a node, each connection that uses it causes two look-ups there, whatever the number of requests on it, and connections that ask at the same time share them. A look-up is a LIST and two GETs. At most 32 run at once (`MAX_LOOKUPS` in ns_exec.rs), about 500 a second at 20 ms per request, and clients beyond that wait. Raise it if a drain of many volumes needs it. A node that was killed is named as the owner until its session is broken; see 6.5.
 
 Also from 4.23: every move of a mounted volume can crash the kernel of a busy Linux client ([what is known](architecture.md#what-a-move-can-do-to-a-linux-client)). So do not move a volume that clients use if it can stay, not even for a drain: wait until they are quiet, or let 6.5 take the address along.
 
@@ -913,7 +917,7 @@ server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics
 - `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left. `NodeLease::stop_clean` needs up to 5 s of them to judge old records, after the last beat (`LAST_PASS` in object/liveness/left.rs).
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says `unclean`, and takers search for orphans as after a crash. Exit with an error all the same.
 - 23 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`) and two from 3.37 (`churnfs_volume_unsaved_seconds` and `churnfs_volume_unsaved_bytes`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
-- A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
+- A line in the log for each volume in an outage, a takeover or a last commit: one line with a number and some examples.
 - From 4.7: a counter for LOCK and LOCKU that a limit of ranges refused (`check_limits` in state/locks.rs), with the limit as its only label: of one owner in a file, or of a client. Without it nobody sees why programs get I/O errors.
 
 *Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. From 3.37: a volume that is not done within the 30 s of a stop keeps its mark, and its next owner reports a loss that was none. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
@@ -1313,7 +1317,7 @@ nfs/tests/p71 helpers. Crash, controller crash, unreadable manifest, non-zero gr
 
 As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes.rs. A `Rig` is a cluster that runs by itself on a store in memory. `kill`, `cut`, `heal` and `start` act on a node, `spoiled` on objects, and `Line::hold` stops a node at the create of a manifest. `write_all` starts clients that write into every volume; `Ledger::check` ends the test and compares what was confirmed with what clients and the store have. New crash tests should use them:
 
-- 4.13 and 4.14: raise `RigOptions::volumes_per_node` and pass it on to the server in `Rig::start`. `owners`, `serving` and `until_taken` already work per volume, and `Rig::spares` means nodes without any volume. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
+- 4.14: `RigOptions::volumes_per_node` is the limit of each node. `owners`, `serving` and `until_taken` work per volume, and `Rig::spares` means nodes without any volume. `stop_cleanly` does what the binary does after a move; then `start` the node again. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
 - 6.x: `Rig::connect` finds the owner as a client does. Locks and reclaims are in `grace_after_a_takeover`.
 - Wait with `Rig::until`, never for a fixed time. Prove that what the test is about happened, and with `Others::went_on` that the other volumes were served meanwhile.
 
@@ -1638,7 +1642,9 @@ e2e. Testing 6 and 7: open file, lock and appends across a planned move, a crash
 
 *Local log*: also with a takeover that loses changes: a writer that appends, a reader with cached pages and names of files that went back, a holder of a lock, a program in a directory that is gone. Write down what each one sees and correct [section 1](local-log-design.md#1-the-promise) and the table of section 5 of the log design. One point there is from memory: that a client takes a change value that went back for a change.
 
-From 4.10, each from memory or from the code only: whether Linux sends the same verifier to two nodes, which is what joins its two IDs, or 0xff to drop its state; if not, set `grace_due` for the move of a mounted volume. Whether it goes on with both IDs at one node. After a move it may open a file again under the new ID while the open that came along stays, and its own older lock could then stand against it. Also the case under 4.13.
+From 4.10, each from memory or from the code only: whether Linux sends the same verifier to two nodes, which is what joins its two IDs, or 0xff to drop its state; if not, set `grace_due` for the move of a mounted volume. Whether it goes on with both IDs at one node. After a move it may open a file again under the new ID while the open that came along stays, and its own older lock could then stand against it. 
+
+From 4.13, two cases in which a client loses what it could have kept. It is registered at a node and had a file open in a volume of another one, which crashed: its state ID is unknown here, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. And a node starts again and has a volume back in which a client that only renews had files, while another volume of that client went elsewhere: it hears `STALE_CLIENTID` at once (`Session::sends_away`), and loses the files in the second one. Measure both.
 
 ### 6.8 Slow store and nightly kills with kernel clients (M)
 

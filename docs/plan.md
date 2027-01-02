@@ -873,7 +873,7 @@ AWS run.
 - The server binary and the p71 test helpers are shared spots; rebase those pull requests one after another.
 - One Colima VM with 16 GiB serves all agents. Run kernel suites one at a time, or their timings mislead.
 - A 72-hour soak on a laptop fails if it sleeps. It may need another machine.
-- One node serves several volumes by default only after the scale test in wave 21, because client state must be per volume first. Until then the cluster needs one node per volume.
+- One node serves several volumes by default only after the scale test in wave 21, because client state must be per volume first. Until then the default is one node per volume.
 - Most items up to the freeze that are about volumes change `cluster.rs`, `slot.rs` or `object/volume.rs`. They follow one another in the order of the [table of files](#the-same-files).
 
 ### Not verified

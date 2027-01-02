@@ -155,12 +155,14 @@ client does:
 
 | The ID | Answer | The client |
 |---|---|---|
-| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID`. In a cluster first [`LEASE_MOVED`](#clients-of-a-volume-that-has-moved), if this node serves no volume | registers again and reclaims its opens and locks in the grace period |
+| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID`. In a cluster first [`LEASE_MOVED`](#clients-of-a-volume-that-has-moved), unless the client may have something to reclaim here | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
 | is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
-After a planned move, and with `--state-wal`, the new process knows the IDs of the
-earlier one and they stay valid. After a move that holds for the volume that
+After a planned move, and with `--state-wal` for an image file, the new process knows the
+IDs of the earlier one and they stay valid. A volume in a bucket cannot have
+`--state-wal`: another node may have had the volume meanwhile, and given the locks to
+others. After a move that holds for the volume that
 moved: IDs of the same server in another volume are unknown.
 
 A client registers in two steps, SETCLIENTID and SETCLIENTID_CONFIRM. The first
@@ -967,11 +969,13 @@ volume comes back, the mount hangs for good. So:
   its lease in the same request. The old owner is a new process and does not know
   the client, but here the RENEW only says that the client has noticed the move.
 - **`LEASE_MOVED` for an idle client.** If all a client sends is a RENEW, and the
-  node does not know it and serves no volume, the client is told to look where its
-  volumes are. With `STALE_CLIENTID` it would reclaim its open files at this node
-  and lose those in a volume that is elsewhere. It gets `STALE_CLIENTID` at the
-  next RENEW before which it has asked for no place, and from then on, since Linux
-  asks twice before it registers again.
+  node does not know it, the client is told to look where its volumes are. With
+  `STALE_CLIENTID` it would reclaim its open files at this node and lose those in a
+  volume that is elsewhere. It gets `STALE_CLIENTID` at the next RENEW before which it
+  has asked for no place, and from then on, since Linux asks twice before it registers
+  again. And it gets that at once while the client may have something to reclaim here:
+  in a volume that this node had before, as long as its grace period lasts. So a client
+  with open files in such a volume and in one that went elsewhere still loses the latter.
 
 A node that is killed counts as the owner until its session is broken, 15 s
 later. A client that is sent there in that time can lose its mount, even if the node is
@@ -1113,9 +1117,11 @@ could not read does not count as silence, so an outage for all ends no session.
 
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
-of the old volume is left in memory. Run nodes under a supervisor that restarts
-them in both cases, as [deploy/](../deploy/README.md) does; the node then rejoins as
-a spare.
+of the old volume is left in memory. If it serves [other
+volumes](#several-volumes-on-a-node), it does so by a [clean stop](#stopping-a-server).
+Run nodes under a supervisor that restarts
+them in both cases, as [deploy/](../deploy/README.md) does; the node then rejoins, without
+that volume.
 
 ### Placement and failover
 
@@ -1138,17 +1144,43 @@ At rest a node makes 5 small requests per round, however many nodes there are an
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
 ended an hour ago, or [30 days](#who-a-node-is) ago. It reads a volume's manifest only to place the volume, and only
-while a node is free. If that fails, the volume waits for 30 rounds, at most a
-minute, and the others go on.
+while a node has room, at most 1,024 of them in a round. If that fails, the volume waits
+for 30 rounds, at most a minute, and the others go on.
 
 A node that cannot take its volume over, for example because its
 newest manifest is damaged, tries again after 2 s, then after 4 s, and so on up to a minute. It
 logs an error again only if it is another one.
 
+#### Several volumes on a node
+
+`--max-volumes` says how many volumes a node may have, 1 by default and 1,000 at most:
+every beat lists all of them. The controller gives a new volume, or one whose owner has
+died, to the node that has the fewest. It takes its own limit for that of every node. Volumes for
+which no node has room wait, and nobody serves them. An owner that is alive keeps its
+volumes, and nothing moves them only to spread the load. A move to a node that is full is refused.
+(With the default of 1 it takes the place of the volume there.)
+
+A node takes up to 256 volumes over at a time, each in a thread that ends with the
+takeover. First come those that a client has asked for, by their name in the root or by a
+filehandle. One that cannot be opened, or whose owner is alive, holds up no other.
+
+An open volume has its own filesystem, write verifier and grace period, and opens and
+locks of its own. RENAME and LINK between two volumes give `XDEV`. For how much is
+[unsaved](#storage-backends), each volume is asked when a request gets to it, by its
+filehandle or at its name in the root. All volumes share the session of the node. Each that
+is fenced is entered in a list there, so no round has to look at every volume.
+
+If one volume is handed over or fenced, [the process ends](#who-owns-a-volume), and the
+others are stored first. Their next owner is the next process of this node, which need not
+wait. Until then, for some seconds, nobody serves them
+([4.14](plan-items.md#414-losing-or-moving-one-volume-does-not-end-the-process-m) changes that). A node
+that comes back after a crash also keeps its volumes: it gives one away only if an
+operator moves it, or if the node has no room for it.
+
 | Event | What happens | NFS opens and locks |
 |---|---|---|
 | Owner crashes, at the level [`local`](#what-a-reply-stands-for) | If it restarts within 15 s, or before another node has the volume, it goes on at once with everything that it had confirmed. Otherwise as in the next row, and the changes of the last moments are lost | As in the next row |
-| Owner crashes, at the level `s3` | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes, at the level `s3` | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node has room then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting. Clients [follow](#clients-of-a-volume-that-has-moved) | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first two rows | Not affected, except on a volume it owned |
 | A node starts without the log that it had | The volumes that changed last stay closed on it ([why](#a-server-without-its-log)). The others are served | As after a crash |
@@ -1287,7 +1319,8 @@ objects or only after some time: it runs once, at the start.
 
 ### Limits today
 
-- A node owns at most one volume. Run one node per volume, plus a spare.
+- A node owns one volume by default, and [1,000 at most](#several-volumes-on-a-node). All of
+  them are open all the time, and losing or moving one interrupts the others.
 - A volume does not spread over several nodes: its owner is the limit for its
   throughput. `churnfs-mkfs --split-from` copies a directory into a volume of
   its own.
@@ -1304,7 +1337,7 @@ objects or only after some time: it runs once, at the start.
   verifier ([v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals)).
   A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
 - A client that the new owner knows, but that had a file open in a volume of a node that
-  crashed, cannot reclaim that file: its state ID is `EXPIRED` ([item 4.13](plan-items.md#413-volume-slots-2-of-2-serve-several-m)).
+  crashed, cannot reclaim that file: its state ID is `EXPIRED` ([item 6.7](plan-items.md#67-hard-mounted-client-through-moves-and-crashes-m)).
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes
@@ -1314,13 +1347,13 @@ snapshot, cost the same on a large volume as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
-that: a node owns one volume, every node reads the whole junction table when it
+that: a node keeps its volumes open and lists them in every beat, every node reads the whole junction table when it
 changes, and the controller assigns every volume.
 The accepted design changes this:
 
 | | Today | Planned |
 |---|---|---|
-| Volumes per node | One, always open | Hundreds of thousands open at once, most of them at rest. One that nobody uses closes. A closed volume is only objects in the bucket and causes no requests |
+| Volumes per node | One, or up to 1,000 with an option, always open | Hundreds of thousands open at once, most of them at rest. One that nobody uses closes. A closed volume is only objects in the bucket and causes no requests |
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |

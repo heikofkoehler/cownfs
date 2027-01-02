@@ -150,10 +150,12 @@ practice), 234 for the histogram and 23 per volume.
 
 ## Status
 
-`GET /status` has lines for people. Besides the numbers of a single volume:
+`GET /status` has lines for people. Besides the numbers of the volume, which a node of a
+cluster leaves out:
 
 | Line | When |
 |---|---|
+| `churnfs_volumes <n>`, `churnfs_max_volumes <n>` | in a cluster: how many volumes are open here, and how many may be |
 | `loss <volume>: at "<time>", kept "<time>", node <node>, open <0 or 1>` | for each open volume whose manifest says so: when it was taken over, before when everything is kept by the clock of the node that had confirmed it, and 1 until a grace period has ended |
 | `refused <volume>: <why>` | for each volume that is not opened because of a log |
 | `log_not_used <why>` | the log is full, has failed or is closed, or there is none. At the level `s3` too |
