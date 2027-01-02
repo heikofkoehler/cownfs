@@ -1,5 +1,6 @@
 //! P88: an outage of the object store causes delays, but no errors and no
-//! lost locks (docs/architecture.md, "When the store does not answer").
+//! lost locks (docs/architecture.md, "When the store does not answer"). An
+//! object that is missing is no outage, and an error.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -8,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use churnfs_core::checksum::checksum32;
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
-    FATTR4_CHANGE, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_EXIST,
-    NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
+    FATTR4_CHANGE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED,
+    NFS4ERR_EXIST, NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
 use churnfs_object::{
@@ -129,6 +131,20 @@ impl Rig {
             let _ = tx.send(call(&mut c));
         });
         rx
+    }
+
+    /// The keys of the objects with blocks.
+    fn objects(&self) -> Vec<String> {
+        let mut all = self.store.object_keys();
+        all.retain(|k| k.contains("/seg/") || k.contains("/pack/"));
+        all
+    }
+
+    /// Delete an object, and return its content.
+    fn take(&self, key: &str) -> Vec<u8> {
+        let raw = self.store.get(key).unwrap().unwrap();
+        self.store.delete(key).unwrap();
+        raw
     }
 
     /// Forget the nodes read so far.
@@ -561,7 +577,7 @@ fn a_read_in_an_outage_is_delayed() {
 
 /// Any one GET of a request fails: the answer is NFS4ERR_DELAY for the first
 /// operation, or the right one. Not a stale handle, a missing entry or a
-/// handle without a generation.
+/// handle without a generation. If the object is not there, it is NFS4ERR_IO.
 #[test]
 fn a_look_up_never_gives_a_wrong_answer() {
     let r = Rig::new(3);
@@ -619,25 +635,28 @@ fn a_look_up_never_gives_a_wrong_answer() {
     ];
     for (what, ops) in &requests {
         let want = format!("{:?}", c.check_ok(b"want", ops()));
-        let mut delayed = 0;
-        for n in 1.. {
-            let before = r.net.calls(BucketOp::SegmentRead);
-            r.forget();
-            r.net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
-            let (status, replies) = c.call(b"look", ops());
-            let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
-            r.net.heal();
-            if status == NFS4ERR_DELAY {
-                assert_eq!(replies.len(), 1, "{what}, GET {n}: {replies:?}");
-                delayed += 1;
-            } else {
-                assert_eq!(format!("{replies:?}"), want, "{what}, GET {n}");
+        for (fault, error) in [(Fault::Before, NFS4ERR_DELAY), (Fault::Missing, NFS4ERR_IO)] {
+            let mut failed = 0;
+            for n in 1.. {
+                let before = r.net.calls(BucketOp::SegmentRead);
+                r.forget();
+                r.net.fail_nth(BucketOp::SegmentRead, "", n, fault);
+                let (status, replies) = c.call(b"look", ops());
+                let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
+                r.net.heal();
+                if status == error {
+                    let first = replies.len() == 1;
+                    assert!(first || error == NFS4ERR_IO, "{what}, GET {n}: {replies:?}");
+                    failed += 1;
+                } else {
+                    assert_eq!(format!("{replies:?}"), want, "{what}, GET {n}, {fault:?}");
+                }
+                if made < n {
+                    break;
+                }
             }
-            if made < n {
-                break;
-            }
+            assert!(failed > 0, "{what} made no GET");
         }
-        assert!(delayed > 0, "{what} made no GET");
     }
 }
 
@@ -689,6 +708,150 @@ fn damage_is_an_error() {
     let (status, _) = c.call(b"read", r.read(0));
     assert_eq!(status, NFS4ERR_IO);
     assert!(begin.elapsed() < Duration::from_secs(1));
+}
+
+/// A block that the engine takes for one without a checksum.
+fn with_checksum_0() -> Vec<u8> {
+    let mut block = vec![0x5A; 4096];
+    // CRC32C backwards over four bytes, from the state that gives 0.
+    let mut state = !0u32;
+    for _ in 0..32 {
+        state = match state >> 31 {
+            1 => (state ^ 0x82F6_3B78) << 1 | 1,
+            _ => state << 1,
+        };
+    }
+    state ^= !checksum32(&block[..4092]);
+    block[4092..].copy_from_slice(&state.to_le_bytes());
+    assert_eq!(checksum32(&block), 0);
+    block
+}
+
+/// A file whose object is missing cannot be read, at once. It never reads as
+/// zeros, all else goes on, and the operator sees it.
+#[test]
+fn a_missing_object_is_an_error() {
+    let r = Rig::new(2);
+    let mut c = r.client();
+    let big = with_checksum_0().repeat(100);
+    let key = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        // Too much for a pack, and the nodes are in another object.
+        fs.debug_close_segment();
+        fs.write(r.inos[0], 0, &big).unwrap();
+        fs.debug_close_segment();
+        fs.commit().unwrap();
+        let last = fs.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
+        fs.write(last, 0, b"new").unwrap();
+        fs.commit().unwrap();
+        let block = fs.debug_extent_blocks(r.inos[0]).unwrap()[50];
+        let name = format!("/{:016x}", block / 512);
+        let found = r.objects().into_iter().find(|k| k.ends_with(&name));
+        found.expect("it has an object of its own")
+    };
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), &big[..LEN]);
+    let raw = r.take(&key);
+    let metric = || {
+        let mut text = String::new();
+        churnfs_nfs::metrics::render_waits(r.srv.shared.state.health(), &mut text);
+        let name = "\nchurnfs_missing_object_reads_total ";
+        let (_, n) = text.split_once(name).expect("the metric");
+        n.trim().parse::<u64>().unwrap()
+    };
+    assert_eq!(metric(), 0);
+    for round in 1..=3 {
+        assert_eq!(c.call(b"read", r.read(0)).0, NFS4ERR_IO);
+        assert_eq!(metric(), round);
+    }
+    // It has to read the rest of the block.
+    let part = |data: &[u8]| {
+        let mut ops = r.at(r.inos[0]);
+        ops.write(4096 + 5, FILE_SYNC4, data);
+        ops
+    };
+    assert_eq!(c.call(b"write", part(b"part")).0, NFS4ERR_IO);
+    // The same connection, and the same volume.
+    assert_eq!(data(&c.check_ok(b"read", r.read(1))), [1; LEN]);
+    c.check_ok(b"write", r.write(1, &[9; LEN]));
+    assert_eq!(data(&c.check_ok(b"read", r.read(1))), [9; LEN]);
+
+    r.store.put(&key, raw).unwrap();
+    assert_eq!(data(&c.check_ok(b"read", r.read(0))), &big[..LEN]);
+    c.check_ok(b"write", part(b"part"));
+    let n = metric();
+    c.check_ok(b"read", r.read(0));
+    assert_eq!(metric(), n);
+    r.stop();
+}
+
+/// The attributes of some entries cannot be read. All names are listed: one
+/// left out would look like a file that was deleted.
+#[test]
+fn a_listing_names_what_cannot_be_read() {
+    let r = Rig::new(200);
+    let mut c = r.client();
+    let (bad, good) = (60, 199);
+    let key = {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        fs.commit().unwrap();
+        let before = r.objects();
+        fs.write(r.inos[bad], 0, b"x").unwrap();
+        fs.commit().unwrap();
+        let mut new = r.objects();
+        new.retain(|k| !before.contains(k));
+        // The way to the other files is in a newer object now.
+        fs.write(r.inos[good], 0, b"x").unwrap();
+        fs.commit().unwrap();
+        assert_eq!(new.len(), 1, "{new:?}");
+        new.remove(0)
+    };
+    let list = |attrs: &[u32]| {
+        let mut ops = r.at(ROOT_INO);
+        ops.readdir(0, 1 << 20, attrs);
+        ops
+    };
+    let names = |replies: &[Reply]| match replies.last() {
+        Some(Reply::Dir { entries, eof: true }) => entries
+            .iter()
+            .map(|e| (e.name.clone(), e.attrs.clone()))
+            .collect::<Vec<_>>(),
+        r => panic!("{r:?}"),
+    };
+    let attrs = [FATTR4_SIZE, FATTR4_RDATTR_ERROR];
+    let before = names(&c.check_ok(b"readdir", list(&attrs)));
+    assert!(before.len() >= 200);
+
+    let raw = r.take(&key);
+    let after = names(&c.check_ok(b"readdir", list(&attrs)));
+    assert_eq!(after.len(), before.len());
+    let mut failed = Vec::new();
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(old.0, new.0);
+        if old != new {
+            let error = common::av_u32(NFS4ERR_IO);
+            assert_eq!(new.1, [(FATTR4_RDATTR_ERROR, error)]);
+            failed.push(String::from_utf8(new.0.clone()).unwrap());
+        }
+    }
+    assert!(failed.contains(&format!("f{bad}")), "{failed:?}");
+    assert!(failed.len() < 100, "{failed:?}");
+    // Nobody could tell which one it is.
+    let (status, _) = c.call(b"readdir", list(&[FATTR4_SIZE]));
+    assert_eq!(status, NFS4ERR_IO);
+
+    let look_up = |i: usize| {
+        let mut ops = r.at(ROOT_INO);
+        ops.lookup(format!("f{i}").as_bytes());
+        ops.getattr(&[FATTR4_SIZE]);
+        ops
+    };
+    assert_eq!(c.call(b"lookup", look_up(bad)).0, NFS4ERR_IO);
+    c.check_ok(b"lookup", look_up(good));
+    r.store.put(&key, raw).unwrap();
+    assert_eq!(names(&c.check_ok(b"readdir", list(&attrs))), before);
+    r.stop();
 }
 
 // -- ownership ---------------------------------------------------------------

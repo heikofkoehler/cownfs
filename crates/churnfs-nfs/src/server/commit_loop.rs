@@ -188,7 +188,8 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
 /// What belongs to the next commit and may need the store, without the lock
 /// on the `Fs` while it waits for that: where the blocks go that only
 /// snapshots have, and one batch of the deletion of a snapshot. Writers wait
-/// for one batch at most. If what the batch needs cannot be read, the commit
+/// for one batch at most. If what the batch needs cannot be read, the deletion
+/// stops ([`churnfs_core::engine::Fs::stop_snapshot_work`]), and the commit
 /// goes on without it.
 fn before_stage(slot: &VolumeSlot) -> Result<(), FsError> {
     let poisoned = || FsError::Invalid("lock poisoned".to_string());
@@ -208,10 +209,10 @@ fn before_stage(slot: &VolumeSlot) -> Result<(), FsError> {
     let mut wanted = Wanted::default();
     for _ in 0..CHANGES {
         let mut fs = slot.fs.write().map_err(|_| poisoned())?;
-        let done = fs.try_change(&mut wanted, |fs| fs.snapshot_work());
-        drop(fs);
-        if let Some(done) = done {
-            return done.map(drop);
+        match fs.try_change(&mut wanted, |fs| fs.snapshot_work()) {
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(e)) => return fs.stop_snapshot_work(e),
+            None => drop(fs),
         }
         if let Err(e) = wanted.fetch() {
             let mut fs = slot.fs.write().map_err(|_| poisoned())?;
