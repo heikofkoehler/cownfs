@@ -22,8 +22,10 @@ use churnfs_object::liveness::{
     acquire_volume, break_session, read_claim, read_session, Claim, Free, LivenessPolicy,
     NodeLease, SessionObject, SessionState,
 };
+use churnfs_object::manifest::LogMark;
 use churnfs_object::{
-    create_volume, force_volume, open_volume, Bucket, ClusterKeys, FaultBucket, MemObjectStore,
+    create_volume, force_volume, open_volume, open_volume_at, Bucket, ClusterKeys, FaultBucket,
+    Loss, ManifestLog, MemObjectStore, VolumeKeys,
 };
 use common::on_each_store;
 
@@ -569,7 +571,7 @@ fn round_finds_a_forced_takeover() {
     let (_fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let start = Instant::now();
-    let (mut fs_b, sink_b) = force_volume(&store, "r", "v", &lease_b).unwrap();
+    let (mut fs_b, sink_b) = force_volume(&store, "r", "v", &lease_b, false).unwrap();
     assert!(start.elapsed() < policy().stale_after / 2, "it waited");
     assert!(sink_b.serving());
     wait_for("a to learn it lost", Duration::from_secs(5), || {
@@ -581,12 +583,175 @@ fn round_finds_a_forced_takeover() {
     assert_eq!(broken.by, Some(("b".to_string(), lease_b.session())));
     change(&mut fs_b);
     // Our own, and one that nobody has: nothing to break.
-    assert!(force_volume(&store, "r", "v", &lease_b).is_ok());
+    assert!(force_volume(&store, "r", "v", &lease_b, false).is_ok());
     assert!(!lease_b.is_replaced());
     assert!(matches!(
-        force_volume(&store, "r", "no-such-volume", &lease_b),
+        force_volume(&store, "r", "no-such-volume", &lease_b, false),
         Err(FsError::NotFound)
     ));
+}
+
+/// The newest manifest of the volume gets the mark of a log, as if its owner had
+/// confirmed changes from it. `time`: what the bucket has is from then.
+fn mark(store: &Arc<dyn Bucket>, time: u64) -> LogMark {
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let log = ManifestLog::in_bucket(store.clone(), &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut next = head.next();
+    let mark = LogMark {
+        log: [7; 16],
+        epoch: head.epoch,
+        seq: 3,
+        change: head.change_counter,
+        time,
+    };
+    next.log = Some(mark);
+    log.commit(&head, &next).unwrap();
+    mark
+}
+
+/// Every object of the store.
+fn everything(store: &MemObjectStore) -> Vec<(String, Vec<u8>)> {
+    let all = store.object_keys().into_iter();
+    all.map(|k| (k.clone(), store.get(&k).unwrap().unwrap()))
+        .collect()
+}
+
+/// A taker cannot see what the log of the owner before it has. So it says that
+/// changes may be lost, and that stays until a grace period has ended.
+#[test]
+fn a_takeover_from_a_node_with_a_log_is_a_loss() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    new_volume(&store);
+    let take = |node: &str| {
+        let lease = NodeLease::start(store.clone(), "r", node, policy()).unwrap();
+        let (fs, sink, _) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+        (fs, sink, lease)
+    };
+    let (mut fs, sink, lease) = take("a");
+    change(&mut fs);
+    assert_eq!(sink.last_manifest().loss, None);
+    drop((fs, sink));
+    lease.stop().unwrap();
+    let was = mark(&store, 1_700_000_000);
+
+    let (mut fs, sink, lease) = take("b");
+    let m = sink.last_manifest();
+    assert_eq!(m.log, None);
+    let first = m.loss.unwrap();
+    let want = Loss {
+        open: true,
+        at: first.at,
+        kept: was.time,
+        log: was.log,
+        epoch: was.epoch,
+        seq: was.seq,
+        node: "a".into(),
+    };
+    assert_eq!(first, want);
+    assert!(first.at > was.time);
+    // A commit and a move keep it.
+    change(&mut fs);
+    assert_eq!(sink.last_manifest().loss, Some(first.clone()));
+    sink.begin_handoff("c").unwrap();
+    fs.commit().unwrap();
+    assert!(sink.handed_off());
+    drop((fs, sink));
+    lease.stop().unwrap();
+    let (fs, sink, lease) = take("c");
+    assert_eq!(sink.last_manifest().loss, Some(first));
+    drop((fs, sink));
+    lease.stop().unwrap();
+    // Another loss before a grace period has ended: the earlier time counts.
+    mark(&store, 1_700_000_500);
+    let (fs, sink, lease) = take("d");
+    let second = sink.last_manifest().loss.unwrap();
+    assert_eq!((second.kept, &*second.node), (was.time, "c"));
+    drop((fs, sink));
+    lease.stop().unwrap();
+    mark(&store, 1_600_000_000);
+    let (_fs, sink, _lease) = take("e");
+    let third = sink.last_manifest().loss.unwrap();
+    assert_eq!((third.kept, &*third.node), (1_600_000_000, "d"));
+}
+
+/// Only the server of another node decides that changes in a log are lost, or
+/// an operator who says so.
+#[test]
+fn tools_do_not_lose_what_is_in_a_log() {
+    let mem = Arc::new(MemObjectStore::new());
+    let store: Arc<dyn Bucket> = mem.clone();
+    new_volume(&store);
+    let by_hand = LivenessPolicy {
+        interval: Duration::from_secs(3600),
+        ..policy()
+    };
+    let owner = NodeLease::start(store.clone(), "r", "a", by_hand.clone()).unwrap();
+    let (mut fs, _sink, _) = acquire_volume(&store, "r", "v", &owner, |_| {}).unwrap();
+    change(&mut fs);
+    mark(&store, 1_700_000_000);
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let head = ManifestLog::in_bucket(store.clone(), &keys).head(0);
+    let gen = head.unwrap().unwrap().generation;
+    let lease = NodeLease::start(store.clone(), "r", "b", by_hand).unwrap();
+    let before = everything(&mem);
+    for node in ["a", "b"] {
+        for e in [
+            open_volume(store.clone(), "r", "v", node).err(),
+            open_volume_at(store.clone(), "r", "v", node, gen).err(),
+            force_volume(&store, "r", "v", &lease, false).err(),
+        ] {
+            let e = e.expect("the log was ignored").to_string();
+            let text = "volume v: the log of node a may hold changes up to now that are not in \
+                        the bucket (kept in the bucket: up to 2023-11-14 22:13:20 UTC). Start \
+                        the server on a";
+            assert!(e.contains(text), "{e}");
+        }
+    }
+    assert!(everything(&mem) == before, "something was written");
+    let (_fs, sink) = force_volume(&store, "r", "v", &lease, true).unwrap();
+    assert_eq!(sink.last_manifest().loss.unwrap().node, "a");
+    assert_eq!(session_of(&store, &owner).state, SessionState::Broken);
+}
+
+/// An operator has gone back to this build after a crash of a newer one. The
+/// log on this disk has the changes, and would never fit again after a takeover
+/// without them.
+#[test]
+fn a_node_does_not_take_over_its_own_log() {
+    let mem = Arc::new(MemObjectStore::new());
+    let store: Arc<dyn Bucket> = mem.clone();
+    new_volume(&store);
+    let first = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let (mut fs, sink, _) = acquire_volume(&store, "r", "v", &first, |_| {}).unwrap();
+    change(&mut fs);
+    // Without the claim the next process does not look at the session.
+    drop((fs, sink, first));
+    let claim = ClusterKeys::new("r").unwrap().node("a").unwrap();
+    store.delete(&claim).unwrap();
+    mark(&store, 1_700_000_000);
+    let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let but_ours = || {
+        let ours = format!("{:016x}", lease.session());
+        let mut all = everything(&mem);
+        all.retain(|(key, _)| !key.contains(&ours));
+        all
+    };
+    let before = but_ours();
+    let mut notes = Vec::new();
+    let got = acquire_volume(&store, "r", "v", &lease, |n| notes.push(n.to_string()));
+    let e = got.err().expect("the log was ignored").to_string();
+    let text = "volume v: the log on this machine has changes up to now that are not in the \
+                bucket, and this build cannot replay them (kept in the bucket: up to 2023-11-14 \
+                22:13:20 UTC). Start the newer build, or let another node take the volume and \
+                lose them";
+    assert!(e.contains(text), "{e}");
+    assert_eq!(notes, Vec::<String>::new(), "it would be tried for ever");
+    assert!(but_ours() == before, "something was written");
+
+    let other = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
+    let (_fs, sink, _) = acquire_volume(&store, "r", "v", &other, |_| {}).unwrap();
+    assert_eq!(sink.last_manifest().loss.unwrap().node, "a");
 }
 
 /// A volume that is added after the session was lost is never served.

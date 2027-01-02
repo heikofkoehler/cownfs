@@ -68,7 +68,7 @@ pub use keys::{ClusterKeys, VolumeKeys};
 pub use liveness::{
     acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
 };
-pub use manifest::{CommitError, Manifest, ManifestLog};
+pub use manifest::{CommitError, Loss, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use metered::{MeteredBucket, StoreStats};
 pub use replica::{open_replica, ReadReplica};

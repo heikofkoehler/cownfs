@@ -30,7 +30,9 @@ use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::liveness::Confirmed;
-use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
+use crate::manifest::{
+    CommitError, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver, TreeRoot,
+};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
 use crate::segtable::{
     self, Change, Entry, Live, Location, Object, ObjectName, PackEntry, Page, TableError,
@@ -1718,7 +1720,9 @@ pub fn create_volume(
 /// generation first, [`FsError::NotFound`] if the volume does not exist.
 ///
 /// For tools and tests: the manifest names no session, so nobody waits for
-/// this process to stop serving. A server uses [`open_volume_as`].
+/// this process to stop serving. A server uses [`open_volume_as`]. An error if
+/// the log of a node may hold newer changes: a tool does not decide that they
+/// are lost.
 pub fn open_volume(
     bucket: Arc<dyn Bucket>,
     root: &str,
@@ -1742,7 +1746,8 @@ pub fn open_volume_at(
 }
 
 /// [`open_volume`], or [`open_volume_at`] with a generation, for the process
-/// `session` of the node ([`crate::NodeLease::session`]).
+/// `session` of the node ([`crate::NodeLease::session`]). What becomes of the
+/// mark of a log is in [`MarkFate::of`].
 pub fn open_volume_as(
     bucket: Arc<dyn Bucket>,
     root: &str,
@@ -1750,6 +1755,23 @@ pub fn open_volume_as(
     node_id: &str,
     session: u64,
     gen: Option<u64>,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    let fate = |head: &Manifest| match session {
+        0 => MarkFate::none_of(head),
+        _ => MarkFate::of(head, node_id),
+    };
+    open_volume_with(bucket, root, vol_id, (node_id, session), gen, fate)
+}
+
+/// [`open_volume_as`] for the process `(owner, session)`. `fate` is asked for
+/// exactly the manifest that is followed, before anything is written.
+pub(crate) fn open_volume_with(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    vol_id: &str,
+    (owner, session): (&str, u64),
+    gen: Option<u64>,
+    fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     // Before the look at the head: once this is long ago, the generation
     // after it may have been used and trimmed.
@@ -1765,10 +1787,18 @@ pub fn open_volume_as(
     if !head.writable && gen.is_none_or(|g| g == head.generation) {
         return Err(wrong_format());
     }
+    let how = |head: &Manifest| {
+        Ok(TakeOver {
+            owner,
+            session,
+            numbers: Numbers::Skip,
+            mark: fate(head)?,
+        })
+    };
     // With the ETag the first check of the log need not read the manifest.
     let (m, etag) = match gen {
-        None => log.take_over_tagged(node_id, session),
-        Some(g) => log.take_over_at(node_id, session, g),
+        None => log.take_over_tagged(how),
+        Some(g) => log.take_over_at(g, how),
     }
     .map_err(commit_err)?;
     let dev = Arc::new(

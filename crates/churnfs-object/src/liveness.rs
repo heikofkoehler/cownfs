@@ -89,9 +89,9 @@ use churnfs_core::store::StoreError;
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::local_log::{LastBeat, LogId, Place};
-use crate::manifest::{Manifest, ManifestLog};
+use crate::manifest::{Manifest, ManifestLog, MarkFate};
 use crate::volume::{
-    once_a_minute, open_volume_as, open_volume_read_only, wrong_format, ObjectVolume, Stamp,
+    once_a_minute, open_volume_read_only, open_volume_with, wrong_format, ObjectVolume, Stamp,
 };
 use crate::Bucket;
 
@@ -1401,11 +1401,16 @@ impl<'a> Waiter<'a> {
         Ok(None)
     }
 
-    /// Take the volume over from generation `gen`, which is free.
-    fn take(&self, gen: u64) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
-        let (node, session) = (self.lease.node(), self.lease.session());
+    /// Take the volume over from generation `gen`, which is free. `fate` says
+    /// what becomes of the mark of a log.
+    fn take(
+        &self,
+        gen: u64,
+        fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
+    ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+        let me = (self.lease.node(), self.lease.session());
         let bucket = Arc::clone(self.bucket);
-        let (fs, sink) = open_volume_as(bucket, self.root, self.vol, node, session, Some(gen))?;
+        let (fs, sink) = open_volume_with(bucket, self.root, self.vol, me, Some(gen), fate)?;
         self.lease.add_volume(&sink);
         Ok((fs, sink))
     }
@@ -1415,6 +1420,8 @@ impl<'a> Waiter<'a> {
         // The manifest first. Nobody else can take the volume without writing
         // another one, and the session it names cannot come back.
         let head = self.head()?;
+        // An error if we must not take it: before a session is broken for it.
+        MarkFate::of(&head, self.lease.node()).map_err(io_err)?;
         let gen = head.generation;
         if self.opened.is_none() && !self.can_open(gen)? {
             return Ok(Look::Wait);
@@ -1525,7 +1532,7 @@ pub fn acquire_volume_unless(
                 // The head has moved on.
                 Ok(false) => continue,
                 Err(e) => waiter.trouble(e, &mut note)?,
-                Ok(true) => match waiter.take(gen) {
+                Ok(true) => match waiter.take(gen, |head| MarkFate::of(head, lease.node())) {
                     Ok((fs, sink)) if !sink.is_fenced() => return Ok(Some((fs, sink, why))),
                     // Our session has ended meanwhile.
                     Ok(_) => continue,
@@ -1556,17 +1563,26 @@ pub fn acquire_volume_unless(
 /// the owner's session without watching it. An owner that runs after all loses
 /// all its volumes with its next beat, and may answer reads until then, for
 /// less than `T`.
+///
+/// If the log of a node may hold newer changes, this is an error before anything
+/// is written, unless `accept_loss`.
 pub fn force_volume(
     bucket: &Arc<dyn Bucket>,
     root: &str,
     vol: &str,
     lease: &NodeLease,
+    accept_loss: bool,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     let want = Want::default();
     let mut waiter = Waiter::new(bucket, root, vol, &want, lease)?;
+    let fate = |head: &Manifest| match head.log {
+        Some(_) if accept_loss => Ok(MarkFate::Lost),
+        _ => MarkFate::none_of(head),
+    };
     // A running owner can beat or commit between two of our steps.
     for _ in 0..FORCE_TRIES {
         let head = waiter.head()?;
+        fate(&head).map_err(io_err)?;
         let owner = waiter.owner_of(&head).map_err(io_err)?;
         let ours = (lease.node().to_string(), lease.session());
         if let Some((node, session)) = owner.filter(|o| *o != ours) {
@@ -1586,7 +1602,7 @@ pub fn force_volume(
             }
         }
         if waiter.can_open(head.generation)? {
-            match waiter.take(head.generation) {
+            match waiter.take(head.generation, fate) {
                 Err(FsError::Fenced) => {}
                 taken => return taken,
             }

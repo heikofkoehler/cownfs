@@ -169,6 +169,104 @@ pub struct Loss {
     pub node: String,
 }
 
+/// How a process takes a volume over. See [`Manifest::take`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeOver<'a> {
+    pub owner: &'a str,
+    /// 0 for tools.
+    pub session: u64,
+    pub numbers: Numbers,
+    pub mark: MarkFate,
+}
+
+/// Which numbers of files and snapshots the new owner may give out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Numbers {
+    /// None that the owners before may have given out. Nothing is skipped after
+    /// a manifest with a successor.
+    Skip,
+    /// The newest manifest has every number that was given out. Nobody can know
+    /// that before V2.1.
+    Known,
+}
+
+/// What becomes of the mark of the manifest that is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarkFate {
+    /// There is none.
+    NoMark,
+    /// Everything that the log has is in the bucket: the owner that set the mark
+    /// said so at its end. Not used before 3.36b.
+    Spent,
+    /// This node has the log and will replay it. Not used before 3.36b.
+    Keep,
+    /// Nobody will replay the log: confirmed changes may be lost.
+    Lost,
+    /// This node has the log, but it was damaged or is old: what it has will be
+    /// replayed, and the rest is lost. Not used before 3.36b.
+    KeepAndLost,
+}
+
+impl MarkFate {
+    /// What a server on node `me`, which cannot replay a log, has to do with the
+    /// mark of `head`. An error for a mark of its own node: a build that can
+    /// replay finds everything in the log on this disk, unless this one takes
+    /// the volume over without it.
+    pub fn of(head: &Manifest, me: &str) -> io::Result<MarkFate> {
+        let Some(mark) = &head.log else {
+            return Ok(MarkFate::NoMark);
+        };
+        if head.owner != me {
+            return Ok(MarkFate::Lost);
+        }
+        Err(invalid(format!(
+            "volume {}: the log on this machine has changes up to now that are not in the bucket, \
+             and this build cannot replay them (kept in the bucket: up to {}). Start the newer \
+             build, or let another node take the volume and lose them",
+            head.volume_id,
+            utc(mark.time)
+        )))
+    }
+
+    /// For those who must not lose anything by themselves: an error for any
+    /// mark.
+    pub(crate) fn none_of(head: &Manifest) -> io::Result<MarkFate> {
+        let Some(mark) = &head.log else {
+            return Ok(MarkFate::NoMark);
+        };
+        Err(invalid(format!(
+            "volume {}: the log of node {} may hold changes up to now that are not in the bucket \
+             (kept in the bucket: up to {}). Start the server on {1}, or let the server of another \
+             node take the volume and lose them",
+            head.volume_id,
+            head.owner,
+            utc(mark.time)
+        )))
+    }
+}
+
+/// An error that no later try makes better.
+fn invalid(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+/// `secs` since 1970, for people.
+fn utc(secs: u64) -> String {
+    let (days, secs) = (secs / 86_400, secs % 86_400);
+    // Days in years that begin in March, so that the leap day is the last one
+    // (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms").
+    let z = days + 719_468;
+    let (era, day) = (z / 146_097, z % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * day + 2) / 153;
+    let day = day - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year + era * 400 + u64::from(month <= 2);
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -291,9 +389,38 @@ impl Manifest {
         self.takeover_by(owner, 0)
     }
 
-    /// [`Manifest::takeover`] by the process `session` of node `owner`.
+    /// [`Manifest::takeover`] by the process `session` of node `owner`. Panics
+    /// if there is the mark of a log: [`Manifest::take`] is for that.
     pub fn takeover_by(&self, owner: &str, session: u64) -> Self {
+        self.take(&TakeOver {
+            owner,
+            session,
+            numbers: Numbers::Skip,
+            mark: MarkFate::NoMark,
+        })
+        .expect("a manifest without the mark of a log")
+    }
+
+    /// The manifest of a takeover as `t` says. An error if `t` does not fit the
+    /// mark of this manifest: then nobody has thought about it, and the changes
+    /// in the log would be lost without a word.
+    pub fn take(&self, t: &TakeOver) -> io::Result<Self> {
+        let fits = match (&self.log, t.mark) {
+            (None, fate) => fate == MarkFate::NoMark,
+            (Some(_), MarkFate::NoMark) => false,
+            // Kept by a takeover whose replay was not stored. No session can
+            // say that it is in the bucket.
+            (Some(mark), MarkFate::Spent) => mark.epoch == self.epoch,
+            (Some(_), MarkFate::Keep | MarkFate::Lost | MarkFate::KeepAndLost) => true,
+        };
+        if !fits {
+            return Err(invalid(format!(
+                "volume {}: a takeover with {:?} of a manifest with {:?}",
+                self.volume_id, t.mark, self.log
+            )));
+        }
         let mut m = self.next();
+        let (owner, session) = (t.owner, t.session);
         m.owner = owner.to_string();
         m.session = session;
         m.epoch = self.epoch + 1;
@@ -314,7 +441,7 @@ impl Manifest {
             WrongSkip::Nothing => (0, true),
             WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
         };
-        if skip {
+        if skip && t.numbers == Numbers::Skip {
             m.next_inode = m.next_inode.saturating_add(inodes);
             m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
         }
@@ -334,7 +461,45 @@ impl Manifest {
             m.old_epochs.remove(i.unwrap_or(0));
         }
         m.copy_from = m.generation;
-        m
+        if !matches!(t.mark, MarkFate::Keep | MarkFate::KeepAndLost) {
+            m.log = None;
+        }
+        if let (Some(mark), MarkFate::Lost | MarkFate::KeepAndLost) = (&self.log, t.mark) {
+            let at = crate::gc::now_secs();
+            let open = self.loss.as_ref().filter(|l| l.open);
+            let kept = open.map_or(mark.time, |l| l.kept.min(mark.time));
+            m.loss = Some(Loss {
+                open: true,
+                at,
+                // The clock of the other node may be ahead.
+                kept: kept.min(at),
+                log: mark.log,
+                epoch: mark.epoch,
+                seq: mark.seq,
+                // Only a node with the log keeps a mark, so this is the one that
+                // has it, also if the mark has an older epoch.
+                node: self.owner.clone(),
+            });
+        }
+        Ok(m)
+    }
+
+    /// What to say about a loss after a takeover from `self` gave `next`.
+    fn lost_by(&self, next: &Manifest) -> Option<String> {
+        // If this is a takeover manifest of the same node, nobody may have heard
+        // of it: its answer was lost, or the process died.
+        let taken_by = |m: &Manifest| m.old_epochs.last().map(|o| o.last_gen + 1);
+        let unsaid = self.owner == next.owner && taken_by(self) == Some(self.generation);
+        let loss = next.loss.as_ref().filter(|l| l.open)?;
+        (self.loss != next.loss || unsaid).then(|| {
+            format!(
+                "volume {}: taken over from {}, which may have confirmed changes after {} that \
+                 are lost",
+                self.volume_id,
+                loss.node,
+                utc(loss.kept)
+            )
+        })
     }
 
     /// Check the invariants a single manifest must hold.
@@ -1175,45 +1340,55 @@ impl ManifestLog {
     /// is the same operation. `Fenced` means another taker (or the old
     /// owner) won the generation; the caller backs off.
     pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
-        self.take_over_tagged(owner, 0).map(|(m, _)| m)
+        let (numbers, session) = (Numbers::Skip, 0);
+        self.take_over_tagged(|head| {
+            let mark = MarkFate::none_of(head)?;
+            Ok(TakeOver {
+                owner,
+                session,
+                numbers,
+                mark,
+            })
+        })
+        .map(|(m, _)| m)
     }
 
-    /// [`ManifestLog::take_over`] by the process `session` of `owner`. Also
-    /// returns the ETag of the new manifest.
-    pub(crate) fn take_over_tagged(
+    /// [`ManifestLog::take_over`] as `how` says, which gets exactly the manifest
+    /// that is followed. Also returns the ETag of the new manifest.
+    pub(crate) fn take_over_tagged<'a>(
         &self,
-        owner: &str,
-        session: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
-        self.follow(&head, owner, session)
+        self.follow(&head, how)
     }
 
-    /// Take ownership from generation `gen` exactly: commit `gen + 1`
-    /// naming the process `session` of `owner`. Fails with
+    /// Take ownership from generation `gen` exactly: commit `gen + 1` as `how`
+    /// says, which gets generation `gen`. Fails with
     /// [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
     /// Returns the new manifest and its ETag.
-    pub(crate) fn take_over_at(
+    pub(crate) fn take_over_at<'a>(
         &self,
-        owner: &str,
-        session: u64,
         gen: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
-        self.follow(&head, owner, session)
+        self.follow(&head, how)
     }
 
-    fn follow(
+    fn follow<'a>(
         &self,
         head: &Manifest,
-        owner: &str,
-        session: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
-        let next = head.takeover_by(owner, session);
+        let next = head.take(&how(head)?)?;
         let etag = self.commit_tagged(head, &next)?;
+        if let Some(line) = head.lost_by(&next) {
+            eprintln!("{line}");
+        }
         Ok((next, etag))
     }
 
@@ -1594,6 +1769,131 @@ mod tests {
             ..MARK
         }))
         .unwrap();
+    }
+
+    fn take_as(mark: MarkFate) -> TakeOver<'static> {
+        TakeOver {
+            owner: "node-c",
+            session: 9,
+            numbers: Numbers::Skip,
+            mark,
+        }
+    }
+
+    #[test]
+    fn a_takeover_says_what_becomes_of_the_mark() {
+        use MarkFate::*;
+        let plain = Manifest {
+            log: None,
+            ..marked()
+        };
+        // Kept by a takeover, whose replay was not stored.
+        let mut kept = marked();
+        let mark = kept.log.as_mut().unwrap();
+        (mark.epoch, mark.change) = (2, mark.change - 1);
+        let before = crate::gc::now_secs();
+        for (fate, without, of_old_epoch) in [
+            (NoMark, true, false),
+            (Spent, false, false),
+            (Keep, false, true),
+            (Lost, false, true),
+            (KeepAndLost, false, true),
+        ] {
+            for numbers in [Numbers::Skip, Numbers::Known] {
+                let t = TakeOver {
+                    numbers,
+                    ..take_as(fate)
+                };
+                assert_eq!(plain.take(&t).is_ok(), without, "{fate:?}");
+                assert_eq!(kept.take(&t).is_ok(), of_old_epoch, "{fate:?}");
+                let got = marked().take(&t);
+                assert_eq!(got.is_ok(), fate != NoMark, "{fate:?}");
+                let Ok(next) = got else {
+                    continue;
+                };
+                next.validate().unwrap();
+                next.check_follows(&marked()).unwrap();
+                let keeps = matches!(fate, Keep | KeepAndLost);
+                assert_eq!(next.log, keeps.then_some(MARK));
+                let skipped = numbers == Numbers::Skip;
+                assert_eq!(next.next_inode > marked().next_inode, skipped);
+                assert_eq!(next.next_snap > marked().next_snap, skipped);
+                assert!(next.change_counter > marked().change_counter);
+                if matches!(fate, Spent | Keep) {
+                    assert_eq!(next.loss, marked().loss);
+                    continue;
+                }
+                let loss = next.loss.unwrap();
+                assert!(loss.open && loss.at >= before);
+                assert_eq!((loss.log, loss.epoch, loss.seq), (MARK.log, 3, MARK.seq));
+                assert_eq!((loss.node, loss.kept), (marked().owner, MARK.time));
+            }
+        }
+        assert!(plain.takeover("node-c").log.is_none());
+        assert!(std::panic::catch_unwind(|| marked().takeover("node-c")).is_err());
+
+        // The earlier time counts as long as no grace period has ended.
+        let mut m = marked();
+        m.loss.as_mut().unwrap().kept = 5;
+        assert_eq!(m.take(&take_as(Lost)).unwrap().loss.unwrap().kept, 5);
+        m.loss.as_mut().unwrap().open = false;
+        let loss = m.take(&take_as(Lost)).unwrap().loss.unwrap();
+        assert_eq!(loss.kept, MARK.time);
+        // A clock that is ahead.
+        m.log.as_mut().unwrap().time = u64::MAX;
+        let loss = m.take(&take_as(Lost)).unwrap().loss.unwrap();
+        assert_eq!(loss.kept, loss.at);
+    }
+
+    #[test]
+    fn who_cannot_replay_does_not_take_its_own_mark() {
+        let m = marked();
+        assert_eq!(MarkFate::of(&m, "node-c").unwrap(), MarkFate::Lost);
+        let e = MarkFate::of(&m, &m.owner).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let text = "volume vol-7: the log on this machine has changes up to now that are not in \
+                    the bucket, and this build cannot replay them (kept in the bucket: up to \
+                    2023-11-14 22:16:40 UTC). Start the newer build, or let another node take \
+                    the volume and lose them";
+        assert_eq!(e.to_string(), text);
+        let plain = Manifest { log: None, ..m };
+        assert_eq!(MarkFate::of(&plain, "n").unwrap(), MarkFate::NoMark);
+        assert_eq!(MarkFate::none_of(&plain).unwrap(), MarkFate::NoMark);
+    }
+
+    #[test]
+    fn a_loss_is_said_once() {
+        let mut m = marked();
+        m.loss = None;
+        let lost = m.take(&take_as(MarkFate::Lost)).unwrap();
+        let line = m.lost_by(&lost).unwrap();
+        let after = "which may have confirmed changes after 2023-11-14 22:16:40 UTC that are lost";
+        let want = format!("volume vol-7: taken over from {}, {after}", m.owner);
+        assert_eq!(line, want);
+        // The answer was lost, and the node takes the volume again.
+        let again = lost.take(&take_as(MarkFate::NoMark)).unwrap();
+        assert_eq!(lost.lost_by(&again), Some(line));
+        // After a commit, or by another node, it is old.
+        let other = lost.takeover("node-d");
+        assert_eq!(lost.lost_by(&other), None);
+        let commit = lost.next();
+        assert_eq!(commit.lost_by(&commit.takeover("node-c")), None);
+    }
+
+    #[test]
+    fn times_for_people() {
+        for (secs, text) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00:00 UTC"),
+            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
+            (1_798_761_603, "2027-01-01 00:00:03 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(utc(secs), text);
+        }
+        utc(u64::MAX);
     }
 
     #[test]
