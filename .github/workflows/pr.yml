@@ -59,8 +59,10 @@ jobs:
             cargo test -p churnfs-object $(printf -- ' --test %s' $1)
           }
           case $PART in
-            core) cargo test --workspace --exclude churnfs-bench --exclude churnfs-nfs --exclude churnfs-object ;;
-            nfs) cargo test -p churnfs-nfs -- --skip p4_parallel_reads_scale ;;
+            core)
+              cargo test --workspace --exclude churnfs-bench --exclude churnfs-nfs \
+                --exclude churnfs-object -- --skip p4_parallel_reads_scale ;;
+            nfs) cargo test -p churnfs-nfs ;;
             object-unit)
               cargo test -p churnfs-object --lib --bins
               cargo test -p churnfs-object --doc ;;
