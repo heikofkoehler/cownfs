@@ -523,7 +523,7 @@ if [[ $NS -eq 1 ]]; then
     nsclient "$A_OWNER" --entrypoint bash client-b -c '
       mkdir -p /m && mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 "$CHURNFS_SERVER:/" /m &&
       ls /m/b/xclient > /tmp/now && ls /m/b/.snapshots/before/xclient > /tmp/then &&
-      diff /tmp/then /tmp/now; [[ $? -eq 1 ]] && ! grep "^after-" /tmp/then'
+      cat /tmp/now && grep -q "^after-" /tmp/now && ! grep -q "^after-" /tmp/then'
 
   # Whole-cluster restart: stop every node, start them in another order;
   # both volumes come back with their data.

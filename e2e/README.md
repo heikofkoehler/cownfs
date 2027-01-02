@@ -526,7 +526,7 @@ namespace nodes are reached from the client containers):
 | Port | Service |
 |---|---|
 | 22049 | NFS on `churnfs` (`CHURNFS_HOST_PORT`) |
-| 23049 | Metrics and `/healthz` on `churnfs` (`CHURNFS_METRICS_PORT`); POST is refused. The other servers keep this port on loopback |
+| 23049 | Metrics and `/healthz` on `churnfs` (`CHURNFS_METRICS_PORT`); POST is refused. The namespace nodes open this port to each other, with the token `e2e-tests`; the other servers keep it on loopback |
 | 19000 | RustFS S3 API (`RUSTFS_HOST_PORT`), keys `minioadmin` / `minioadmin` |
 
 `CHURNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.
@@ -561,7 +561,7 @@ Move a volume, see who owns it, split a directory off. Run one-off tools as
 DNS name, so other nodes could refer clients to it instead of the node.
 
 ```sh
-docker compose --profile ns exec ns-1 curl -fsS -X POST \
+docker compose --profile ns exec ns-1 curl -fsS -X POST -H 'Authorization: Bearer e2e-tests' \
     'http://127.0.0.1:3049/move?volume=b&to=ns-3'
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init \
     --cluster s3://churnfs-test/ns-$CHURNFS_RUN/b            # "manifest: ... owner=ns-3"
