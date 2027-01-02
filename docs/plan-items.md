@@ -1270,6 +1270,8 @@ The go decision depends on a tested restore.
 
 object/backup.rs, binary. Into an empty prefix under a new uuid. Test between two RustFS instances, since one bucket on one disk is no backup.
 
+From 4.23: the `change` of the root directory is the generation of the junction table. If that comes back from a backup, the same number can return with other junctions, and a client that has seen it keeps the old names. So say in the manual: mount again after a restore.
+
 *Local log*: a restored volume has a new uuid and no mark, so no log on any node fits it.
 
 From 5.7: it keeps the `name_key` of the original, although its uuid is new. With another key no name is found, and only `churnfs-fsck` shows it. The test looks files up by name.

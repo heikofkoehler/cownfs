@@ -275,15 +275,16 @@ done
 # The kernel takes a mount away that nobody uses for some minutes.
 for c in $clients; do
   docker exec -d "$p-$c" sh -c \
-    'cd /mnt/n2/vol1 && until [ -e /tmp/stop ]; do sleep 1; done; cd / && touch /tmp/left'
+    'cd /mnt/n2/vol1 || exit; until [ -e /tmp/stop ]; do sleep 1; done; cd /; touch /tmp/left'
 done
 # Another number: the kernel has detached the mount, and this has made a new one.
 mounts() {
-  local c n
+  local c n id
   for c in $clients; do
     for n in n1 n2; do
       "$c" stat "/mnt/$n/vol1/." >"$tmp/out"
-      echo "$c $n $("$c" findmnt -n -o ID "/mnt/$n/vol1")"
+      id=$("$c" findmnt -n -o ID "/mnt/$n/vol1") || return
+      echo "$c $n $id"
     done
   done
 }

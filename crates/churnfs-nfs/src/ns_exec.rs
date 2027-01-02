@@ -46,7 +46,6 @@ pub struct ClusterView {
     known: AtomicBool,
     /// None: other nodes' volumes are never referred (tests).
     owners: Option<Arc<Owners>>,
-    /// Change attribute of the root: bumped with the junction table.
     /// When this node read the junctions that it has now.
     changed_secs: AtomicU64,
     started_secs: u64,
@@ -1068,13 +1067,14 @@ impl Session {
 
     fn ns_root_attrs(&self, cl: &ClusterView) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&cl.ns_uuid);
+        let table = cl.table();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
             fileid: ROOT_INO,
             mounted_on: ROOT_INO,
             mode: 0o555,
-            nlink: 2 + cl.table().len() as u32,
+            nlink: 2 + table.len() as u32,
             fsid_major,
             fsid_minor,
             fh: ns_fh_bytes(&cl.ns_uuid).to_vec(),
@@ -1083,7 +1083,7 @@ impl Session {
             atime: cl.started_secs,
             mtime: cl.changed_secs(),
             ctime: cl.changed_secs(),
-            change: cl.change(),
+            change: table.ns().generation,
             space_total: 0,
             space_free: 0,
             files_total: 0,

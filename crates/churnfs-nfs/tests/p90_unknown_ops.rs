@@ -268,6 +268,8 @@ fn the_namespace_root_answers_the_same() {
         address_of: Arc::new(|n: &str| n.to_string()),
     };
     let agent = ClusterAgent::new(config, &mut shared, |_| {}).unwrap();
+    // It reads the junctions.
+    agent.round().unwrap();
     let srv = spawn_shared(shared, [0; 16]);
     every_number(&srv.addr);
     // It is a directory, and what names no file is for the whole server.
