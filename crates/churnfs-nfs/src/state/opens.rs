@@ -9,7 +9,7 @@
 //! so that one that is refused has changed nothing. Nobody hears of the entry
 //! until [`Reserved::confirm`], but it is in the way of others from the start.
 
-use super::clients::{Bucket, Held};
+use super::clients::{Bucket, Held, Kind};
 use super::steps::{ahead, Last};
 use super::table::{next_seqid, of_file, of_volume, ByFile, ById, Key, Other};
 use super::*;
@@ -167,6 +167,21 @@ impl Opens {
         held.has(owner, *other).then_some((named, owner))
     }
 
+    /// What LOCK asks about an open: its file, the number of its owner, that of
+    /// its state ID, and the modes that the client knows of. None also if the
+    /// client knows of none.
+    pub(super) fn for_lock(
+        &self,
+        held: &Held,
+        other: &Other,
+    ) -> Option<(FileKey, u32, u32, Modes)> {
+        let Named::Open { file, .. } = self.named_in(held, other)? else {
+            return None;
+        };
+        let open = *self.files.part(&file.volume).get(&Key::new(file, *other))?;
+        (open.told != Modes(0)).then_some((file, open.owner, open.seqid, open.told))
+    }
+
     /// Takes a state ID and its open, if it has one, out of both tables.
     /// Called with the bucket of its client locked.
     pub(super) fn forget(&self, other: &Other) {
@@ -315,7 +330,7 @@ impl StateManager {
                 return Err(NfsError::Status(NFS4ERR_EXPIRED));
             }
             let mut files = self.opens.files.part(&file.volume);
-            let no = client.held.find(args.owner);
+            let no = client.held.find(Kind::Open, args.owner);
             let (own, rival) = Self::meet(&files, file, clientid, no, modes);
             if let (Some(rival), true) = (rival, claim != Claim::Previous) {
                 drop((files, b));
@@ -328,7 +343,7 @@ impl StateManager {
                 std::thread::yield_now();
                 files = self.opens.files.part(&file.volume);
             }
-            let no = client.held.find_or_add(args.owner);
+            let no = client.held.find_or_add(Kind::Open, args.owner);
             // The same owner opens the same file again: one open, with the
             // modes of both.
             let own = own.filter(|key| client.held.has(no, key.other));
@@ -428,7 +443,8 @@ impl StateManager {
         }
     }
 
-    /// CLOSE: release open state. Byte-range locks are separate and stay.
+    /// CLOSE. The locks whose last LOCK named this open go with it: RFC 7530
+    /// §16.2.4 allows that or an error, with which clients do nothing useful.
     pub fn do_close(&self, mut step: Option<Step>, stateid: &StateId) -> Result<(), NfsError> {
         let (mut b, mut files, key) = self.current_open(step.as_ref(), stateid)?;
         let open = files[&key];
@@ -442,6 +458,8 @@ impl StateManager {
             stateid: stateid.clone(),
             seqid: client.held.owner(open.owner).seqid,
         });
+        // After the record: whoever gets the bytes now has a later one.
+        self.free_locks_of(&mut client.held, open.client, key.file(), key.other);
         drop((files, b));
         logged.wait();
         Ok(())
@@ -524,6 +542,10 @@ impl StateManager {
                     answer: None,
                 },
             });
+            if before.is_none() {
+                // As whoever reads the record does.
+                self.free_locks_of(held, open.client, key.file(), key.other);
+            }
             true
         };
         self.with_open(&id.other, take_back).unwrap_or(false)
@@ -692,7 +714,7 @@ impl StateManager {
         let held = &mut client.held;
         let open = Open {
             client: clientid,
-            owner: held.find_or_add(owner),
+            owner: held.find_or_add(Kind::Open, owner),
             seqid: stateid.seqid,
             modes,
             told: modes,
@@ -724,7 +746,7 @@ impl StateManager {
     }
 
     /// A step that an owner made in another process.
-    fn apply_step(&self, held: &mut Held, no: u32, seqid: u32, last: Last) {
+    pub(super) fn apply_step(&self, held: &mut Held, no: u32, seqid: u32, last: Last) {
         self.end_repeat(held.set_last(no, seqid, last));
         held.came_from_elsewhere(no);
     }
@@ -759,6 +781,7 @@ impl StateManager {
                 self.apply_step(held, no, seqid, last);
             }
             self.drop_open(held, other, open, closed);
+            self.free_locks_of(held, open.client, key.file(), other);
         });
     }
 }

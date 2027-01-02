@@ -13,7 +13,7 @@ use crate::nfs4::{
 };
 use crate::perm;
 use crate::state::{
-    Answer, Begun, Claim, LockArgs, OpenAnswer, OpenArgs, Opened, Reserved, Step,
+    Answer, Begun, Claim, LockArgs, Locker, OpenAnswer, OpenArgs, Opened, Reserved, Step,
     OPEN4_SHARE_ACCESS_WRITE,
 };
 use crate::xdr::Writer;
@@ -469,50 +469,21 @@ impl Session {
         let Some(locktype) = base_lock_type(locktype) else {
             return OpResult::err(OP_LOCK, NFS4ERR_INVAL);
         };
-        // Length u64::MAX means to end of file.
-        if length == 0 || (length != u64::MAX && offset.checked_add(length).is_none()) {
-            return OpResult::err(OP_LOCK, NFS4ERR_INVAL);
-        }
-        // Attribute the lock to a client. For reclaim, the open_stateid is
-        // pre-restart and unresolvable, so the lock_owner's clientid (on the
-        // wire per RFC 7530) is authoritative. Otherwise resolve via the
-        // open stateid.
-        let (lock_clientid, lock_owner_bytes) = lock_owner;
-        let clientid = if reclaim {
-            if !new_lock_owner {
-                // Reclaim is only meaningful for a new lock owner.
-                return OpResult::err(OP_LOCK, NFS4ERR_INVAL);
-            }
-            *lock_clientid
-        } else {
-            match self.shared.state.find_open(open_stateid) {
-                Some(o) => o.clientid,
-                None => {
-                    // An existing lock owner names its lock instead, which is
-                    // not looked up yet.
-                    let named = if new_lock_owner {
-                        open_stateid
-                    } else {
-                        lock_stateid
-                    };
-                    return OpResult::err(OP_LOCK, self.shared.state.missing_state(named));
-                }
-            }
-        };
-        let open_st = if new_lock_owner && !reclaim {
-            Some(open_stateid)
-        } else {
-            None
+        let locker = match new_lock_owner {
+            true => Locker::New {
+                open: open_stateid,
+                client: self.session41.is_none().then_some(lock_owner.0),
+                owner: &lock_owner.1,
+                seqid: lock_seqid,
+            },
+            false => Locker::Existing(lock_stateid),
         };
         let args = LockArgs {
-            client: clientid,
-            owner: lock_owner_bytes,
-            seqid: lock_seqid,
+            locker,
             file: self.key(file_ino),
             locktype,
             offset,
             length,
-            open: open_st,
             reclaim,
         };
         match self.shared.state.lock(step, args) {
@@ -539,13 +510,17 @@ impl Session {
 
     pub(super) fn op_locku(
         &mut self,
-        _locktype: u32,
-        seqid: u32,
+        begun: Begun<'_>,
         stateid: &StateId,
         offset: u64,
         length: u64,
     ) -> OpResult {
-        match self.shared.state.unlock(stateid, seqid, offset, length) {
+        let done = match begun.step() {
+            Ok(step) => self.shared.state.unlock(step, stateid, offset, length),
+            Err(Answer::State(first)) => Ok(first),
+            Err(_) => Err(NfsError::Status(NFS4ERR_SERVERFAULT)),
+        };
+        match done {
             Ok(sid) => {
                 let mut w = Writer::new();
                 sid.encode(&mut w);

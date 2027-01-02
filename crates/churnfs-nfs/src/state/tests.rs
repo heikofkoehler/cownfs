@@ -33,26 +33,60 @@ fn is_shared(sm: &StateManager, client: u64, owner: &[u8], ino: u64, modes: (u32
     }
 }
 
-/// A LOCK that names no open.
-fn range(
+/// A lock owner that is new, or begins again with this number.
+fn new_owner<'a>(open: &'a StateId, owner: &'a [u8], seqid: u32) -> Locker<'a> {
+    Locker::New {
+        open,
+        client: None,
+        owner,
+        seqid,
+    }
+}
+
+fn range(locker: Locker, file: FileKey, locktype: u32, offset: u64, length: u64) -> LockArgs {
+    LockArgs {
+        locker,
+        file,
+        locktype,
+        offset,
+        length,
+        reclaim: false,
+    }
+}
+
+/// The open that the client has of this file, or makes now.
+fn open_of(sm: &StateManager, client: u64, file: FileKey) -> Result<StateId, NfsError> {
+    let opens = sm.opens_of(&file.volume);
+    let has = opens
+        .into_iter()
+        .find(|o| (o.clientid, o.file) == (client, file));
+    let open = match has {
+        Some(open) => open,
+        None => {
+            let owner = format!("{file:?}").into_bytes();
+            sm.open(1, client, owner, file, 3, 0, false)?
+        }
+    };
+    Ok(open.stateid)
+}
+
+/// A LOCK without a step, as in NFSv4.1. It opens the file if that is needed.
+fn lock_at(
+    sm: &StateManager,
     client: u64,
     owner: &[u8],
     file: FileKey,
     locktype: u32,
     offset: u64,
     length: u64,
-) -> LockArgs<'_> {
-    LockArgs {
-        client,
-        owner,
-        seqid: 0,
-        file,
-        locktype,
-        offset,
-        length,
-        open: None,
-        reclaim: false,
-    }
+) -> Result<StateId, NfsError> {
+    let open = open_of(sm, client, file)?;
+    let locker = new_owner(&open, owner, 0);
+    sm.lock(None, range(locker, file, locktype, offset, length))
+}
+
+fn status<T>(status: u32) -> Result<T, NfsError> {
+    Err(NfsError::Status(status))
 }
 
 /// Registers a client and confirms it.
@@ -94,7 +128,7 @@ fn a_late_renew_counts_until_the_state_is_reaped() {
     let cid = client(&sm, [1u8; 8], b"test".to_vec());
     let open = |n| sm.open(n, cid, b"owner".to_vec(), key(1), 3, 0, false);
     open(1).unwrap();
-    let lock = || sm.lock(None, range(cid, b"l", key(1), 2, 0, 9));
+    let lock = || lock_at(&sm, cid, b"l", key(1), 2, 0, 9);
     lock().unwrap();
     for late in 0..3 {
         expire(&sm, cid);
@@ -174,21 +208,23 @@ fn a_conflict_frees_what_expired_clients_hold() {
             cid
         })
         .collect();
-    let lock = |c: u64, kind| sm.lock(None, range(c, b"l", key(1), kind, 0, 9));
-    let open = |c: u64, deny| sm.open(1, c, b"o".to_vec(), key(1), 1, deny, false);
+    let lock = |c: u64, kind| lock_at(&sm, c, b"l", key(1), kind, 0, 9);
+    let open = |n, c: u64, deny| sm.open(n, c, b"o".to_vec(), key(1), 3, deny, false);
     // Three readers share a lock, the fourth client wants to write.
     for &c in &clients[..3] {
+        open(1, c, 0).unwrap();
         lock(c, 1).unwrap();
-        open(c, 0).unwrap();
     }
+    let waits = open(1, clients[3], 0).unwrap();
     expire(&sm, clients[0]);
     expire(&sm, clients[1]);
     assert!(lock(clients[3], 2).is_err(), "the third is alive");
+    sm.close(&waits.stateid, 2).unwrap();
     expire(&sm, clients[2]);
-    assert!(open(clients[3], 3).is_ok());
+    assert!(open(3, clients[3], 3).is_ok());
     assert!(lock(clients[3], 2).is_ok());
     for &c in &clients[..3] {
-        assert!(sm.renew(c).is_err() && lock(c, 1).is_err() && open(c, 0).is_err());
+        assert!(sm.renew(c).is_err() && lock(c, 1).is_err() && open(2, c, 0).is_err());
     }
 }
 
@@ -244,39 +280,12 @@ fn lock_conflict() {
     let sm = StateManager::new();
     let cid1 = client(&sm, [1u8; 8], b"c1".to_vec());
     let cid2 = client(&sm, [2u8; 8], b"c2".to_vec());
-    let o1 = sm
-        .open(1, cid1, b"o1".to_vec(), key(1), 3, 0, false)
-        .unwrap();
-    let o2 = sm
-        .open(1, cid2, b"o2".to_vec(), key(1), 3, 0, false)
-        .unwrap();
     // c1 locks [0,1000) WRITE.
-    sm.lock(
-        None,
-        LockArgs {
-            open: Some(&o1.stateid),
-            ..range(cid1, b"l1", key(1), 2, 0, 1000)
-        },
-    )
-    .unwrap();
+    lock_at(&sm, cid1, b"l1", key(1), 2, 0, 1000).unwrap();
     // c2 tries overlapping [500,1500) — should fail.
-    let res = sm.lock(
-        None,
-        LockArgs {
-            open: Some(&o2.stateid),
-            ..range(cid2, b"l2", key(1), 2, 500, 1000)
-        },
-    );
-    assert!(res.is_err());
+    assert!(lock_at(&sm, cid2, b"l2", key(1), 2, 500, 1000).is_err());
     // c2 locks non-overlapping [2000,3000) — should succeed.
-    sm.lock(
-        None,
-        LockArgs {
-            open: Some(&o2.stateid),
-            ..range(cid2, b"l2", key(1), 2, 2000, 1000)
-        },
-    )
-    .unwrap();
+    lock_at(&sm, cid2, b"l2", key(1), 2, 2000, 1000).unwrap();
 }
 
 /// Logs written before the blocking types were normalized hold
@@ -302,9 +311,7 @@ fn replayed_blocking_lock_conflicts() {
         seqid: 0,
         open: [0; 12],
     }));
-    let err = sm
-        .lock(None, range(cid, b"l2", key(1), 1, 500, 1000))
-        .unwrap_err();
+    let err = lock_at(&sm, cid, b"l2", key(1), 1, 500, 1000).unwrap_err();
     assert_eq!(
         err,
         NfsError::LockDenied(LockDenied {
@@ -728,7 +735,7 @@ fn a_replay_leaves_no_state_of_an_earlier_start() {
     let from = StateManager::new();
     let cid = client(&from, [1; 8], b"x".to_vec());
     open_one(&from, cid, 1).unwrap();
-    from.lock(None, range(cid, b"l", key(5), 2, 0, 9)).unwrap();
+    lock_at(&from, cid, b"l", key(5), 2, 0, 9).unwrap();
     let records = from.export_records();
     assert_eq!(records.len(), 3);
 
@@ -799,7 +806,7 @@ fn agrees_with_itself(sm: &StateManager) {
         for (id, c) in &b.clients {
             assert_eq!(StateManager::bucket_idx(*id), idx);
             assert!(names.by_name[&c.name].clients.contains(id));
-            locks += c.held.all_locks().count();
+            locks += c.held.locks.len();
             let (o, c) = sm.check_held(*id, &c.held);
             (opens, closed) = (opens + o, closed + c);
         }
@@ -916,8 +923,7 @@ fn clients_follow_the_rfc() {
                     let got = if rand(2) == 0 {
                         sm.open(1, id, owner, key(step), 3, 0, false).map(drop)
                     } else {
-                        sm.lock(None, range(id, &owner, key(step), 2, 0, 9))
-                            .map(drop)
+                        lock_at(&sm, id, &owner, key(step), 2, 0, 9).map(drop)
                     };
                     match confirmed.iter_mut().find(|c| c.id == id) {
                         Some(c) => {
@@ -1076,33 +1082,41 @@ fn grace_lock_reclaim_rules() {
     let sm = StateManager::new();
     sm.enter_grace_period();
     let cid = confirmed_client(&sm, b"c1");
-    // Reclaim lock during grace: granted without open_stateid validation
-    // (pre-restart stateids are unresolvable).
-    sm.lock(
-        None,
-        LockArgs {
+    let reclaim = |n, locker: Locker, offset| {
+        let args = range(locker, key(7), 2, offset, 9);
+        let args = LockArgs {
             reclaim: true,
-            ..range(cid, b"l", key(7), 2, 0, 100)
-        },
-    )
-    .unwrap();
-    // New lock during grace: rejected.
-    let err = sm
-        .lock(None, range(cid, b"l2", key(7), 2, 200, 100))
-        .unwrap_err();
-    assert_eq!(err, NfsError::Status(NFS4ERR_GRACE));
+            ..args
+        };
+        sm.lock_step(n, args)
+    };
+    // The open comes first: nothing is given to who names none.
+    for other in [[0; 12], *b"abcdefghijkl"] {
+        let open = StateId { seqid: 0, other };
+        let got = reclaim(1, new_owner(&open, b"l", 1), 0);
+        assert!(got.is_err(), "{got:?}");
+    }
+    let open = sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, true).unwrap();
+    let open = open.stateid;
+    // The first range with the open, the others with the lock.
+    let id = reclaim(2, new_owner(&open, b"l", 5), 0).unwrap();
+    let id = reclaim(6, Locker::Existing(&id), 20).unwrap();
+    assert_eq!(id.seqid, 1);
+    // Without the flag it is a new lock.
+    let more = |n, offset| sm.lock_step(n, range(Locker::Existing(&id), key(7), 2, offset, 9));
+    assert_eq!(more(7, 40), status(NFS4ERR_GRACE));
+    let new = range(new_owner(&open, b"l2", 1), key(7), 2, 60, 9);
+    assert_eq!(sm.lock_step(3, new), status(NFS4ERR_GRACE));
     sm.exit_grace_period();
-    // Reclaim after grace: rejected.
-    let err = sm
-        .lock(
-            None,
-            LockArgs {
-                reclaim: true,
-                ..range(cid, b"l3", key(7), 2, 300, 100)
-            },
-        )
-        .unwrap_err();
-    assert_eq!(err, NfsError::Status(NFS4ERR_NO_GRACE));
+    let late = new_owner(&open, b"l3", 1);
+    assert_eq!(reclaim(3, late, 80), status(NFS4ERR_NO_GRACE));
+    let late = reclaim(7, Locker::Existing(&id), 80);
+    assert_eq!(late, status(NFS4ERR_NO_GRACE));
+    more(7, 40).unwrap();
+    let held = sm.locks_of(&key(7).volume);
+    let held: Vec<_> = held.iter().map(|l| (l.offset, l.length)).collect();
+    assert_eq!(held, [(0, 9), (20, 9), (40, 9)]);
+    agrees_with_itself(&sm);
 }
 
 #[test]
@@ -1184,13 +1198,14 @@ fn volumes_do_not_conflict() {
         },
     );
     // c1 has X/7 open and denies everybody else everything.
-    sm.open(1, c1, b"o".to_vec(), x, 3, 3, false).unwrap();
+    let all = sm.open(1, c1, b"o".to_vec(), x, 3, 3, false).unwrap();
     assert!(sm.open(1, c2, b"o".to_vec(), x, 1, 0, false).is_err());
     sm.open(1, c2, b"o".to_vec(), y, 3, 3, false).unwrap();
-    sm.lock(None, range(c1, b"l", x, WRITE_LT, 0, 100)).unwrap();
-    let denied = sm.lock(None, range(c2, b"l", x, WRITE_LT, 0, 100));
-    assert!(matches!(denied, Err(NfsError::LockDenied(_))));
-    sm.lock(None, range(c2, b"l", y, WRITE_LT, 0, 100)).unwrap();
+    sm.close(&all.stateid, 2).unwrap();
+    let lock = |c, file| lock_at(&sm, c, b"l", file, WRITE_LT, 0, 100);
+    lock(c1, x).unwrap();
+    assert!(matches!(lock(c2, x), Err(NfsError::LockDenied(_))));
+    lock(c2, y).unwrap();
 }
 
 /// The WAL, the tail stream and the state a move hands over hold these bytes.
@@ -1207,7 +1222,7 @@ fn record_bytes() {
         ino: 0x99aabbccddeeff00,
     };
     let owner = b"own".to_vec();
-    let records: [(StateLogRecord, &[u8]); 8] = [
+    let records: [(StateLogRecord, &[u8]); 9] = [
         (
             StateLogRecord::ClientConfirmed {
                 clientid,
@@ -1276,6 +1291,24 @@ fn record_bytes() {
             b"\x05\x01\x02\x03\x04abcdefghijkl\0\0\0\x01\0\0\0\0\0\0\0\x07",
         ),
         (
+            // The owner has the lock and no range.
+            StateLogRecord::Lock(LockRecord {
+                clientid,
+                owner: owner.clone(),
+                file,
+                offset: 0,
+                length: 0,
+                locktype: 1,
+                stateid: stateid.clone(),
+                seqid: 5,
+                open: *b"mnopqrstuvwx",
+            }),
+            b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
+              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
+              \x01\x02\x03\x04abcdefghijkl\0\0\0\x05mnopqrstuvwx",
+        ),
+        (
             StateLogRecord::Lock(LockRecord {
                 clientid,
                 owner,
@@ -1303,7 +1336,7 @@ fn record_bytes() {
               \0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\x03",
         ),
     ];
-    assert_eq!(STATE_VERSION, 4);
+    assert_eq!(STATE_VERSION, 5);
     for (rec, bytes) in records {
         assert_eq!(rec.encode(), bytes, "{rec:?}");
         let (back, used) = StateLogRecord::decode(bytes).unwrap();
@@ -2140,11 +2173,11 @@ fn opens_follow_their_owners() {
                 }
                 Ask::Lock(_, r) => {
                     let lock_owner = [round, turn, *r as u32].map(u32::to_be_bytes).concat();
-                    let (at, file) = (*r, key(50 + r));
-                    let args = LockArgs {
-                        open: Some(&id),
-                        ..range(cid, &lock_owner, file, 1, at, 1)
-                    };
+                    // A byte of its own, with a type that the open allows.
+                    let (ino, access) = open.map_or((0, 1), |i| (opens[i].ino, opens[i].modes().0));
+                    let kind = if access & 1 != 0 { 1 } else { 2 };
+                    let locker = new_owner(&id, &lock_owner, *r as u32);
+                    let args = range(locker, key(ino), kind, 4 * turn as u64 + r, 1);
                     let got = sm.lock(Some(step), args);
                     assert_eq!(got.is_ok(), open.is_some());
                     done = got.ok().map(Some);
@@ -2291,15 +2324,16 @@ fn a_step_of_a_client_that_was_replaced_changes_nothing() {
 
 // --- Byte-range locks (item 4.6) ---
 
-/// Random LOCKs and LOCKUs against a table of bytes, where the last one stands
-/// for all behind it. At each step a replay of the log has the same locks, and
-/// so has the next node after a move.
+/// Random LOCKs, LOCKUs and CLOSEs against a table of bytes, where the last one
+/// stands for all behind it. At each step a replay of the log has the same
+/// locks, and so has the next node after a move.
 #[test]
 fn locks_follow_a_table_of_bytes() {
     const BYTES: u64 = 24;
     type Bytes = [u32; BYTES as usize + 1];
-    /// By owner, of which each client has two, and file.
-    type Table = HashMap<(usize, usize), (StateId, Bytes)>;
+    /// The state ID of a lock, its bytes, and the open owner whose open it goes
+    /// with. By owner, of which each client has two, and file.
+    type Table = HashMap<(usize, usize), (StateId, Bytes, usize)>;
     let covers = |offset: u64, length: u64| {
         let end = offset.saturating_add(length).min(BYTES + 1);
         offset as usize..end as usize
@@ -2323,7 +2357,7 @@ fn locks_follow_a_table_of_bytes() {
         all.sort_by_key(|l| (l.stateid.other, l.offset));
         all
     };
-    let (mut granted, mut denied, mut split) = (0, 0, 0);
+    let mut seen: HashMap<&str, u32> = HashMap::new();
     for _ in 0..200 {
         let mut sm = StateManager::new();
         sm.keep_log();
@@ -2334,47 +2368,99 @@ fn locks_follow_a_table_of_bytes() {
             client(sm, [starts; 8], vec![n])
         };
         let mut clients = [0, 1, 2].map(|n| start(&sm, n));
-        // The number of the last step of each owner.
-        let mut numbers = [0u32; 6];
+        // An open owner and a lock owner have the same name. The number of the
+        // last step of each, and for lock owners that of the last one in the log.
+        let (mut of_opens, mut of_locks, mut logged) = ([0u32; 6], [0u32; 6], [0u32; 6]);
+        let mut opens: HashMap<(usize, usize), StateId> = HashMap::new();
         let mut table = Table::new();
+        // A client whose lease has ended, while its locks are still there.
+        let mut late: Option<usize> = None;
         for _ in 0..100 {
-            let owner = rand(6) as usize;
+            let owner = match late {
+                Some(gone) => (2 * gone + 2) % 6,
+                None => rand(6) as usize,
+            };
             let (cid, name) = (clients[owner / 2], [owner as u8 % 2]);
             let f = rand(2) as usize;
-            let offset = rand(BYTES);
-            let length = match rand(4) {
+            let mut offset = rand(BYTES);
+            let mut length = match rand(4) {
                 0 => u64::MAX,
                 _ => 1 + rand(BYTES - offset),
             };
+            if late.is_some() {
+                (offset, length) = (0, u64::MAX);
+            }
             let bytes = covers(offset, length);
-            match rand(20) {
+            let action = match late {
+                Some(_) => 0,
+                None => rand(22),
+            };
+            match action {
                 0..=11 => {
                     let kind = 1 + rand(2) as u32;
-                    let conflicts = |((o, g), (_, has)): (&(usize, usize), &(StateId, Bytes))| {
+                    let conflicts = |((o, g), (_, has, _)): (&(usize, usize), &_)| {
+                        let has: &Bytes = has;
                         let both = |b: &u32| *b != 0 && (*b == 2 || kind == 2);
                         *o != owner && *g == f && has[bytes.clone()].iter().any(both)
                     };
                     let refused = table.iter().any(conflicts);
-                    let seqid = rand(1 << 32) as u32;
-                    let args = range(cid, &name, files[f], kind, offset, length);
-                    match sm.lock(None, LockArgs { seqid, ..args }) {
+                    let known = table.get(&(owner, f)).cloned();
+                    let known = known.filter(|_| rand(2) == 0);
+                    let mut via = None;
+                    let got = if let Some((id, ..)) = &known {
+                        let n = of_locks[owner].wrapping_add(1);
+                        of_locks[owner] = n;
+                        let lock = |id: &StateId| {
+                            let locker = Locker::Existing(id);
+                            sm.lock_step(n, range(locker, files[f], kind, offset, length))
+                        };
+                        let with = |d: u32| StateId {
+                            seqid: id.seqid.wrapping_add(d),
+                            ..id.clone()
+                        };
+                        assert_eq!(lock(&with(u32::MAX)), status(NFS4ERR_OLD_STATEID));
+                        assert_eq!(lock(&with(1)), status(NFS4ERR_BAD_STATEID));
+                        *seen.entry("existing").or_default() += 1;
+                        lock(id)
+                    } else {
+                        // Also with the open of the other owner of this client.
+                        let by = if rand(4) == 0 { owner ^ 1 } else { owner };
+                        let mut next = || {
+                            of_opens[by] = of_opens[by].wrapping_add(1);
+                            of_opens[by]
+                        };
+                        let open = opens.entry((by, f)).or_insert_with(|| {
+                            let name = vec![by as u8 % 2];
+                            let open = sm.open(next(), cid, name, files[f], 3, 0, false);
+                            open.unwrap().stateid
+                        });
+                        let first = rand(1 << 32) as u32;
+                        let locker = new_owner(open, &name, first);
+                        let args = range(locker, files[f], kind, offset, length);
+                        let got = sm.lock_step(next(), args);
+                        if got.is_ok() {
+                            (via, of_locks[owner]) = (Some(by), first);
+                        }
+                        got
+                    };
+                    match got {
                         Ok(id) => {
                             assert!(!refused);
-                            granted += 1;
-                            numbers[owner] = seqid;
-                            let new = (id.clone(), [0; BYTES as usize + 1]);
+                            *seen.entry("granted").or_default() += 1;
+                            logged[owner] = of_locks[owner];
+                            let new = (id.clone(), [0; BYTES as usize + 1], owner);
                             let is_new = !table.contains_key(&(owner, f));
-                            let (was, has) = table.entry((owner, f)).or_insert(new);
+                            let (was, has, open) = table.entry((owner, f)).or_insert(new);
                             assert!(is_new || id.seqid == was.seqid + 1);
                             assert_eq!(id.other, was.other);
-                            *was = id;
+                            (*was, *open) = (id, via.unwrap_or(*open));
                             has[bytes].fill(kind);
                         }
                         Err(NfsError::LockDenied(d)) => {
                             assert!(refused);
-                            denied += 1;
+                            *seen.entry("denied").or_default() += 1;
                             let holder = clients.iter().position(|c| *c == d.clientid).unwrap();
-                            let (_, has) = &table[&(2 * holder + d.owner[0] as usize, f)];
+                            let (_, has, _) = &table[&(2 * holder + d.owner[0] as usize, f)];
                             let found = covers(d.offset, d.length);
                             assert!(found.start < bytes.end && bytes.start < found.end);
                             assert!(has[found].iter().all(|b| *b == d.locktype));
@@ -2384,47 +2470,45 @@ fn locks_follow_a_table_of_bytes() {
                     }
                 }
                 12..=17 => {
-                    let Some((id, has)) = table.get_mut(&(owner, f)) else {
+                    let Some((id, has, _)) = table.get_mut(&(owner, f)) else {
                         continue;
                     };
                     let old = id.clone();
-                    let n = numbers[owner].wrapping_add(1);
-                    let unlock = |id, n| sm.unlock(id, n, offset, length);
-                    let status = |s| Err(NfsError::Status(s));
-                    assert_eq!(unlock(&old, n.wrapping_add(1)), status(NFS4ERR_BAD_SEQID));
+                    let n = of_locks[owner].wrapping_add(1);
+                    let unlock = |id, n| sm.unlock_step(n, id, offset, length);
+                    let far = n.wrapping_sub(3);
+                    assert_eq!(unlock(&old, far), status(NFS4ERR_BAD_SEQID));
                     *id = unlock(&old, n).unwrap();
-                    numbers[owner] = n;
                     assert_eq!((id.seqid, id.other), (old.seqid + 1, old.other));
                     has[bytes].fill(0);
                     let runs = has.chunk_by(|a, b| a == b).filter(|run| run[0] != 0);
-                    split += (runs.count() > 1) as u32;
-                    if has.iter().all(|b| *b == 0) {
-                        table.remove(&(owner, f));
-                        assert_eq!(unlock(&old, n), status(NFS4ERR_EXPIRED));
-                    } else {
-                        // The reply was lost; and a wrong state ID.
-                        assert_eq!(unlock(&old, n).as_ref(), Ok(&*id));
-                        let next = n.wrapping_add(1);
-                        assert_eq!(unlock(&old, next), status(NFS4ERR_OLD_STATEID));
-                    }
+                    *seen.entry("split").or_default() += (runs.count() > 1) as u32;
+                    *seen.entry("empty").or_default() += has.iter().all(|b| *b == 0) as u32;
+                    // The reply was lost; and a wrong state ID.
+                    assert_eq!(unlock(&old, n).as_ref(), Ok(&*id));
+                    let next = n.wrapping_add(1);
+                    assert_eq!(unlock(&old, next), status(NFS4ERR_OLD_STATEID));
+                    (of_locks[owner], logged[owner]) = (next, n);
                 }
                 18 => {
-                    // A client goes, here or because it is in the way.
+                    let Some(open) = opens.remove(&(owner, f)) else {
+                        continue;
+                    };
+                    of_opens[owner] = of_opens[owner].wrapping_add(1);
+                    sm.close(&open, of_opens[owner]).unwrap();
+                    let before = table.len();
+                    table.retain(|(_, g), (_, _, by)| (*g, *by) != (f, owner));
+                    *seen.entry("closed").or_default() += (before - table.len()) as u32;
+                }
+                19 => {
+                    // The lease of a client ends, and the next LOCK is that of
+                    // another one for the whole file.
                     let gone = rand(3) as usize;
                     expire(&sm, clients[gone]);
                     table.retain(|(o, _), _| o / 2 != gone);
-                    if rand(2) == 0 {
-                        let other = clients[(gone + 1) % 3];
-                        let args = range(other, b"all", files[f], 2, 0, u64::MAX);
-                        let free = table.keys().all(|(_, g)| *g != f);
-                        let got = sm.lock(None, args);
-                        assert_eq!(got.is_ok(), free);
-                        if let Ok(id) = got {
-                            sm.unlock(&id, 1, 0, u64::MAX).unwrap();
-                        }
-                    }
-                    sm.reap_expired();
-                    clients[gone] = start(&sm, gone as u8);
+                    opens.retain(|(o, _), _| o / 2 != gone);
+                    late = Some(gone);
+                    continue;
                 }
                 _ => {
                     // The next node has the same, and goes on.
@@ -2437,47 +2521,55 @@ fn locks_follow_a_table_of_bytes() {
                     agrees_with_itself(&next);
                     assert_eq!(all(&next), all(&sm));
                     next.keep_log();
+                    logged = of_locks;
                     (sm, standby, followed) = (next, log, 1);
                 }
+            }
+            if let Some(gone) = late.take() {
+                sm.reap_expired();
+                clients[gone] = start(&sm, gone as u8);
             }
             for (seq, record) in sm.log_since(followed).unwrap().0 {
                 standby.apply_record(&record);
                 followed = seq + 1;
             }
-            let locks = all(&sm);
-            assert_eq!(all(&standby), locks);
             agrees_with_itself(&sm);
             agrees_with_itself(&standby);
-
-            let mut found = Table::new();
-            let mut ranges = 0;
-            for l in &locks {
-                let client = clients.iter().position(|c| *c == l.clientid).unwrap();
-                let owner = 2 * client + l.owner[0] as usize;
-                let f = files.iter().position(|f| *f == l.file).unwrap();
-                let new = (l.stateid.clone(), [0; BYTES as usize + 1]);
-                let (id, has) = found.entry((owner, f)).or_insert(new);
-                assert_eq!((&*id, l.seqid), (&l.stateid, numbers[owner]));
-                has[covers(l.offset, l.length)].fill(l.locktype);
-                ranges += 1;
+            for (sm, numbers) in [(&sm, &of_locks), (&standby, &logged)] {
+                let mut found = Table::new();
+                let mut ranges = 0;
+                for l in &all(sm) {
+                    let client = clients.iter().position(|c| *c == l.clientid).unwrap();
+                    let owner = 2 * client + l.owner[0] as usize;
+                    let f = files.iter().position(|f| *f == l.file).unwrap();
+                    let by = opens.iter().find(|(_, id)| id.other == l.open);
+                    let by = by.expect("a lock without an open").0 .0;
+                    let new = (l.stateid.clone(), [0; BYTES as usize + 1], by);
+                    let (id, has, _) = found.entry((owner, f)).or_insert(new);
+                    assert_eq!((&*id, l.seqid), (&l.stateid, numbers[owner]));
+                    has[covers(l.offset, l.length)].fill(l.locktype);
+                    ranges += (l.length > 0) as usize;
+                }
+                assert_eq!(found, table);
+                // And none is in two parts that could be one.
+                let runs = |(_, has, _): &(StateId, Bytes, usize)| {
+                    let runs = has.chunk_by(|a, b| a == b);
+                    runs.filter(|run| run[0] != 0).count()
+                };
+                assert_eq!(table.values().map(runs).sum::<usize>(), ranges);
             }
-            assert_eq!(found, table);
-            // And none is in two parts that could be one.
-            let runs = |(_, has): &(StateId, Bytes)| {
-                let runs = has.chunk_by(|a, b| a == b);
-                runs.filter(|run| run[0] != 0).count()
-            };
-            assert_eq!(table.values().map(runs).sum::<usize>(), ranges);
         }
-        for ((owner, _), (id, _)) in table {
-            numbers[owner] = numbers[owner].wrapping_add(1);
-            sm.unlock(&id, numbers[owner], 0, u64::MAX).unwrap();
+        sm.reap_expired();
+        for ((owner, _), open) in opens {
+            of_opens[owner] = of_opens[owner].wrapping_add(1);
+            sm.close(&open, of_opens[owner]).unwrap();
         }
         assert_eq!(sm.locks.count(), (0, 0));
+        agrees_with_itself(&sm);
         assert!(clients.iter().all(|c| !sm.client_has_state(*c)));
     }
-    for n in [granted, denied, split] {
-        assert!(n > 300, "{granted} {denied} {split}");
+    for what in ["granted", "existing", "denied", "split", "empty", "closed"] {
+        assert!(seen[what] > 300, "{seen:?}");
     }
 }
 
@@ -2487,18 +2579,16 @@ fn ranges_at_the_last_bytes() {
     let sm = StateManager::new();
     let [a, b] = [1, 2].map(|n| client(&sm, [n; 8], vec![n]));
     let last = u64::MAX;
-    let lock = |c, offset, length| sm.lock(None, range(c, b"l", key(1), 2, offset, length));
+    let lock = |c, offset, length| lock_at(&sm, c, b"l", key(1), 2, offset, length);
     let id = lock(a, last - 1, 1).unwrap();
     assert!(lock(b, 0, last - 1).is_ok());
     assert!(lock(b, last, last).is_ok());
     assert!(lock(b, last - 1, last).is_err());
-    sm.unlock(&id, 1, last - 1, 1).unwrap();
+    sm.unlock(None, &id, last - 1, 1).unwrap();
     assert!(lock(b, last - 1, 1).is_ok());
     let found = sm.locks_of(&key(1).volume);
-    assert_eq!(
-        (found.len(), found[0].offset, found[0].length),
-        (1, 0, last)
-    );
+    let found = found.iter().map(|l| (l.clientid, l.offset, l.length));
+    assert_eq!(found.collect::<Vec<_>>(), [(a, 0, 0), (b, 0, last)]);
 }
 
 /// LOCK and LOCKU look at the locks of their file and at no other client:
@@ -2509,9 +2599,9 @@ fn a_lock_looks_at_no_other_client() {
     let me = client(&sm, [1; 8], b"me".to_vec());
     for n in 0..1_000u64 {
         let other = client(&sm, [1; 8], n.to_be_bytes().to_vec());
-        let args = range(other, b"l", key(100 + n), 2, 0, 9);
-        sm.lock(None, args).unwrap();
+        lock_at(&sm, other, b"l", key(100 + n), 2, 0, 9).unwrap();
     }
+    let open = open_of(&sm, me, key(1)).unwrap();
     let own = StateManager::bucket_idx(me);
     let _names = sm.names.lock().unwrap();
     let others = (0..NUM_BUCKETS).filter(|i| *i != own);
@@ -2519,8 +2609,11 @@ fn a_lock_looks_at_no_other_client() {
     let (tx, done) = std::sync::mpsc::channel();
     let sm = Arc::clone(&sm);
     std::thread::spawn(move || {
-        let id = sm.lock(None, range(me, b"l", key(1), 2, 0, 9)).unwrap();
-        let _ = tx.send(sm.unlock(&id, 1, 0, 9));
+        let new = range(new_owner(&open, b"l", 1), key(1), 2, 0, 9);
+        let id = sm.lock_step(2, new).unwrap();
+        let more = range(Locker::Existing(&id), key(1), 2, 20, 9);
+        let id = sm.lock_step(2, more).unwrap();
+        let _ = tx.send(sm.unlock_step(3, &id, 0, 9));
     });
     done.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
 }
@@ -2534,7 +2627,7 @@ fn a_race_for_a_byte_has_one_winner() {
     for round in 0..3_000 {
         let lock = |n: usize| {
             start.wait();
-            sm.lock(None, range(clients[n], b"l", key(1), 2, n as u64 * 9, 10))
+            lock_at(&sm, clients[n], b"l", key(1), 2, n as u64 * 9, 10)
         };
         let got = std::thread::scope(|s| {
             let other = s.spawn(|| lock(1));
@@ -2542,70 +2635,544 @@ fn a_race_for_a_byte_has_one_winner() {
         });
         let won: Vec<_> = got.iter().flatten().collect();
         assert_eq!(won.len(), 1, "round {round}: {got:?}");
-        sm.unlock(won[0], 1, 0, u64::MAX).unwrap();
+        sm.unlock(None, won[0], 0, u64::MAX).unwrap();
     }
     agrees_with_itself(&sm);
 }
 
-/// A lock knows its open, and LOCK refuses one that is not there.
+/// LOCK with the state ID of the lock and LOCKU follow the table at the top of
+/// `steps`: random numbers and requests, of which some fail, also where the
+/// numbers wrap.
+#[test]
+fn steps_of_a_lock_owner() {
+    /// Unlock or lock, with which state ID and range.
+    type Ask = (bool, StateId, u64, u64);
+    let mut seed = 5u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    for first in [5, u32::MAX - 20, u32::MAX, 0] {
+        let sm = StateManager::new();
+        let [cid, other] = [1, 2].map(|n| client(&sm, [n; 8], vec![n]));
+        lock_at(&sm, other, b"l", key(1), 2, 100, 9).unwrap();
+        let open = open_of(&sm, cid, key(1)).unwrap();
+        let new = range(new_owner(&open, b"l", first), key(1), 2, 0, 9);
+        let mut id = sm.lock_step(2, new).unwrap();
+        // The last step, and what it was answered if it succeeded. The first one
+        // is none that can come again here.
+        let (mut l, mut done) = (first, Some((None, id.clone())));
+        for _ in 0..1_000 {
+            let n = l.wrapping_add([0, 0, 1, 1, 1, 2, u32::MAX][rand(7) as usize]);
+            let last = done.as_ref().and_then(|(ask, _)| ask.clone());
+            let ask: Ask = match last.filter(|_| rand(3) == 0) {
+                Some(last) => last,
+                None => {
+                    // Free, taken by the other client, and no range at all.
+                    let (offset, length) =
+                        [(0, 5), (20, 5), (102, 5), (7, 0), (u64::MAX, 2)][rand(5) as usize];
+                    (rand(2) == 0, id.clone(), offset, length)
+                }
+            };
+            let (unlocks, named, offset, length) = &ask;
+            let got = match unlocks {
+                true => sm.unlock_step(n, named, *offset, *length),
+                false => {
+                    let args = range(Locker::Existing(named), key(1), 2, *offset, *length);
+                    sm.lock_step(n, args)
+                }
+            };
+            let bad = match *length {
+                0 | 2 => Some(NFS4ERR_INVAL),
+                _ if *named != id => Some(NFS4ERR_OLD_STATEID),
+                _ => None,
+            };
+            let what = match n.wrapping_sub(l) {
+                0 if done.is_none() => "runs",
+                0 if done.as_ref().unwrap().0.as_ref() == Some(&ask) => "again",
+                1 => "runs",
+                _ => "refused",
+            };
+            *seen.entry(what).or_default() += 1;
+            match what {
+                "again" => assert_eq!(got, Ok(done.as_ref().unwrap().1.clone())),
+                "refused" => assert_eq!(got, status(NFS4ERR_BAD_SEQID)),
+                _ => {
+                    l = n;
+                    done = None;
+                    if let Some(bad) = bad {
+                        assert_eq!(got, status(bad));
+                    } else if !unlocks && *offset == 102 {
+                        assert!(matches!(got, Err(NfsError::LockDenied(_))), "{got:?}");
+                    } else {
+                        id.seqid += 1;
+                        assert_eq!(got, Ok(id.clone()));
+                        done = Some((Some(ask), id.clone()));
+                    }
+                }
+            }
+            agrees_with_itself(&sm);
+        }
+    }
+    for what in ["runs", "again", "refused"] {
+        assert!(seen[what] > 200, "{seen:?}");
+    }
+}
+
+/// A client may name a lock owner that the server knows as a new one: it forgot
+/// it, and uses the name again. Its numbers begin again, its ranges stay.
+#[test]
+fn a_lock_owner_begins_again() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let begin = |n, first, at| {
+        let args = range(new_owner(&open, b"l", first), key(1), 2, at, 9);
+        sm.lock_step(n, args).unwrap()
+    };
+    let mut id = begin(2, 7, 0);
+    for (n, first) in [(3, 0), (4, 900), (5, 900), (6, u32::MAX)] {
+        let again = begin(n, first, n as u64 * 10);
+        assert_eq!((again.other, again.seqid), (id.other, id.seqid + 1));
+        let late = sm.unlock_step(first.wrapping_add(2), &again, 500, 9);
+        assert_eq!(late, status(NFS4ERR_BAD_SEQID));
+        id = sm
+            .unlock_step(first.wrapping_add(1), &again, 500, 9)
+            .unwrap();
+    }
+    assert_eq!(sm.locks_of(&key(1).volume).len(), 5);
+    agrees_with_itself(&sm);
+}
+
+/// No byte has two owners, where all locks are for writing.
+fn no_byte_twice(sm: &StateManager) {
+    let mut found = sm.locks_of(&key(1).volume);
+    found.retain(|l| l.length > 0);
+    found.sort_by_key(|l| l.offset);
+    for pair in found.windows(2) {
+        let end = pair[0].offset + pair[0].length;
+        assert!(end <= pair[1].offset, "{pair:?}");
+    }
+}
+
+/// CLOSE frees the locks that go with its open, and no others.
+#[test]
+fn close_frees_its_locks() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let [a, b] = [1, 2].map(|n| client(&sm, [n; 8], vec![n]));
+    let open = |owner: &[u8]| {
+        let open = sm.open(1, a, owner.to_vec(), key(1), 3, 0, false);
+        open.unwrap().stateid
+    };
+    let (one, two) = (open(b"1"), open(b"2"));
+    let lock = |n, open, owner: &[u8], at| {
+        let args = range(new_owner(open, owner, 1), key(1), 2, at, 10);
+        sm.lock_step(n, args).unwrap()
+    };
+    lock(2, &one, b"l1", 0);
+    lock(2, &two, b"l2", 20);
+    // It names the second open last, so it goes with that.
+    lock(3, &one, b"l3", 40);
+    lock(3, &two, b"l3", 60);
+    let has = |sm: &StateManager| {
+        let all = sm.locks_of(&key(1).volume).into_iter();
+        let mut all: Vec<_> = all.filter(|l| l.clientid == a).map(|l| l.offset).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(has(&sm), [0, 20, 40, 60]);
+    sm.close(&one, 4).unwrap();
+    for sm in [&sm, &replayed(&sm)] {
+        assert_eq!(has(sm), [20, 40, 60]);
+        agrees_with_itself(sm);
+    }
+    let want = |at| lock_at(&sm, b, b"l", key(1), 2, at, 10);
+    want(0).unwrap();
+    for at in [20, 40, 60] {
+        assert!(matches!(want(at), Err(NfsError::LockDenied(_))));
+    }
+    sm.close(&two, 4).unwrap();
+    for at in [20, 40, 60] {
+        want(at).unwrap();
+    }
+    assert!(has(&sm).is_empty() && !sm.client_has_state(a));
+    agrees_with_itself(&sm);
+    let other = StateManager::new();
+    for (_, record) in sm.log_since(1).unwrap().0 {
+        other.apply_record(&record);
+        no_byte_twice(&other);
+    }
+}
+
+/// The same for an OPEN whose commit failed after another reply had told the
+/// client of it.
+#[test]
+fn an_open_that_is_taken_back_takes_its_locks_along() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let new = range(new_owner(&open, b"l", 1), key(1), 2, 0, 9);
+    sm.lock_step(2, new).unwrap();
+    assert!(sm.take_back(&Opened::new(open.clone(), 1)));
+    for sm in [&sm, &replayed(&sm)] {
+        assert_eq!(sm.locks.count(), (0, 0));
+        assert!(!sm.client_has_state(cid));
+        agrees_with_itself(sm);
+    }
+}
+
+/// Whoever gets the bytes of a closed file is behind the CLOSE in the log.
+#[test]
+fn a_lock_after_a_close_is_later_in_the_log() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let clients = [1, 2, 3].map(|n| client(&sm, [n; 8], vec![n]));
+    let opens = clients.map(|c| open_of(&sm, c, key(1)).unwrap());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for (c, open) in clients.iter().zip(&opens).skip(1) {
+            let (sm, done) = (&sm, &done);
+            s.spawn(move || {
+                let args = range(new_owner(open, b"l", 0), key(1), 2, 0, 9);
+                while !done.load(Ordering::Relaxed) {
+                    if let Ok(id) = sm.lock(None, args) {
+                        sm.unlock(None, &id, 0, 9).unwrap();
+                    }
+                    sm.renew(*c).unwrap();
+                }
+            });
+        }
+        let cid = clients[0];
+        let mut closed = 0;
+        for n in 0..20_000u32 {
+            let open = sm.open(2 * n, cid, b"o".to_vec(), key(1), 3, 0, false);
+            let open = open.unwrap().stateid;
+            let args = range(new_owner(&open, b"l", 0), key(1), 2, 0, 9);
+            closed += sm.lock(None, args).is_ok() as u32;
+            sm.close(&open, 2 * n + 1).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        assert!(closed > 0);
+    });
+    let other = StateManager::new();
+    for (_, record) in sm.log_since(1).unwrap().0 {
+        other.apply_record(&record);
+        no_byte_twice(&other);
+    }
+    agrees_with_itself(&other);
+}
+
+/// The open goes, and its lock with it, while a LOCKU is under way: that finds
+/// nothing, the client does not expire before its end, and nothing of the owner
+/// is left.
+#[test]
+fn a_lock_step_and_the_end_of_its_lock() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let new = range(new_owner(&open, b"l", 1), key(1), 2, 0, 9);
+    let id = sm.lock_step(2, new).unwrap();
+    let begun = sm.begin_step(StepOwner::OfLock(&id), 2, Asked::Lock(1));
+    assert_eq!(told(&begun), "runs");
+    // Its end would set the number.
+    assert_eq!(sm.lock_step(3, new), status(NFS4ERR_DELAY));
+    assert_eq!(sm.unlock_step(2, &id, 0, 9), status(NFS4ERR_DELAY));
+    sm.close(&open, 4).unwrap();
+    assert!(sm.locks_of(&key(1).volume).is_empty());
+    agrees_with_itself(&sm);
+    expire(&sm, cid);
+    sm.reap_expired();
+    assert_eq!(sm.client_count(), 1);
+    let Begun::Run(step) = begun else { panic!() };
+    let late = sm.unlock(Some(step), &id, 0, 9);
+    assert_eq!(late, status(NFS4ERR_EXPIRED));
+    agrees_with_itself(&sm);
+    let locks = |b: &Bucket| b.clients[&cid].held.find(super::clients::Kind::Lock, b"l");
+    assert_eq!(locks(&sm.bucket(cid)), None);
+    sm.reap_expired();
+    assert_eq!(sm.client_count(), 0);
+}
+
+/// One owner in one file, and one client, can have only so many ranges. What
+/// makes no more of them always works.
+#[test]
+fn ranges_are_limited() {
+    const OF_OWNER: u64 = 16_384;
+    const FILES: u64 = 131_072 / OF_OWNER;
+    let sm = StateManager::new();
+    let [cid, other] = [1, 2].map(|n| client(&sm, [n; 8], vec![n]));
+    let mut ids = Vec::new();
+    for ino in 0..FILES {
+        // Three bytes each, and one free.
+        let mut id = lock_at(&sm, cid, b"l", key(ino), 2, 0, 3).unwrap();
+        for i in 1..OF_OWNER {
+            let more = range(Locker::Existing(&id), key(ino), 2, 4 * i, 3);
+            id = sm.lock(None, more).unwrap();
+        }
+        ids.push(id);
+        if ino > 0 {
+            continue;
+        }
+        // This owner has no room here; others do, and it has elsewhere.
+        let more = |n, id: &StateId| {
+            let args = range(Locker::Existing(id), key(0), 2, 4 * OF_OWNER, 3);
+            sm.lock_step(n, args)
+        };
+        assert_eq!(more(1, &ids[0]), status(NFS4ERR_RESOURCE));
+        let split = sm.unlock_step(1, &ids[0], 1, 1);
+        assert_eq!(split, status(NFS4ERR_RESOURCE));
+        // Two become one, and there is room again for one.
+        let join = range(Locker::Existing(&ids[0]), key(0), 2, 3, 1);
+        ids[0] = sm.lock_step(1, join).unwrap();
+        ids[0] = sm.unlock_step(2, &ids[0], 3, 1).unwrap();
+        assert_eq!(more(3, &ids[0]), status(NFS4ERR_RESOURCE));
+        ids[0] = sm.unlock_step(3, &ids[0], 0, 3).unwrap();
+        ids[0] = more(4, &ids[0]).unwrap();
+    }
+    let next = || lock_at(&sm, cid, b"m", key(FILES), 2, 0, 3);
+    assert_eq!(next(), status(NFS4ERR_RESOURCE));
+    agrees_with_itself(&sm);
+    lock_at(&sm, other, b"l", key(FILES), 1, 0, 3).unwrap();
+    lock_at(&sm, other, b"l", key(0), 2, 0, 3).unwrap();
+    let id = sm.unlock(None, &ids[1], 0, u64::MAX).unwrap();
+    assert!(matches!(next(), Err(NfsError::LockDenied(_))));
+    lock_at(&sm, cid, b"m", key(FILES), 1, 0, 3).unwrap();
+    sm.lock(None, range(Locker::Existing(&id), key(1), 2, 0, 3))
+        .unwrap();
+    for ino in 0..=FILES {
+        sm.close(&open_of(&sm, cid, key(ino)).unwrap(), 2).unwrap();
+    }
+    assert!(!sm.client_has_state(cid));
+    agrees_with_itself(&sm);
+}
+
+/// Of the locks without a range a client keeps the newest. One that is in use
+/// stays.
+#[test]
+fn idle_locks_are_limited() {
+    const KEPT: u64 = 1_024;
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let mut ids = Vec::new();
+    let mut begun = None;
+    for i in 0..KEPT + 12 {
+        let id = lock_at(&sm, cid, &i.to_be_bytes(), key(i), 2, 0, 9).unwrap();
+        ids.push(sm.unlock(None, &id, 0, 9).unwrap());
+        match i {
+            // A step of the first one is under way.
+            0 => {
+                let id = ids[0].clone();
+                let who = StepOwner::OfLock(&id);
+                let step = sm.begin_step(who, 1, Asked::Lock(1)).step();
+                begun = step.ok().flatten();
+            }
+            // The second one is locked again.
+            20 => {
+                let again = range(Locker::Existing(&ids[1]), key(1), 2, 0, 9);
+                ids[1] = sm.lock(None, again).unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert!(begun.is_some());
+    agrees_with_itself(&sm);
+    agrees_with_itself(&replayed(&sm));
+    for sm in [&sm, &replayed(&sm)] {
+        assert_eq!(sm.locks.count().0 as u64, KEPT + 1);
+    }
+    drop(begun);
+    for (i, id) in ids.iter().enumerate() {
+        let got = sm.unlock(None, id, 0, 9);
+        let gone = (2..=12).contains(&i);
+        assert_eq!(
+            got.err(),
+            gone.then_some(NfsError::Status(NFS4ERR_EXPIRED)),
+            "{i}"
+        );
+    }
+}
+
+/// A lock for reading needs an open for reading, one for writing an open for
+/// writing (RFC 7530 §16.10.4), in each form and also to reclaim it.
+#[test]
+fn a_lock_needs_the_open_mode() {
+    for access in 1..4u32 {
+        for (kind, reclaim) in [(1, false), (2, false), (1, true), (2, true)] {
+            let sm = StateManager::new();
+            let cid = client(&sm, [1; 8], b"x".to_vec());
+            if reclaim {
+                sm.enter_grace_period();
+            }
+            let open = sm.open(1, cid, b"o".to_vec(), key(1), access, 0, reclaim);
+            let open = open.unwrap().stateid;
+            let lock = |n, locker, kind| {
+                let args = range(locker, key(1), kind, 0, 9);
+                sm.lock_step(n, LockArgs { reclaim, ..args })
+            };
+            let fits = access & kind != 0;
+            let want = |got: &Result<StateId, NfsError>| match fits {
+                true => assert!(got.is_ok(), "{got:?}"),
+                false => assert_eq!(*got, status(NFS4ERR_OPENMODE)),
+            };
+            want(&lock(2, new_owner(&open, b"l", 1), kind));
+            let other = if access & 1 != 0 { 1 } else { 2 };
+            let id = lock(3, new_owner(&open, b"m", 1), other);
+            if let Ok(id) = id {
+                want(&lock(2, Locker::Existing(&id), kind));
+            }
+            agrees_with_itself(&sm);
+        }
+    }
+
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = |n, access| {
+        let open = sm.open(n, cid, b"o".to_vec(), key(1), access, 0, false);
+        open.unwrap().stateid
+    };
+    open(1, 1);
+    let both = open(2, 3);
+    let lock = |n, id: &StateId, at| {
+        let args = range(Locker::Existing(id), key(1), 2, at, 9);
+        sm.lock_step(n, args)
+    };
+    let new = range(new_owner(&both, b"l", 1), key(1), 2, 0, 9);
+    let id = sm.lock_step(3, new).unwrap();
+    // The open goes back to reading: what is locked stays.
+    sm.open_downgrade(&both, 4, 1, 0).unwrap();
+    assert_eq!(lock(2, &id, 20), status(NFS4ERR_OPENMODE));
+    assert_eq!(sm.locks_of(&key(1).volume)[0].locktype, 2);
+    // An OPEN for writing counts once the client is told of it.
+    let args = OpenArgs {
+        client: cid,
+        owner: b"o",
+        file: key(1),
+        access: 2,
+        deny: 0,
+        claim: Claim::Name,
+    };
+    let reserved = sm.reserve(None, args).unwrap();
+    assert_eq!(lock(2, &id, 20), status(NFS4ERR_OPENMODE));
+    reserved.confirm(None, OpenAnswer::default()).unwrap();
+    let id = lock(2, &id, 20).unwrap();
+    sm.unlock_step(3, &id, 0, u64::MAX).unwrap();
+}
+
+/// A LOCK that names an open or a lock of another file, or one that is gone.
+/// Nothing is left of an owner that got no lock.
 #[test]
 fn a_lock_names_its_open() {
     let sm = StateManager::new();
     sm.keep_log();
     let cid = client(&sm, [1; 8], b"x".to_vec());
-    let open = open_one(&sm, cid, 1).unwrap();
-    let lock = |open, reclaim| {
-        let args = LockArgs {
-            open: Some(open),
-            reclaim,
-            ..range(cid, b"l", key(1), 1, 0, 9)
+    let other = client(&sm, [1; 8], b"y".to_vec());
+    let open = open_of(&sm, cid, key(1)).unwrap();
+    let lock = |n, client, file, open, reclaim| {
+        let locker = Locker::New {
+            open,
+            client: Some(client),
+            owner: b"l",
+            seqid: 1,
         };
-        sm.lock(None, args)
+        let args = range(locker, file, 1, 0, 9);
+        sm.lock_step(n, LockArgs { reclaim, ..args })
     };
-    let id = lock(&open, false).unwrap();
+    let id = lock(2, cid, key(1), &open, false).unwrap();
     let named = |sm: &StateManager| sm.locks_of(&key(1).volume)[0].open;
     for sm in [&sm, &replayed(&sm)] {
         assert_eq!(named(sm), open.other);
     }
-    sm.close(&open, 2).unwrap();
-    assert_eq!(lock(&open, false), Err(NfsError::Status(NFS4ERR_EXPIRED)));
+    let bad = status(NFS4ERR_BAD_STATEID);
+    assert_eq!(lock(3, cid, key(2), &open, false), bad);
+    assert_eq!(lock(3, other, key(1), &open, false), bad);
+    let stale = status(NFS4ERR_STALE_CLIENTID);
+    assert_eq!(lock(3, 77, key(1), &open, false), stale);
+    let elsewhere = range(Locker::Existing(&id), key(2), 1, 0, 9);
+    assert_eq!(sm.lock_step(2, elsewhere), bad);
+    let later = StateId {
+        seqid: open.seqid + 1,
+        ..open.clone()
+    };
+    assert_eq!(lock(3, cid, key(1), &later, false), bad);
+    sm.close(&open, 4).unwrap();
+    assert!(sm.locks_of(&key(1).volume).is_empty());
+    let gone = status(NFS4ERR_EXPIRED);
+    assert_eq!(lock(5, cid, key(1), &open, false), gone);
     sm.enter_grace_period();
-    assert_eq!(lock(&open, true).unwrap().other, id.other);
-    assert_eq!(named(&sm), [0; 12]);
+    assert_eq!(lock(5, cid, key(1), &open, true), gone);
+    agrees_with_itself(&sm);
 }
 
-/// The record of a LOCK says nothing about the step of the open owner. So after
-/// a log or a move a repeated LOCK runs again: the same range, and the next
-/// state ID.
+/// The records of locks do not say what was asked for. So after a log or a move
+/// a repeated LOCK or LOCKU runs again: the same range, and the next state ID.
+/// It names the ID from before the first one.
 #[test]
 fn a_repeated_lock_runs_again_elsewhere() {
     let sm = StateManager::new();
     sm.keep_log();
     let cid = client(&sm, [1; 8], b"x".to_vec());
     let open = open_one(&sm, cid, 1).unwrap();
-    let lock = |sm: &StateManager| {
-        let begun = sm.begin_step(StepOwner::Of(&open), 2, Asked::Lock(7));
-        let args = LockArgs {
-            open: Some(&open),
-            ..range(cid, b"l", key(1), 1, 0, 9)
-        };
-        match begun.step() {
-            Ok(step) => (true, sm.lock(Some(step.expect("it runs")), args).unwrap()),
-            Err(Answer::State(first)) => (false, first),
-            Err(other) => panic!("{other:?}"),
-        }
+    let new = |sm: &StateManager| {
+        let args = range(new_owner(&open, b"l", 1), key(5), 1, 0, 9);
+        sm.lock_step(2, args)
     };
-    let (_, first) = lock(&sm);
-    assert_eq!(lock(&sm), (false, first.clone()));
-    let moved = StateManager::new();
-    moved.import_records(&sm.export_records());
-    for next in [replayed(&sm), moved] {
-        let seqid = first.seqid + 1;
-        let other = first.other;
-        assert_eq!(lock(&next), (true, StateId { seqid, other }));
-        assert_eq!(lock(&next), (false, StateId { seqid, other }));
-        assert_eq!(next.locks_of(&key(1).volume).len(), 1);
-        agrees_with_itself(&next);
+    let more = |sm: &StateManager, n, id: &StateId| {
+        sm.lock_step(n, range(Locker::Existing(id), key(5), 1, 20, 9))
+    };
+    let unlock = |sm: &StateManager, n, id: &StateId| sm.unlock_step(n, id, 2, 2);
+    // Each step by itself, and how many ranges there are after it.
+    type Step<'a> = &'a dyn Fn(&StateManager) -> Result<StateId, NfsError>;
+    let check = |step: Step, ranges| {
+        let first = step(&sm).unwrap();
+        assert_eq!(step(&sm), Ok(first.clone()));
+        let moved = StateManager::new();
+        moved.import_records(&sm.export_records());
+        for next in [replayed(&sm), moved] {
+            let before = next.locks_of(&key(5).volume);
+            let want = StateId {
+                seqid: first.seqid + 1,
+                other: first.other,
+            };
+            assert_eq!(step(&next), Ok(want.clone()));
+            assert_eq!(step(&next), Ok(want));
+            let after = next.locks_of(&key(5).volume);
+            let bytes = |all: &[LockRecord]| -> Vec<_> {
+                all.iter().map(|l| (l.offset, l.length)).collect()
+            };
+            assert_eq!(bytes(&before), bytes(&after));
+            assert_eq!(after.len(), ranges);
+            agrees_with_itself(&next);
+        }
+        first
+    };
+    let a = check(&|sm| new(sm), 1);
+    let b = check(&|sm| more(sm, 2, &a), 2);
+    let c = check(&|sm| unlock(sm, 3, &b), 3);
+
+    // Another number is another step: its state ID must be the last one.
+    for (n, id, want) in [(4, &b, NFS4ERR_OLD_STATEID), (3, &a, NFS4ERR_OLD_STATEID)] {
+        let next = replayed(&sm);
+        assert_eq!(more(&next, n, id), status(want));
+        assert_eq!(unlock(&next, n, id), status(want));
+    }
+    // After a start with a log comes a grace period, and a client may count what
+    // it was refused in it.
+    for n in [3, 4] {
+        let next = replayed(&sm);
+        next.enter_grace_period();
+        for _ in 0..3 {
+            let refused = more(&next, 3, &b);
+            assert_eq!(refused, status(NFS4ERR_GRACE));
+        }
+        next.exit_grace_period();
+        assert_eq!(more(&next, n, &b).unwrap().seqid, c.seqid + 1);
+        assert_eq!(more(&next, n + 1, &b), status(NFS4ERR_OLD_STATEID));
     }
 }
 
@@ -2616,7 +3183,7 @@ fn a_client_comes_back_while_its_locks_are_removed() {
     let sm = StateManager::new();
     let cid = client(&sm, [1; 8], b"x".to_vec());
     let other = client(&sm, [1; 8], b"y".to_vec());
-    let lock = |c, ino| sm.lock(None, range(c, b"l", key(ino), 2, 0, 9));
+    let lock = |c, ino| lock_at(&sm, c, b"l", key(ino), 2, 0, 9);
     let kept = lock(cid, 1).unwrap();
     let all = sm.export_records();
     let lost = lock(cid, 2).unwrap();
@@ -2625,15 +3192,12 @@ fn a_client_comes_back_while_its_locks_are_removed() {
         StateManager::take_out(&mut names, &mut sm.bucket(cid), cid)
     };
     sm.import_records(&all);
-    assert_eq!(
-        sm.unlock(&lost, 1, 0, 9),
-        Err(NfsError::Status(NFS4ERR_EXPIRED))
-    );
+    assert_eq!(sm.unlock_step(1, &lost, 0, 9), status(NFS4ERR_EXPIRED));
     lock(other, 2).unwrap();
     assert!(lock(other, 1).is_err());
     sm.sweep(cid, held);
     agrees_with_itself(&sm);
-    sm.unlock(&kept, 1, 0, 9).unwrap();
+    sm.unlock_step(1, &kept, 0, 9).unwrap();
     lock(other, 1).unwrap();
     agrees_with_itself(&sm);
 }

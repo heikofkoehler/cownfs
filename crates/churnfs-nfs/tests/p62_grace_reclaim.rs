@@ -5,8 +5,9 @@
 //! 2. After kill -9 + restart (new grace period): the old clientid is
 //!    STALE_CLIENTID; a re-established client gets GRACE for new opens,
 //!    but CLAIM_PREVIOUS reclaim of its pre-restart open succeeds and the
-//!    data is intact; LOCK with reclaim=true succeeds, reclaim=false
-//!    gets GRACE.
+//!    data is intact; LOCK with reclaim=true gives back two ranges of the
+//!    reclaimed open, and reclaim=false gets GRACE. What others get after the
+//!    grace period is in p97_open_state.rs.
 //! 3. After grace expiry: CLAIM_PREVIOUS gets NFS4ERR_NO_GRACE and normal
 //!    opens work again.
 
@@ -14,7 +15,9 @@
 mod common;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
-use churnfs_nfs::nfs4::{NFS4ERR_GRACE, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID, NFS4_OK};
+use churnfs_nfs::nfs4::{
+    NFS4ERR_BAD_STATEID, NFS4ERR_GRACE, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID, NFS4_OK,
+};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -155,21 +158,28 @@ fn reclaim_after_restart() {
         r => panic!("read failed: {r:?}"),
     }
 
-    // Reclaim a byte-range lock (pre-restart stateid unknown -> zeros).
+    // Reclaim its locks: the first one names the open, which must be a real one,
+    // and the second one the lock.
     let mut ops = Ops::new();
     ops.putfh(&uuid, ino);
-    ops.lock_new_reclaim(2, clientid_b, 2, 0, 100, &[0u8; 16], b"lockowner", true);
+    ops.lock_new_reclaim(3, clientid_b, 2, 0, 10, &[0u8; 16], b"lockowner", true);
     let (_, res) = c.call(b"reclaim-lock", ops);
-    assert!(
-        matches!(res[1], Reply::Lock { .. }),
-        "reclaim lock failed: {:?}",
-        res[1]
-    );
+    expect_op_err(&res, 1, NFS4ERR_BAD_STATEID, "a lock without an open");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.lock_new_reclaim(3, clientid_b, 2, 0, 10, &open, b"lockowner", true);
+    let Reply::Lock { stateid } = c.check_ok(b"reclaim-lock", ops)[1] else {
+        panic!("no lock")
+    };
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.lock_owned(1, 2, 20, 10, &stateid, true);
+    c.check_ok(b"reclaim-more", ops);
 
     // New (non-reclaim) lock during grace -> GRACE.
     let mut ops = Ops::new();
     ops.putfh(&uuid, ino);
-    ops.lock_new_reclaim(3, clientid_b, 2, 200, 100, &open, b"lockowner2", false);
+    ops.lock_new_reclaim(4, clientid_b, 2, 200, 100, &open, b"lockowner2", false);
     let (_, res) = c.call(b"new-lock-during-grace", ops);
     expect_op_err(&res, 1, NFS4ERR_GRACE, "new lock during grace");
 

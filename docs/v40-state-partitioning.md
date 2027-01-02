@@ -72,17 +72,20 @@ Built. Each table is split into 64 parts with a lock each:
 - **Byte-range locks, in the same way.** There is one entry for each lock owner and file,
   with all ranges that the owner has locked there, in order and apart
   ([state/locks.rs](../crates/churnfs-nfs/src/state/locks.rs)). A LOCK adds its range and
-  replaces the type where it covers an older one, a LOCKU cuts its range out, and with
-  the last range the entry goes.
-- **State IDs.** CLOSE, OPEN_DOWNGRADE and LOCK find the open by its ID, LOCKU the lock.
-  All ranges of a lock owner in a file have one state ID.
+  replaces the type where it covers an older one, and a LOCKU cuts its range out. The
+  entry stays when its last range is gone, since the client may lock again with the same
+  state ID, and goes with its open.
+- **State IDs.** CLOSE, OPEN_DOWNGRADE and the first LOCK of an owner in a file find the
+  open by its ID, its next LOCKs and LOCKU the lock. All ranges of a lock owner in a file
+  have one state ID.
 
 A million opens in 250,000 volumes by 1,000 clients take 250 bytes each. An OPEN then
 takes 1 µs, a CLOSE or a look at an open less than 0.5 µs (measured 2027-01-01, M-series
 Mac, release build, without the network and the filesystem). Opens of one file are
 looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
-0.2 ms with 100,000. A LOCK takes 0.4 µs and looks only at the locks of its file, and an
-owner with one file takes about 700 bytes.
+0.2 ms with 100,000. A LOCK takes 1.1 µs with its step and looks only at the locks of its
+file, a LOCKU 0.8 µs, and the CLOSE of a file with a lock 1.6 µs. An owner with a lock in
+one file takes about 600 bytes.
 
 Expired leases are removed as requests come in: an operation cleans the part of
 its client, SETCLIENTID cleans all of them, and an OPEN or LOCK that an expired client is
@@ -91,7 +94,8 @@ one, so that a client with a million of them stops nobody; until then they count
 nothing.
 
 **Numbers of an owner.** The steps of an open owner are OPEN, CLOSE, OPEN_DOWNGRADE and
-LOCK with a new lock owner. They have one sequence number, whatever file they are for
+LOCK with a new lock owner. Those of a lock owner are LOCK with the state ID of its lock,
+and LOCKU. Each owner has one sequence number, whatever file its steps are for
 (RFC 7530 §9.1.7), and it is looked at before anything else. The table of rules is at
 the top of [state/steps.rs](../crates/churnfs-nfs/src/state/steps.rs). In short: the
 next number runs, the last one with the same request gets the first answer again, and
@@ -109,17 +113,34 @@ every other number gets `BAD_SEQID` and changes nothing.
   before it in the compound, the connection is closed instead. So two OPENs of one
   owner in an NFSv4.1 session, which has no such numbers, can meet a `DELAY` too.
 - **An owner that came by a log or a move** may begin with any number that is ahead. Its
-  last OPEN and OPEN_DOWNGRADE are known. Its last LOCK is not: if it comes again, it
-  runs again, which gives the same owner the same range, and its state ID is one step
-  further than in the first answer. Nor is its last CLOSE: that one gets `EXPIRED` if it
+  last OPEN and OPEN_DOWNGRADE are known. Its last LOCK or LOCKU is not: if it comes
+  again, it runs again, which changes the same range in the same way, and its state ID is
+  one step further than in the first answer. It may name the state ID of before the first
+  one, as nothing else may. Nor is its last CLOSE known: that one gets `EXPIRED` if it
   comes again after a move.
 - A client keeps its 128 newest owners without an open, so that a repeated last CLOSE is
   known; that of an older one gets `EXPIRED`.
 
-**A lock owner** has one sequence number too, for all its files. It begins with the one in
-its LOCK, and LOCKU counts from there. Its rules are not complete yet: LOCK of an owner
-that has a lock already, and the limits of a range, come with item 4.7 of the
-[plan](plan-items.md).
+**A lock and its open.** The first LOCK of an owner in a file names an open of this client
+and this file, with which the lock goes from then on.
+
+- The open must have the mode: reading for a read lock, writing for a write lock, else
+  `OPENMODE`. An OPEN_DOWNGRADE leaves the locks that there are.
+- **CLOSE frees its locks.** RFC 7530 allows that or an error, and Linux does nothing
+  useful with the error. The record of the CLOSE is in the log before anybody else can
+  get the bytes.
+- A reclaim has the same two forms. The client reclaims its open first and names that:
+  a lock without an open is refused.
+- A client may name an owner as a new one that the server still knows. Its numbers then
+  begin again with that LOCK, and its ranges stay: Linux forgets an owner with its last
+  lock, and uses the name again.
+
+**What one client can make the server keep** is limited by constants in state/locks.rs and
+state/clients.rs: 131,072 ranges in all its files and 16,384 of one owner in one file. A
+LOCK, or a LOCKU in the middle of a range, that would make more gets `RESOURCE`, which
+Linux gives to the program; `DELAY` would make it wait for ever. What makes no more ranges
+always works. Of its locks without a range the newest 1,024 stay, and the state ID of an
+older one is `EXPIRED`. Names of owners come on top.
 
 **An OPEN enters its open before it changes the file**: it is reserved together with the
 check of the share modes, before the file is emptied, and under the lock of the volume.
@@ -163,7 +184,7 @@ derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
-Both sides name the version of the records first (4 today). If they differ, each says
+Both sides name the version of the records first (5 today). If they differ, each says
 so once, and the standby stops to follow and is not promoted: it has no state
 that clients could rely on. Update the standby before the primary, and start it
 again after the primary. A standby of version 1 sees only a primary with nothing
@@ -286,7 +307,7 @@ promotion of §4.3, and the drain in the third is not built.
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.7 to 4.10).
+[plan](plan.md) (items 4.8 to 4.10).
 
 ## 8. Open questions
 

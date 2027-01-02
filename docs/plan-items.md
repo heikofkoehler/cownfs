@@ -538,21 +538,17 @@ nfs/state/{steps,opens,clients,log}.rs, server/{ops_open,ops_names,exec,waiting}
 
 An owner could have one range only, and LOCK looked at the locks of all clients.
 
-nfs/state/{locks,table,clients,log}.rs. PS-11. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 4. A replay does the same with a range as the operation. `locks_of(volume)` is for 4.10, 4.14 and V2.3.
+nfs/state/{locks,table,clients,log}.rs. PS-11. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state had version 4 then (5 since 4.7). A replay does the same with a range as the operation. `locks_of(volume)` is for 4.10, 4.14 and V2.3.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
-An owner that has a lock already cannot name it in a LOCK or in a reclaim.
+*Merged.*
 
-nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
+An owner that has a lock already could not name it in a LOCK or in a reclaim.
 
-From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
+nfs/state/{locks,clients,steps,opens}.rs, server/{exec,ops_open}.rs. How it works, with the limits: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). Lock owners are owners like open owners (`Kind`), with the rules of state/steps.rs. The records have the same fields as in 4.6, and version 5, since three of them mean something else: a Lock of length 0 is a lock without a range (only in an export), an Unlock never ends a lock, and a Close ends the locks that name its open. That an idle lock was dropped is not logged: whoever applies the records has the same limit.
 
-From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID. That first answer is known only in the process that gave it: the record of a LOCK (`LockRecord`) has neither the number of the open owner nor the ID of the request, so after a replay or a move a repeated LOCK runs again and gets the next state ID.
-
-From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
-
-The tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
+Known limits: a CLOSE that comes again after a move or a restart gets `EXPIRED`; LOCKU looks at no filehandle (LKU5 of pynfs); in NFSv4.1 a state ID with the number 0, which means the current one, is not understood.
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
@@ -561,6 +557,8 @@ SQLite uses F_GETLK, and lock owners pile up otherwise.
 nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
 
 From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` in p90_unknown_ops.rs and the list in [architecture.md](architecture.md) name them.
+
+From 4.7: LOCKT is `Range::asked` and `Locks::rival`, with the own lock from `Held::find(Kind::Lock, name)` and `Locks::own`. RELEASE_LOCKOWNER finds the owner in the same way, answers `NFS4ERR_LOCKS_HELD` (not in nfs4.rs yet) if one of its locks has a range, and else calls `drop_lock` for each. That needs no record: an idle lock goes without one already. Until then a client keeps up to 1,024 locks without a range.
 
 ### 4.9 Reads and writes renew the lease (M)
 
@@ -571,6 +569,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
 
 From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
+
+From 4.7: the client of a state ID is `opens.client_of(other)`, or else `locks.client_of(other)`; both look into one small table. Steps of lock owners count in `Held::busy` too.
 
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
@@ -591,6 +591,8 @@ From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`)
 From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
 
 *Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
+
+From 4.7: LOCK calls `check_grace` once, where the file and so the volume is known. `same_client` compares the client ID in the owner of a LOCK with that of its open: a client with two IDs needs it changed. Every lock has an open, so a volume without an open has no lock. `locks_of(volume)` gives what an export needs; a record with length 0 in it is a lock without a range, so a question whether anything is locked must skip those. An export may leave out an open only if no lock names it. A LOCK that was repeated in a grace period and refused may still name the state ID of before the first one (`Owner::again`); keep that when the period is per volume.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -1250,6 +1252,8 @@ nfs/state/{opens,locks}.rs. Uses the per-file index, so a reclaim is not a scan.
 
 *Local log*: a volume that may have lost changes refuses every reclaim of a lock (4.10), so there is no conflict to look for.
 
+From 4.7: `StateManager::lock` finds the conflict of a reclaim already and passes over it by one condition (`reclaim`).
+
 ### 6.3 Check the target of a move (S)
 
 A typo hands a volume to a node that does not exist.
@@ -1263,6 +1267,8 @@ A client that lost its lock can still overwrite the new holder's data.
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
 
 From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
+
+From 4.7: each lock names its open (`Lock::open`), and `Opens::for_lock` gives the modes of that, so the state ID of a lock leads to the modes too.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 

@@ -1003,16 +1003,31 @@ impl Ops {
         );
     }
 
-    /// LOCK of an owner that holds the lock `stateid` already.
+    /// The first LOCK or LOCKU with the lock `stateid` of an owner that began with
+    /// [`Self::lock_new`].
     pub fn lock_more(&mut self, locktype: u32, offset: u64, length: u64, stateid: &[u8; 16]) {
+        self.lock_owned(1, locktype, offset, length, stateid, false);
+    }
+
+    /// LOCK of an owner that holds the lock `stateid` already: a step of this
+    /// owner with the number `seqid`.
+    pub fn lock_owned(
+        &mut self,
+        seqid: u32,
+        locktype: u32,
+        offset: u64,
+        length: u64,
+        stateid: &[u8; 16],
+        reclaim: bool,
+    ) {
         self.w.u32(nfs4::OP_LOCK);
         self.w.u32(locktype);
-        self.w.bool(false); // reclaim
+        self.w.bool(reclaim);
         self.w.u64(offset);
         self.w.u64(length);
         self.w.bool(false); // new lock owner
         self.w.raw(stateid);
-        self.w.u32(1); // lock seqid
+        self.w.u32(seqid);
         self.op();
     }
 
@@ -1437,7 +1452,7 @@ impl NfsClient {
                     let _ = r.u32().expect("delegation");
                     Reply::Open { stateid }
                 }
-                nfs4::OP_LOCK => {
+                nfs4::OP_LOCK | nfs4::OP_LOCKU => {
                     let sid = r.opaque_fixed(16).expect("stateid");
                     let mut stateid = [0u8; 16];
                     stateid.copy_from_slice(sid);

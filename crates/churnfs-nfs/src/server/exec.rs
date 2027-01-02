@@ -221,12 +221,22 @@ impl Session {
                 let asked = Asked::Lock(self.request_id(op));
                 (StepOwner::Of(open_stateid), open_seqid, asked)
             }
+            Op::Lock {
+                new_lock_owner: false,
+                lock_seqid: seqid,
+                lock_stateid: stateid,
+                ..
+            }
+            | Op::LockU { seqid, stateid, .. } => {
+                let asked = Asked::Lock(self.request_id(op));
+                (StepOwner::OfLock(stateid), seqid, asked)
+            }
             _ => return Begun::Unknown,
         };
         state.begin_step(who, *seqid, asked)
     }
 
-    /// Of an OPEN or LOCK, see [`request_id`]: who asks for it, with which
+    /// Of an OPEN, LOCK or LOCKU, see [`request_id`]: who asks for it, with which
     /// filehandle, and the arguments.
     fn request_id(&self, op: &Op) -> u64 {
         let mut w = Writer::new();
@@ -275,7 +285,7 @@ impl Session {
                 open_seqid: _,
                 open_stateid,
                 lock_seqid,
-                lock_stateid: _,
+                lock_stateid,
                 lock_owner,
             } => {
                 w.u32(*locktype);
@@ -287,6 +297,23 @@ impl Session {
                 w.u32(*lock_seqid);
                 w.u64(lock_owner.0);
                 w.opaque(&lock_owner.1);
+                if !new_lock_owner {
+                    lock_stateid.encode(&mut w);
+                }
+            }
+            Op::LockU {
+                locktype,
+                seqid: _,
+                stateid,
+                offset,
+                length,
+            } => {
+                // No type that a LOCK could have.
+                w.u32(u32::MAX);
+                w.u32(*locktype);
+                stateid.encode(&mut w);
+                w.u64(*offset);
+                w.u64(*length);
             }
             _ => debug_assert!(false, "no step with a request ID"),
         }
@@ -736,12 +763,12 @@ impl Session {
                 lock_owner,
             ),
             Op::LockU {
-                locktype,
-                seqid,
+                locktype: _,
+                seqid: _,
                 stateid,
                 offset,
                 length,
-            } => self.op_locku(*locktype, *seqid, stateid, *offset, *length),
+            } => self.op_locku(begun, stateid, *offset, *length),
             Op::Renew { clientid } => self.op_renew(*clientid),
             Op::ExchangeId {
                 verifier,
