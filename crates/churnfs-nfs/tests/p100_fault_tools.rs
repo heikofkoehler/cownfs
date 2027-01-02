@@ -13,13 +13,15 @@ mod sim;
 
 use std::time::Duration;
 
-use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_DELAY, NFS4_OK, UNSTABLE4};
+use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_NOSPC, NFS4_OK, UNSTABLE4};
 use churnfs_object::lab::Rule;
 use churnfs_object::local_log::LogId;
 use churnfs_object::Loss;
 use nodes::Fate;
 use sim::{seeds, Act, At, From, History, Kind, Look, Once, Options, Plain, Sim};
 
+/// Fewer blocks than the client can fill.
+const FEW: u64 = 48;
 const SECOND: Duration = Duration::from_secs(1);
 const WRITE: Act = Act::Write { stable: FILE_SYNC4 };
 const CRASH: Act = Act::Crash {
@@ -52,7 +54,14 @@ fn a_seed_repeats_its_trace() {
 /// manifests.
 #[test]
 fn nothing_confirmed_is_lost_at_s3() {
-    seeds(30, |seed| random(seed).map(drop));
+    seeds(30, |seed| {
+        let (a, b) = (random(seed)?, random(seed)?);
+        if a == b {
+            Ok(())
+        } else {
+            Err(format!("not the same: {a:#?} {b:#?}"))
+        }
+    });
 }
 
 /// A commit, and the opening of a volume, that end at their first, second, ...
@@ -167,6 +176,61 @@ fn a_late_manifest_is_judged() {
     sim.end().unwrap();
 }
 
+/// The manifest arrives, its answer does not, and the process learns only after the
+/// takeover that its change is durable. It may say so, because the next owner has it.
+#[test]
+fn a_former_owner_may_confirm_late() {
+    let begin = [Act::Create, Act::Hold, WRITE, Act::Cut];
+    let arrives = Act::LetGo(Fate::Stored);
+    for seed in 1..=5 {
+        let mut sim = sim(seed);
+        acts(&mut sim, &begin).unwrap();
+        acts(&mut sim, &[arrives, Act::TakeOver, WRITE]).unwrap();
+        assert!(sim.history.states[2].confirmed.is_none());
+        sim.act(Act::Heal).unwrap();
+        let state = &sim.history.states[2];
+        assert!(state.confirmed.is_some(), "{:#?}", sim.trace());
+        sim.end().unwrap();
+
+        // It comes after the one of the next owner: the change is lost.
+        let mut sim = self::sim(seed);
+        acts(&mut sim, &begin).unwrap();
+        acts(&mut sim, &[Act::TakeOver, WRITE, arrives, Act::Heal]).unwrap();
+        assert_eq!(sim.history.gone.len(), 1);
+        sim.end().unwrap();
+    }
+}
+
+/// A test cannot lose a request that is held, and a commit that waits for it is an
+/// error and no test that hangs.
+#[test]
+fn a_held_request_stays_held() {
+    let mut sim = sim(1);
+    acts(&mut sim, &[Act::Create, Act::Hold, WRITE, Act::Hold]).unwrap();
+    let e = sim.act(Act::Commit).unwrap_err();
+    assert!(e.starts_with("a commit is under way"), "{e}");
+    acts(&mut sim, &[Act::LetGo(Fate::Stored), WRITE, Act::Commit]).unwrap();
+    sim.end().unwrap();
+}
+
+/// Requests that find no space change nothing, before a crash and after it.
+#[test]
+fn a_full_volume_is_judged_too() {
+    let mut refused = 0;
+    for seed in 1..=3 {
+        let options = Options {
+            blocks: FEW,
+            ..Options::new(seed)
+        };
+        let mut sim = Sim::new(options, Plain);
+        sim.run().unwrap();
+        let no_space = format!("-> {NFS4ERR_NOSPC}");
+        let trace = sim.end().unwrap();
+        refused += trace.iter().filter(|l| l.contains(&no_space)).count();
+    }
+    assert!(refused > 0, "it was never full");
+}
+
 // -- the checks themselves ---------------------------------------------------
 
 fn look(n: u64) -> Look {
@@ -188,8 +252,10 @@ fn history(n: u64) -> History {
     h
 }
 
-fn lost(kept: u64) -> From {
-    let loss = Loss {
+const LOST: From = From::Lost { beat: None };
+
+fn loss(kept: u64) -> Option<Loss> {
+    Some(Loss {
         open: true,
         at: 0,
         kept,
@@ -197,37 +263,41 @@ fn lost(kept: u64) -> From {
         epoch: 0,
         seq: 0,
         node: "n1".into(),
-    };
-    From::Lost {
-        loss: Some(loss),
-        beat: None,
-    }
+    })
 }
 
 /// `opened` is right for the first state, and wrong for the second one.
-fn tells(h: impl Fn() -> History, from: &From, right: u64, wrong: u64, why: &str) {
-    assert_eq!(h().opened(&look(right), 9, from), Ok(right as usize));
-    let e = h().opened(&look(wrong), 9, from).unwrap_err();
+fn tells(
+    h: impl Fn() -> History,
+    (from, loss): (&From, Option<Loss>),
+    right: u64,
+    wrong: u64,
+    why: &str,
+) {
+    let opened = |n| h().opened(&look(n), 9, from, loss.clone());
+    opened(right).unwrap();
+    let e = opened(wrong).unwrap_err();
     assert!(e.contains(why), "{e}");
 }
 
 #[test]
 fn the_history_finds_what_is_wrong() {
+    let kept = (&From::Kept, None);
     // A state that never was, and one that a crash took back.
-    tells(|| history(3), &From::Kept, 3, 7, "no state that there was");
+    tells(|| history(3), kept.clone(), 3, 7, "no state that there was");
     let taken_back = || {
         let mut h = history(3);
-        h.opened(&look(2), 9, &lost(0)).unwrap();
+        h.opened(&look(2), 9, &LOST, loss(0)).unwrap();
         h
     };
-    tells(taken_back, &From::Kept, 2, 3, "which was lost");
+    tells(taken_back, kept.clone(), 2, 3, "which was lost");
 
     // With the log of the owner nothing that was confirmed is missing. What was not
     // confirmed may be there.
-    tells(|| history(3), &From::Kept, 3, 2, "was confirmed");
+    tells(|| history(3), kept, 3, 2, "was confirmed");
     let mut h = history(3);
     h.push(look(4), 4, "n1");
-    assert_eq!(h.opened(&look(4), 9, &From::Kept), Ok(4));
+    assert_eq!(h.opened(&look(4), 9, &From::Kept, None), Ok(4));
 
     // Without it the newest commit is there, and what is missing since was confirmed
     // in the last 10 s and after the time in the manifest.
@@ -236,33 +306,96 @@ fn the_history_finds_what_is_wrong() {
         h.stored(2, &look(2)).unwrap();
         h
     };
-    tells(stored, &lost(0), 2, 1, "is in the store");
-    tells(|| history(3), &lost(0), 2, 0, "before the last one");
-    assert_eq!(stored().opened(&look(2), 9, &lost(30)), Ok(2));
-    let e = stored().opened(&look(2), 9, &lost(31)).unwrap_err();
-    assert!(e.contains("was confirmed before"), "{e}");
-    let silent = |beat| From::Lost { loss: None, beat };
-    tells(stored, &silent(None), 3, 2, "without a word");
+    tells(stored, (&LOST, loss(0)), 2, 1, "is in the store");
+    tells(|| history(3), (&LOST, loss(0)), 2, 0, "before the last one");
+    tells(stored, (&LOST, loss(31)), 3, 2, "was confirmed before");
+    assert_eq!(stored().opened(&look(2), 9, &LOST, loss(30)), Ok(2));
+    tells(stored, (&LOST, None), 3, 2, "without a word");
     // A damaged log cannot know what no beat has named.
-    assert_eq!(
-        stored().opened(&look(2), 9, &silent(Some(30 * SECOND))),
-        Ok(2)
-    );
-    tells(stored, &silent(Some(31 * SECOND)), 3, 2, "without a word");
+    let damaged = |beat| From::Lost {
+        beat: Some(beat * SECOND),
+    };
+    assert_eq!(stored().opened(&look(2), 9, &damaged(30), None), Ok(2));
+    tells(stored, (&damaged(31), None), 3, 2, "without a word");
 
     // Two states that look alike: the later one counts.
     let mut h = history(3);
     h.push(look(1), 4, "n1");
     h.confirm((40 * SECOND, 40), true).unwrap();
-    assert_eq!(h.opened(&look(1), 9, &From::Kept), Ok(4));
+    assert_eq!(h.opened(&look(1), 9, &From::Kept, None), Ok(4));
 
     // A commit goes back.
     let e = stored().stored(3, &look(1)).unwrap_err();
     assert!(e.contains("the one before"), "{e}");
     assert_eq!(stored().stored(3, &look(3)), Ok(3));
+}
 
-    // Only the owner confirms.
+/// A state is as old as its first confirmation.
+#[test]
+fn a_second_confirmation_does_not_make_a_change_younger() {
+    // State 1 at 10 s, and again at `secs`.
+    let again = |secs: u64| {
+        move || {
+            let mut h = history(1);
+            h.confirm((secs as u32 * SECOND, secs), true).unwrap();
+            h
+        }
+    };
+    let taken = (&LOST, loss(0));
+    assert_eq!(again(20)().opened(&look(0), 9, &LOST, loss(0)), Ok(0));
+    tells(again(21), taken.clone(), 1, 0, "before the last one");
+    let more = || {
+        let mut h = history(1);
+        h.push(look(2), 2, "n1");
+        for secs in [21, 30] {
+            h.confirm((secs as u32 * SECOND, secs), true).unwrap();
+        }
+        h
+    };
+    tells(more, taken, 1, 0, "before the last one");
+    // The beat, and the time in the manifest, came between the two.
+    let damaged = From::Lost {
+        beat: Some(15 * SECOND),
+    };
+    tells(again(16), (&damaged, None), 1, 0, "without a word");
+    tells(again(16), (&LOST, loss(15)), 1, 0, "was confirmed before");
+}
+
+/// A manifest keeps what it says about a loss, and that is no word about the next one.
+#[test]
+fn each_loss_needs_its_own_word() {
+    let second = || {
+        let mut h = history(3);
+        assert_eq!(h.opened(&look(2), 9, &LOST, loss(0)), Ok(2));
+        h.push(look(4), 4, "n2");
+        h.confirm((31 * SECOND, 31), true).unwrap();
+        h
+    };
+    tells(second, (&LOST, loss(0)), 4, 2, "without a word");
+    // Its grace period is over.
+    let over = loss(0).map(|l| Loss { open: false, ..l });
+    tells(second, (&LOST, over), 4, 2, "without a word");
+    assert_eq!(second().opened(&look(2), 9, &LOST, loss(25)), Ok(2));
+}
+
+/// Only the owner confirms, and who was the owner only what is in the store.
+#[test]
+fn a_former_owner_confirms_what_the_next_one_has() {
     assert!(history(3).confirm((SECOND, 1), false).is_err());
+    let now = (40 * SECOND, 40);
+    let mut h = history(3);
+    let made = h.newest();
+    assert_eq!(made, (3, 3));
+    assert!(h.confirm_late(now, made).is_err());
+    h.stored(2, &look(3)).unwrap();
+    h.confirm_late(now, made).unwrap();
+    // Another state has its place now.
+    let mut h = history(3);
+    h.opened(&look(2), 9, &LOST, loss(0)).unwrap();
+    h.push(look(5), 5, "n2");
+    h.stored(2, &look(5)).unwrap();
+    assert!(h.confirm_late(now, made).is_err());
+    h.confirm_late(now, h.newest()).unwrap();
 }
 
 #[test]

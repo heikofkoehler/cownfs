@@ -535,7 +535,7 @@ fn held_taker(rig: &mut Rig) -> String {
     rig.until("a takeover manifest is sent", |r| held(r).is_some());
     let taker = held(rig).unwrap();
     for s in spares.iter().filter(|s| **s != taker) {
-        rig.line(s).hold_none();
+        rig.line(s).hold_none().unwrap();
     }
     taker
 }

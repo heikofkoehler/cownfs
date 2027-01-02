@@ -301,7 +301,8 @@ pub struct Creates {
     /// Every manifest: the log itself is trimmed.
     pub stored: Vec<Stored>,
     /// A hash of each object that was ever created, also if it is deleted. Not of
-    /// sessions and claims, which are replaced.
+    /// sessions and claims, which are replaced, nor of manifests: that of a former
+    /// owner may come when its number was trimmed, and [`Self::stored`] has both.
     made: BTreeMap<String, u64>,
     /// Keys that were used again for something else. That must never happen: a
     /// cache or a reader may still have the first object.
@@ -316,7 +317,7 @@ pub fn hash(of: impl Hash) -> u64 {
 
 /// Is this an object that a node replaces in the background?
 fn is_of_session(key: &str) -> bool {
-    key.contains("/session/") || key.contains("/node/")
+    key.contains("/session/") || key.contains("/nodes/")
 }
 
 /// See [`Line::cut_after`].
@@ -412,30 +413,43 @@ impl Line {
         self.passed.load(SeqCst)
     }
 
-    /// Stop the next create of an object in `dir`, until [`Self::let_go`].
+    /// Stop the next create of an object in `dir`, until [`Self::let_go`]. If one
+    /// is held already, that is the one: nobody could let it go otherwise.
     pub fn hold(&self, dir: &str) {
-        *self.hold.lock().unwrap() = Hold::Armed(dir.to_string());
+        let hold = self.hold.lock().unwrap();
+        let goes = |h: &mut Hold| matches!(h, Hold::LetGo(_));
+        let mut hold = self.moved.wait_while(hold, goes).unwrap();
+        if *hold != Hold::Held {
+            *hold = Hold::Armed(dir.to_string());
+        }
     }
 
-    /// Let requests pass again, if none was held.
-    pub fn hold_none(&self) {
+    /// Let requests pass again. An error if one is held.
+    pub fn hold_none(&self) -> Result<(), String> {
         let mut hold = self.hold.lock().unwrap();
-        assert_ne!(*hold, Hold::Held);
+        if *hold == Hold::Held {
+            return Err("a request is held".into());
+        }
         *hold = Hold::No;
+        Ok(())
     }
 
     pub fn is_held(&self) -> bool {
         *self.hold.lock().unwrap() == Hold::Held
     }
 
-    /// Also if the line was cut meanwhile.
+    /// Also if the line was cut meanwhile. Returns once the request has arrived, or is
+    /// lost.
     pub fn let_go(&self, fate: Fate) {
         let mut hold = self.hold.lock().unwrap();
         assert_eq!(*hold, Hold::Held);
         *hold = Hold::LetGo(fate);
         self.moved.notify_all();
+        let goes = |h: &mut Hold| *h == Hold::LetGo(fate);
+        drop(self.moved.wait_while(hold, goes).unwrap());
     }
 
+    /// Some: the caller does that, and says [`Self::gone`] then.
     fn wait_if_held(&self, key: &str) -> Option<Fate> {
         let mut hold = self.hold.lock().unwrap();
         match &*hold {
@@ -445,10 +459,14 @@ impl Line {
         loop {
             hold = self.moved.wait(hold).unwrap();
             if let Hold::LetGo(fate) = *hold {
-                *hold = Hold::No;
                 return Some(fate);
             }
         }
+    }
+
+    fn gone(&self) {
+        *self.hold.lock().unwrap() = Hold::No;
+        self.moved.notify_all();
     }
 
     /// Send a request for `key`, which `run` does. It gets the rule that spoils
@@ -521,7 +539,7 @@ impl Line {
     ) -> Result<T, CreateError> {
         let put = |data: Vec<u8>| {
             let manifest = key.contains("/manifest/").then(|| data.clone());
-            let content = (!is_of_session(key)).then(|| hash(&data));
+            let content = (manifest.is_none() && !is_of_session(key)).then(|| hash(&data));
             // Held, so that the list has the order of the store.
             let mut creates = self.creates.lock().unwrap();
             let done = put(&self.store, data)?;
@@ -543,9 +561,14 @@ impl Line {
             Ok(done)
         };
         match self.wait_if_held(key) {
-            Some(Fate::Lost) => Err(failed("lost").into()),
+            Some(Fate::Lost) => {
+                self.gone();
+                Err(failed("lost").into())
+            }
             Some(Fate::Stored) => {
-                put(data)?;
+                let done = put(data);
+                self.gone();
+                done?;
                 Err(failed("the answer is lost").into())
             }
             None => self.request(key, |_| put(data)),
@@ -1384,6 +1407,11 @@ impl Ledger {
         let judged = Ledger::judge_all(ledgers, &found, over_nfs);
         wrong.extend(judged.iter().map(|e| format!("over NFS: {e}")));
         rig.assert_unhurt();
+        let remade = rig.creates.lock().unwrap().remade.clone();
+        assert!(
+            remade.is_empty(),
+            "made twice with different content: {remade:?}"
+        );
         let (store, vols) = (Arc::clone(&rig.store), &rig.vols);
         rig.check_epochs();
         let vols: Vec<String> = vols.iter().map(|v| v.id.clone()).collect();
