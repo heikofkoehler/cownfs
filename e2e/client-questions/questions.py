@@ -20,8 +20,8 @@ import tls
 from fake import (ACCESS, BAD_STATEID, DELAY, EXPIRED, FS_LOCATIONS, MOVED, NO_GRACE, RECLAIM_BAD,
                   RECLAIM_CONFLICT, STALE, STALE_STATEID, NAME_OF_ERROR, OPS, Node, has, mask)
 from harness import (A, B, C, D, EXPIRE, FRESH, App, AtMost, CannotAsk, Ended, OneOf, Place,
-                     Question, Unseen, check, environment, mount, mounts, must_mount, report, rows,
-                     serve, servers, sh, teardown, umount, verdict, wait_for, wire)
+                     Question, Unseen, check, environment, kernel, mount, mounts, must_mount,
+                     report, rows, serve, servers, sh, teardown, umount, verdict, wait_for, wire)
 
 FORKS = "/m/.branches/cp"
 
@@ -342,12 +342,12 @@ def f9():
             return STALE, b""
     w = old_forks(["x"])
     w.a.hook = forget
-    check("F9", "the handle of CREATE is STALE: stat", works(*LATER[0], f"{FORKS}/x"), Unseen(False))
-    check("F9", "ls", works(*LATER[4], f"{FORKS}/x"), Unseen(False))
+    check("F9", "the handle of CREATE is STALE: stat", works(*LATER[0], f"{FORKS}/x"), True)
+    check("F9", "ls", works(*LATER[4], f"{FORKS}/x"), True)
     w.make(w.cp, "other")
     time.sleep(EXPIRE)
     check("F9", "stat after another host has added a name", works(*LATER[0], f"{FORKS}/x"),
-          Unseen(True))
+          True)
     again()
     old_forks(["x"])
     mark = wire.mark()
@@ -355,7 +355,7 @@ def f9():
     sent = [wire.count(lambda r: has(r, "PUTFH", server=ip) and has(r, "SETATTR"), mark)
             for ip in (A, B)]
     check("F9", "chmod of a fork that is not open: status, SETATTR at the node of the parent, "
-          "at that of the fork", (status, *sent), Unseen((1, 1, 0)))
+          "at that of the fork", (status, *sent), (1, 1, 0))
 
 
 # ---- R: referrals ----
@@ -557,17 +557,24 @@ def r6():
     check("R6", "two volumes change places, used one after the other: the second", users[1].end(),
           "11")
     again()
-    for n, want in ((2, ("HANGS", "HANGS")), (3, Unseen(("HANGS",) * 3))):
-        what = "used at the same moment: both programs" if n == 2 else \
-            "three volumes move in a circle over three nodes, used at the same moment: the programs"
-        users = circle(n)
-        end = time.monotonic() + 15
-        got = tuple(u.end(max(0.1, end - time.monotonic())) for u in users)
-        check("R6", f"{what} for 15 s", got, want)
-        for i in range(n):
-            umount(f"/m{i}")
-        check("R6", "umount -f frees them", "HANGS" in [u.end() for u in users], False)
-        again()
+    at_once("R6", "used at the same moment: both programs", 2, ("HANGS", "HANGS"),
+            kernel() >= (7,))   # 6.8 let go; what is between them was not asked
+
+
+def r8():
+    at_once("R8", "three volumes move in a circle over three nodes, used at the same moment: "
+            "the programs", 3, Unseen(("HANGS",) * 3), Unseen(True))
+
+
+def at_once(id, what, n, want, after):
+    """Can leave the kernel in a state that only a restart ends."""
+    users = circle(n)
+    end = time.monotonic() + 15
+    got = tuple(u.end(max(0.1, end - time.monotonic())) for u in users)
+    check(id, f"{what} for 15 s", got, want)
+    for i in range(n):
+        umount(f"/m{i}")
+    check(id, "one still hangs after umount -f", "HANGS" in [u.end() for u in users], after)
 
 
 def r7():
@@ -873,7 +880,6 @@ QUESTIONS = [
     Question("R4", "R", "When is an unused fork unmounted?", "4.20", r4_long, long=True),
     Question("R5", "R", "What if the target of a move does not answer?", "4.22 6.5", r5),
     Question("R7", "R", "What keeps state alive that came with a volume?", "4.9 4.10 6.5", r7),
-    Question("R6", "R", "What if two volumes change places?", "4.16 4.22 6.5 6.7", r6),
     Question("L1", "L", "With what number is a mkdir repeated?", "3.36 V3.7 V4.13", l1),
     Question("L2", "L", "What does a refused reclaim of a lock do?", "3.36 4.10", l2),
     Question("L3", "L", "What if an open file is shorter or gone?", "3.36", l3),
@@ -881,6 +887,9 @@ QUESTIONS = [
     Question("T2", "T", "What does a failed handshake look like?", "K1 7.8", t2, tls=True),
     Question("T1", "T", "Do TLS and the certificate survive a referral?", "K1", t1, tls=True),
     Question("T3", "T", "What if a mounted host is refused?", "K1 K7", t3, tls=True),
+    # Last, since nothing can be asked after a hang that stays.
+    Question("R6", "R", "What if two volumes change places?", "4.16 4.22 6.5 6.7", r6),
+    Question("R8", "R", "What if three volumes move in a circle?", "4.16 4.22 6.5 6.7", r8),
 ]
 
 

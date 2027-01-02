@@ -311,6 +311,11 @@ def teardown(mounted=mounts, umount=umount, finish=60, patience=20, limit=60):
 
 # ---- the report ----
 
+def kernel():
+    """(6, 8) for 6.8.0-117-generic."""
+    return tuple(int(n) for n in os.uname().release.split(".")[:2])
+
+
 def environment():
     """What the answers depend on."""
     def first(path):

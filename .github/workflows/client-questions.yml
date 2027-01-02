@@ -42,9 +42,14 @@ jobs:
       - run: python3 e2e/client-questions/fake_test.py
 
   questions:
-    name: Questions
+    name: Questions (${{ matrix.only }})
     runs-on: ubuntu-24.04   # pinned: the answers are those of its kernel
     timeout-minutes: ${{ inputs.long && 75 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # R6 and R8 can leave a kernel that hangs, so each has a machine.
+        only: ${{ fromJSON(inputs.only && format('["{0}"]', inputs.only) || '["F,R1,R2,R3,R4,R5,R7,L,T", "R6", "R8"]') }}
     steps:
       # As in e2e.yml, which explains it.
       - name: Check for an NFSv4.0 client
@@ -65,12 +70,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run e2e/client-questions.sh
         env:
-          ONLY: ${{ inputs.only }}
+          ONLY: ${{ matrix.only }}
           LONG: ${{ inputs.long && '--long' || '' }}
-        run: e2e/client-questions.sh --log client-questions-log ${ONLY:+--only "$ONLY"} $LONG
+        run: |
+          [[ $ONLY != R6 && $ONLY != R8 ]] || LONG="$LONG --may-hang"
+          e2e/client-questions.sh --log client-questions-log --only "$ONLY" $LONG
       - name: Upload the answers and what was seen on the wire
         if: always()   # an answer that is new passes
         uses: actions/upload-artifact@v4
         with:
-          name: client-questions
+          name: client-questions-${{ strategy.job-index }}
           path: client-questions-log/
