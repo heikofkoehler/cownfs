@@ -392,16 +392,10 @@ impl Line {
     }
 
     /// So many more requests pass, `fate` is that of the one after them, and then
-    /// the line is cut. Requests for sessions are not counted, because they depend
-    /// on the time; they end with the others.
+    /// the line is cut, until [`Self::heal`]. Requests for sessions are not counted,
+    /// because they depend on the time; they end with the others.
     pub fn cut_after(&self, requests: u64, fate: Fate) {
         *self.ends.lock().unwrap() = Ends::After(requests, fate);
-    }
-
-    /// Takes [`Self::cut_after`] back. Did it end the line?
-    pub fn has_ended(&self) -> bool {
-        let before = std::mem::replace(&mut *self.ends.lock().unwrap(), Ends::No);
-        before == Ends::Ended
     }
 
     pub fn is_cut(&self) -> bool {
