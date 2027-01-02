@@ -896,6 +896,7 @@ impl Fs {
             }
         }
         self.snaps_change = self.next_change();
+        self.snapshots_changed();
         Ok(id)
     }
 
@@ -942,6 +943,7 @@ impl Fs {
             info.forks = n;
             info.branches_change = fs.next_change();
             fs.snaps.replace(&key, info.to_first(parts))?;
+            fs.snapshots_changed();
             Ok(())
         })
     }
@@ -976,6 +978,7 @@ impl Fs {
             self.set_newest(newest);
         }
         self.snaps_change = self.next_change();
+        self.snapshots_changed();
         Ok(())
     }
 
@@ -1009,6 +1012,7 @@ impl Fs {
         self.dirs.release(ids[1])?;
         self.extents.release(ids[2])?;
         self.snaps_change = self.next_change();
+        self.snapshots_changed();
         self.pinned = Pinned::Blocks(Some(others));
         self.changes += unused.len() as u64;
         self.shared.lock().unwrap().pending_free[0].extend(unused);
@@ -1663,6 +1667,37 @@ mod tests {
         fs.commit().unwrap();
         assert_eq!(fs.snapshot_make(b"a", &admin(1)).unwrap(), again);
         fs.check().unwrap();
+    }
+
+    /// Every change of the snapshots waits for its own commit, and for none that
+    /// comes after it.
+    #[test]
+    fn a_ticket_for_each_change_of_the_snapshots() {
+        let mut fs = super::super::tests::test_volume(1000);
+        let id = fs.snapshot_make(b"a", &admin(1)).unwrap().id;
+        let changes: [&dyn Fn(&mut Fs); 4] = [
+            &|_| (),
+            &|fs| fs.set_snapshot_forks(id, 1).unwrap(),
+            &|fs| fs.set_snapshot_forks(id, 0).unwrap(),
+            &|fs| assert!(fs.snapshot_drop(id).unwrap()),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            change(&mut fs);
+            let ticket = fs.ticket_for_snapshots().expect("not stored");
+            assert!(fs.txg().synced() < ticket, "{i}");
+            fs.commit().unwrap();
+            assert!(fs.txg().synced() >= ticket, "{i}");
+            let name = format!("file-{i}");
+            fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+            // The same call again changes nothing.
+            assert!(i == 3 || !fs.snapshot_make(b"a", &admin(1)).unwrap().new);
+            assert_eq!(fs.ticket_for_snapshots(), None, "{i}");
+        }
+        // What a half applied change shows is never stored.
+        fs.fail("gone".into());
+        let ticket = fs.ticket_for_snapshots().expect("nobody may use this");
+        let found = fs.txg().wait_for(ticket, std::time::Duration::ZERO);
+        assert_eq!(found, crate::txg::Synced::Closed("gone".into()));
     }
 
     #[test]

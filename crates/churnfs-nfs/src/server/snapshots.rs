@@ -66,7 +66,7 @@ impl Refused {
 
 /// Make a snapshot, or find the one that the same call made before. It is in the
 /// bucket when this returns, whatever the level of durability, with everything
-/// that was confirmed to a client before the call.
+/// that was confirmed to a client before it was made.
 pub(crate) fn make(
     slot: &VolumeSlot,
     m: &Metrics,
@@ -96,7 +96,16 @@ pub(crate) fn list(
     until: Instant,
 ) -> Result<Vec<SnapEntry>, Refused> {
     owned(slot)?;
-    let page = look_in(slot, m, LOOKS, |e| e, |fs| fs.snapshot_page(after, limit));
+    let page = look_in(
+        slot,
+        m,
+        LOOKS,
+        |e| e,
+        |fs| match slot.serving() {
+            true => fs.snapshot_page(after, limit),
+            false => Err(FsError::Fenced),
+        },
+    );
     answer(slot, page, until)
 }
 
@@ -154,7 +163,7 @@ fn answer<T>(slot: &VolumeSlot, found: Result<T, FsError>, until: Instant) -> Re
     let why = match e {
         e if e.is_outage() => return Err(Refused::Again("the store does not answer".into())),
         FsError::Fenced | FsError::Later(_) => return Err(not_owned()),
-        // These say something about the volume.
+        // These say something about the snapshots, or that nothing was done.
         FsError::AlreadyExists => {
             Refused::Conflict("there is another snapshot with this name".into())
         }
@@ -173,14 +182,17 @@ fn not_owned() -> Refused {
     Refused::Again("this node cannot answer for the volume now".into())
 }
 
-/// Wait until all that the volume shows is in the bucket. An answer must not
-/// come from a change that a crash takes back, nor from a node that has lost the
-/// volume without knowing it. A commit proves both; where none is needed, the
-/// node must still be the owner now.
+/// Wait until the snapshots as the volume shows them are in the bucket. An answer
+/// must not come from a change that a crash takes back, nor from a node that has
+/// lost the volume without knowing it. A commit proves both; where none is
+/// needed, the node must still be the owner now.
+///
+/// Not for what clients write meanwhile: while they go on, and a commit takes
+/// longer than a call may, no answer would ever come.
 fn stored(slot: &VolumeSlot, until: Instant) -> Result<(), Refused> {
     let (coord, ticket) = {
         let fs = slot.fs.read().unwrap();
-        (fs.txg(), fs.ticket_for_state())
+        (fs.txg(), fs.ticket_for_snapshots())
     };
     match ticket {
         Some(id) => wait_for(slot, &coord, id, until),
@@ -433,8 +445,9 @@ fn forward(target: &str, uuid: &[u8; 16], shared: &Shared) -> Result<(u16, Strin
             }
             Ok(answer) => return Ok(answer),
             Err(e) => format!(
-                "the node at {addr} serves the volume, and its admin port did not answer: {e} (is \
-                 it open to this node, with --admin-addr and --admin-token-file?)"
+                "the node at {addr} serves the volume and did not answer the call: {e} (either it \
+                 waits for the store, or its admin port is not open to this node, see --admin-addr \
+                 and --admin-token-file)"
             ),
         };
         if Instant::now() + PAUSE >= until || shared.state.health().stopping() {

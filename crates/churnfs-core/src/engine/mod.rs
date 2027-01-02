@@ -769,6 +769,9 @@ pub struct Fs {
     change_landed: u64,
     /// The change attribute of the `.snapshots` directory.
     snaps_change: u64,
+    /// The commit that closes this txg, or a later one, has the last change of
+    /// the snapshots. See [`Fs::ticket_for_snapshots`].
+    snaps_txg: u64,
     /// An operation was about to change an inode with flags this build does
     /// not know. Nothing is changed or committed after that.
     foreign_flags: std::sync::atomic::AtomicBool,
@@ -1066,6 +1069,7 @@ impl Fs {
             change_counter: std::sync::atomic::AtomicU64::new(snaps_change + 1),
             change_landed: snaps_change + 1,
             snaps_change,
+            snaps_txg: 0,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
             op_time: 0,

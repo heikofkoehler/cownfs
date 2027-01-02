@@ -955,12 +955,15 @@ A server without `--cluster` answers them for its one volume.
   it does for a referral. If that node does not serve the volume any more (421), or cannot be
   reached, it asks the store again each second, for 25 s in all. A call that was passed on once
   stays where it is, so none goes in circles.
-- **When it answers.** When everything the volume shows at that moment is in the bucket, whatever
-  the level of durability. So a snapshot that was reported survives the loss of the node and its
-  disk, and has everything that was confirmed to a client before the call. This holds for each
-  answer that says something about the volume, also "gone already", "there is another one with this
-  name" and a list: each could come from a change that a crash takes back. The commit also proves
-  that the node is still the owner. Where there is nothing to commit, it checks its lease last.
+- **When it answers.** When the last change of the volume's snapshots is in the bucket, whatever
+  the level of durability (`Fs::ticket_for_snapshots`). So a snapshot that was reported survives
+  the loss of the node and its disk, and has everything that was confirmed to a client before the
+  call that made it. This holds for each answer that says something about the snapshots, also "gone
+  already", "there is another one with this name" and a list: each could come from a change that a
+  crash takes back. The commit also proves that the node is still the owner. If the change is stored
+  already, no commit is asked for, and the node checks its lease last. What clients write meanwhile
+  is not waited for: while they go on, the same call or a list would otherwise never get an answer
+  if commits are slow.
 - **Repeating it is safe.** The caller chooses an ID for each snapshot, and the
   [record](storage-layout.md#companion-records) keeps it. The same name with the same ID is the
   same call, also at another node after a crash. The same name with another ID is refused. A number is
@@ -969,8 +972,11 @@ A server without `--cluster` answers them for its one volume.
 
 Known limits:
 
-- During an outage of the store a call ends with 503 after 10 s, and the snapshot may still
-  be made afterwards, without what came later. The same call finds it.
+- A call waits 10 s for a commit and then ends with 503, in an outage or if commits take longer. The
+  snapshot may still be made afterwards, without what came later. The same call finds it.
+- The 10 s do not limit reads. If the records of the snapshots are not in memory and the store does
+  not answer, the call ends only when the read does (`CHURNFS_S3_READ_SECS`, 30 s). A node that
+  passed it on gives up after 15 s and tries once more, so one call may take two of the 32 places.
 - A create that was under way for long arrives after its repetition has made the snapshot *and*
   somebody has deleted it: then it makes the snapshot once more. That needs a delete within the
   25 s that a call can take.

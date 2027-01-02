@@ -1278,9 +1278,9 @@ The snapshot gets in the free bytes of its first companion record (5.1): who mad
 
 As built: [how a call works and its limits](architecture.md#snapshots-by-a-call), [the record](storage-layout.md#companion-records). Notes for what comes next:
 
-- 3.37: the test with the disk needs its level `local` and is still to be written. `stored` in server/snapshots.rs asks for the commit of everything visible (`Fs::ticket_for_state`), which must go on to mean the bucket.
-- V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
-- V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
+- 3.37: the test with the disk needs its level `local` and is still to be written. `stored` in server/snapshots.rs asks for the commit with the last change of the snapshots (`Fs::ticket_for_snapshots`), which must go on to mean the bucket.
+- V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket, with `Fs::ticket_for_snapshots`. `snapshot_make` finds a snapshot with the same ID however old it is, and the hash counts for ten minutes: if `new` is false, read `origin.made` with `snapshot_info` in the same closure, and answer EXIST after that time. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
+- V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. Whatever changes the record calls `snapshots_changed`, as it does, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
 - V4.12 and 5.20: the record has an expiry, and the call refuses the parameter `expiry` until something acts on it.
 - 4.16: a closed volume gets 503, since no node serves it. The call has to open it.
 - K6: TLS goes into admin_client.rs.

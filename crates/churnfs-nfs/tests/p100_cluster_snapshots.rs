@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{FsError, MadeBy, SnapEntry, SnapOrigin, ROOT_INO};
 use churnfs_nfs::admin_client::post;
-use churnfs_nfs::nfs4::FILE_SYNC4;
+use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
 use churnfs_nfs::server::serve_metrics_until;
 use churnfs_object::keys::test_id;
 use churnfs_object::open_volume_read_only;
@@ -198,9 +198,13 @@ impl File {
 
     /// Returns once the write is confirmed.
     fn write(&mut self, seed: u64) {
+        self.write_as(FILE_SYNC4, seed);
+    }
+
+    fn write_as(&mut self, stable: u32, seed: u64) {
         let mut ops = Ops::new();
         ops.putfh(&self.uuid, self.ino);
-        ops.write(0, FILE_SYNC4, &content("f", 0, seed));
+        ops.write(0, stable, &content("f", 0, seed));
         self.c.check_ok(b"write", ops);
     }
 }
@@ -321,6 +325,61 @@ fn an_answer_waits_for_the_store() {
             assert_ne!(in_store(&rig, "va").len(), before, "{text}");
         }
     });
+}
+
+/// A client writes all the time, so there is always something to commit. What is
+/// said about a snapshot that is stored does not wait for that.
+#[test]
+fn a_writer_holds_up_no_answer() {
+    let rig = Rig::new(small());
+    let ports = Ports::open(&rig);
+    let (owner, other) = (rig.owner("va"), another(&rig));
+    let mut file = File::new(&rig, 0);
+    let (stop, writes) = (AtomicBool::new(false), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        // Ends the writer also if the test fails.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let _stop = Stop(&stop);
+        s.spawn(|| {
+            while !stop.load(SeqCst) {
+                let n = writes.fetch_add(1, SeqCst);
+                file.write_as(UNSTABLE4, n as u64);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let call = create("x");
+        let id = made(&ports.done(&other, &call)).0;
+        let gone = made(&ports.done(&other, &create("gone"))).0;
+        let gone = format!("delete?volume=a&snapshot={gone}");
+        assert_eq!(ports.done(&other, &gone), "deleted 1\n");
+
+        // A commit with nothing but writes, and there are more after it.
+        rig.line(&owner).hold(&rig.manifests("va"));
+        rig.until("a commit is sent", |r| r.line(&owner).is_held());
+        let before = writes.load(SeqCst);
+        rig.until("writes go on", |_| writes.load(SeqCst) > before + 2);
+        for node in [&owner, &other] {
+            for (call, status, want) in [
+                (&call, 200, format!("snapshot {id}\nnew 0\n")),
+                (&gone, 200, "deleted 0\n".into()),
+                (&"list?volume=a".into(), 200, format!("{id}\tx\tadmin\t")),
+                (&create("x"), 409, "there is another".into()),
+            ] {
+                let (found, text) = ports.ask(node, call);
+                assert_eq!(found, status, "{call}: {text}");
+                assert!(text.starts_with(&want), "{call}: {text}");
+            }
+        }
+        assert!(rig.line(&owner).is_held());
+        rig.line(&owner).let_go(Fate::Lost);
+        ports.done(&other, &create("y"));
+    });
+    assert_eq!(names(&in_store(&rig, "va")), ["x", "y"]);
 }
 
 /// The owner dies while its commit is under way. The same call to another node

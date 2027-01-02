@@ -805,6 +805,36 @@ impl Fs {
         inflight.as_ref().map(|p| p.txg)
     }
 
+    /// The same for the snapshots alone: which there are, their names and what
+    /// is stored about them. Changes of files do not count, so who asks again
+    /// and again does not wait for one commit after the other while others write.
+    pub fn ticket_for_snapshots(&self) -> Option<u64> {
+        if self.read_only {
+            return None;
+        }
+        if self.failed.is_some() {
+            return Some(self.txg.mark_dirty()); // it never settles
+        }
+        let inflight = self.commit_parts.inflight.lock().unwrap();
+        let id = self.snaps_txg;
+        if self.txg.synced() >= id {
+            return None;
+        }
+        // Ask for the commit, unless it is being written. After an error
+        // nobody does that, see above.
+        let staged = inflight.as_ref().is_some_and(|p| p.txg >= id);
+        if !staged || self.txg.has_error() {
+            self.txg.mark_dirty();
+        }
+        Some(id)
+    }
+
+    /// The snapshots have changed, and the next stage takes that up. It closes
+    /// the txg that is open now, or a later one if tickets are taken before.
+    pub(super) fn snapshots_changed(&mut self) {
+        self.snaps_txg = self.txg.current();
+    }
+
     /// Checks before any commit phase that may stage.
     fn check_commit(&self) -> Result<(), FsError> {
         self.check_may_commit()?;
