@@ -2129,6 +2129,101 @@ mod tests {
         }
     }
 
+    /// Fails the next write of the block with this number.
+    struct BadWrite(MemDevice, std::sync::atomic::AtomicU64);
+
+    impl BlockDevice for BadWrite {
+        fn block_count(&self) -> u64 {
+            self.0.block_count()
+        }
+        fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
+            self.0.read_block(n, buf)
+        }
+        fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.1.compare_exchange(n, u64::MAX, SeqCst, SeqCst).is_ok() {
+                return Err(io::Error::other("a bad write"));
+            }
+            self.0.write_block(n, buf)
+        }
+        fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Pages of the bitmap are read again after each step, as with an image
+    /// that has more of them than fit in memory. Blocks that wait to be freed
+    /// stay in use, also those with no room beside the bitmap on disk, and
+    /// when a commit fails.
+    #[test]
+    fn a_waiting_block_is_not_given_out_when_its_page_is_read_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PAGE: u64 = crate::bitmap::BITS_PER_PAGE;
+        // Without room beside the bitmap, and with room for a few blocks.
+        for blocks in [3 * PAGE, 3 * PAGE - 2000] {
+            let dev = Arc::new(BadWrite(MemDevice::default(), u64::MAX.into()));
+            let mut fs = with_key(Fs::format_on(dev.clone(), blocks).unwrap(), 1);
+            // So that the first two pages are used.
+            let taken = fill(&fs, blocks - PAGE + 100);
+            let again = |fs: &Fs| {
+                let mut sh = fs.shared.lock().unwrap();
+                sh.bitmap().drop_clean_pages();
+                let waiting: Vec<u64> = sh.pending_free.iter().flatten().copied().collect();
+                for b in &waiting {
+                    assert!(sh.bitmap().test(*b).unwrap(), "{b} can be given out");
+                }
+                sh.bitmap().drop_clean_pages();
+                waiting.len()
+            };
+            let mut most = 0;
+            for round in 0..12u64 {
+                for i in 0..40 {
+                    let name = |round: u64| format!("{i}-{round}").into_bytes();
+                    let ino = fs.create(ROOT_INO, &name(round), 0o644, 0, 0).unwrap();
+                    fs.write(ino, 0, &[round as u8; 5000]).unwrap();
+                    again(&fs);
+                    if round > 0 {
+                        fs.unlink(ROOT_INO, &name(round - 1)).unwrap();
+                        most = most.max(again(&fs));
+                    }
+                    if round % 3 == 1 && i == 20 {
+                        // The bitmap is written, and the commit fails.
+                        fs.set_fault_point(FaultPoint::AfterBitmap);
+                        assert!(fs.prepare_sync().is_err());
+                        again(&fs);
+                    }
+                }
+                if round % 3 != 0 {
+                    // Two pages are written, the third is not.
+                    let slot = 1 - fs.active_slot as u64;
+                    let area = fs.sb.bitmap_start + slot * fs.sb.bitmap_blocks;
+                    dev.1.store(area + 2, SeqCst);
+                    assert!(fs.prepare_sync().is_err());
+                    again(&fs);
+                    let more = format!("more-{round}");
+                    fs.create(ROOT_INO, more.as_bytes(), 0o644, 0, 0).unwrap();
+                }
+                let staged = fs.prepare_sync().unwrap().unwrap();
+                again(&fs);
+                // While the commit is on its way.
+                let dir = format!("d{round}");
+                fs.mkdir(ROOT_INO, dir.as_bytes(), 0o755, 0, 0).unwrap();
+                fs.write_sync(&staged).unwrap();
+                again(&fs);
+                fs.finish_sync(staged).unwrap();
+                again(&fs);
+            }
+            assert!(most > 100, "only {most} blocks waited");
+            give_back(&fs, taken);
+            fs.commit().unwrap();
+            fs.check().unwrap();
+            drop(fs);
+            let fs = Fs::open_on(dev).unwrap();
+            fs.check().unwrap();
+            assert_eq!(fs.readdir(ROOT_INO).unwrap().len(), 40 + 12 + 8);
+        }
+    }
+
     /// A volume of `blocks` blocks that is nowhere.
     pub(super) fn test_volume(blocks: u64) -> Fs {
         let dev = Arc::new(MemDevice::default());

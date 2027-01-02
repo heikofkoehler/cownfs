@@ -760,13 +760,6 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 **Faults and warnings**
 
-- **An image file of more than 8 GiB can be damaged by ordinary use** (found with 5.7;
-  older than it). The likely cause, from reading the code: its free-block map has more than
-  the 64 pages that stay in memory. A commit that frees more blocks than fit beside the map marks the others as free in the
-  map on disk, but not in memory. If such a page is dropped and read again, a block
-  that the older superblock slot and the waiting list still have is given out, and then
-  once more. Seen with a million files in one directory of a 16 GiB image and a commit
-  for each 1,000 changes; not with 8 GiB. Object volumes have no such map.
 - `churnfs-replicate` and the automatic promotion of a standby can lose data
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).

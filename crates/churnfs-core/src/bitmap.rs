@@ -256,6 +256,9 @@ pub struct PagedBitmap {
     cursor: u64,
     /// S4: P3 free-block counter, maintained incrementally.
     total_free: u64,
+    /// Blocks that are in use, but free in the area on disk, in ascending
+    /// order. A page that is loaded again gets their bits back.
+    only_free_on_disk: Vec<u64>,
     /// Last generation used for each block that became a tree node (in-memory).
     /// When a block is reallocated, the generation is bumped from this map (not
     /// just from disk, which may have unflushed stale data). Prevents stale
@@ -279,6 +282,7 @@ impl PagedBitmap {
             dirty_words: std::collections::HashSet::new(),
             cursor: 0,
             total_free: nbits, // all free initially; caller adjusts
+            only_free_on_disk: Vec::new(),
             last_gen: std::collections::HashMap::new(),
         }
     }
@@ -327,6 +331,20 @@ impl PagedBitmap {
         }
     }
 
+    /// A commit is about to write these blocks as free, although they are in
+    /// use in memory. It may fail in the middle and leave pages of both
+    /// kinds, so the blocks of the last commit stay too.
+    pub fn writing_as_free(&mut self, blocks: &[u64]) {
+        self.only_free_on_disk.extend(blocks);
+        self.only_free_on_disk.sort_unstable();
+        self.only_free_on_disk.dedup();
+    }
+
+    /// The whole area is written, with these blocks as free. They ascend.
+    pub fn written_as_free(&mut self, blocks: Vec<u64>) {
+        self.only_free_on_disk = blocks;
+    }
+
     /// S4: P3 free-block counter.
     pub fn free_count(&self) -> u64 {
         self.total_free
@@ -355,7 +373,7 @@ impl PagedBitmap {
         // bitmap_blocks is the number of 4KiB blocks in the bitmap area.
         // Each block holds 32768 bits.
         for page_idx in 0..self.bitmap_blocks {
-            let words = Self::read_page(dev.as_ref(), area_start, page_idx)?;
+            let words = self.read_page(dev.as_ref(), area_start, page_idx)?;
             for w in words {
                 // Count zero bits (free blocks). Each word has 64 bits.
                 total_free += w.count_zeros() as u64;
@@ -647,7 +665,7 @@ impl PagedBitmap {
             }
         }
         // Load the page.
-        let words = Self::read_page(dev.as_ref(), area_start, page_idx)?;
+        let words = self.read_page(dev.as_ref(), area_start, page_idx)?;
         self.insert_page(page_idx, words);
         Ok(())
     }
@@ -670,7 +688,9 @@ impl PagedBitmap {
         Some((page_idx, words))
     }
 
+    /// A page as it was in memory when it was written.
     fn read_page(
+        &self,
         dev: &dyn BlockDevice,
         area_start: u64,
         page_idx: u64,
@@ -680,6 +700,15 @@ impl PagedBitmap {
         let mut words = [0u64; WORDS_PER_PAGE];
         for (i, w) in words.iter_mut().enumerate() {
             *w = u64::from_le_bytes(blk[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        let first = page_idx * BITS_PER_PAGE;
+        let from = self.only_free_on_disk.partition_point(|&b| b < first);
+        for b in &self.only_free_on_disk[from..] {
+            let bit = b - first;
+            if bit >= BITS_PER_PAGE {
+                break;
+            }
+            words[(bit / 64) as usize] |= 1 << (bit % 64);
         }
         Ok(words)
     }
@@ -787,6 +816,12 @@ impl PagedBitmap {
         self.dirty_words.clear();
     }
 
+    /// Drop every page that may be dropped, as a small cache would.
+    #[cfg(test)]
+    pub(crate) fn drop_clean_pages(&mut self) {
+        while self.evict_lru_clean().is_some() {}
+    }
+
     /// S4: materialize into a fully-resident `Bitmap`. Commits do not need
     /// it: they write the bitmap page by page.
     pub fn to_bitmap(&mut self) -> io::Result<Bitmap> {
@@ -806,7 +841,7 @@ impl PagedBitmap {
                     }
                 }
             } else {
-                let pw = Self::read_page(dev.as_ref(), source_start, page)?;
+                let pw = self.read_page(dev.as_ref(), source_start, page)?;
                 let base = page as usize * WORDS_PER_PAGE;
                 for (i, w) in pw.iter().enumerate() {
                     if base + i < words.len() {
