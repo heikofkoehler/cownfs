@@ -19,6 +19,7 @@ use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
 
 use crate::local_log::LocalReplies;
+use crate::server::PARKED;
 
 /// A file in any volume: inode numbers repeat between volumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -153,6 +154,19 @@ impl VolumeSlot {
             log.is_some_and(|log| log.younger_than(self.local.limits.unsaved))
         };
         !self.stopping() && (self.volume.as_ref()).is_some_and(|v| v.mark_holds() && young(v))
+    }
+
+    /// Commits begin so many ms apart. A client that was answered by the log asks for
+    /// none and may be quiet afterwards. So nothing may wait longer for the bucket
+    /// than the log confirms changes, whatever the interval of the server is.
+    pub(crate) fn interval(&self) -> u64 {
+        let interval = self.txg_interval_ms.load(Ordering::Relaxed);
+        let log = self.volume.as_ref().and_then(|v| v.log());
+        // Above are the values that tests give the thread.
+        if log.is_none() || interval >= PARKED {
+            return interval;
+        }
+        interval.min(self.local.limits.unsaved.as_millis() as u64)
     }
 
     /// Is a mark to be cleared, because nothing was changed for a while or the

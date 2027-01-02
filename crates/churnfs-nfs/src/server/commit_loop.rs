@@ -23,7 +23,8 @@ use crate::xdr::Writer;
 pub const PARKED: u64 = u64::MAX - 1;
 
 /// The background sync thread of `slot`. It commits as soon as a client
-/// waits for that, and else once per interval. It holds a Weak, so it exits
+/// waits for that, and else once per interval, or sooner if the log of this node
+/// confirms changes: see [`VolumeSlot::interval`]. It holds a Weak, so it exits
 /// when the slot is dropped. Required: FILE_SYNC4 waits on the txg condvar,
 /// which never fires without this thread. A volume at rest gets a last commit
 /// that clears the mark of the log (docs/local-log-design.md, section 4).
@@ -42,7 +43,7 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth
                 let Some(slot) = weak.upgrade().filter(|s| !s.stopping()) else {
                     return;
                 };
-                let interval = slot.txg_interval_ms.load(Ordering::Relaxed);
+                let interval = slot.interval();
                 let fs = slot.fs.read().ok();
                 let working = fs.as_ref().is_some_and(|f| f.has_snapshot_work());
                 let idle = fs.as_ref().is_some_and(|f| slot.mark_is_idle(f, &mut rest));
