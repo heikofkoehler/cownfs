@@ -777,6 +777,9 @@ impl Parent {
     }
 
     fn step(&mut self, net: &Arc<FaultBucket>, rng: &mut Rng) {
+        if rng.below(3) == 0 {
+            self.fs.debug_join_extents(1 + rng.below(4)).unwrap();
+        }
         let name = format!("f{}", rng.below(5));
         let found = self.fs.lookup(ROOT_INO, name.as_bytes()).unwrap();
         match rng.below(8) {
@@ -853,6 +856,9 @@ fn model(seed: u64, steps: usize, branch: bool) -> usize {
     for step in 0..steps {
         if let Some(p) = &mut parent {
             p.step(&net, &mut rng);
+        }
+        if rng.below(3) == 0 {
+            fs.debug_join_extents(1 + rng.below(4)).unwrap();
         }
         let name = format!("f{}", rng.below(5));
         let ids: Vec<u64> = now.snaps.keys().copied().collect();
